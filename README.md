@@ -52,7 +52,7 @@ tested. The game folder takes about 9 GB on the games partition.
   - Arch: `clang lld llvm python git curl unzip xz wine zlib`
   - Debian/Ubuntu: `clang lld llvm python3 python3-venv git curl unzip xz-utils wine zlib1g-dev`
   - Fedora: `clang lld llvm python3 git curl unzip xz wine zlib-devel`
-- clang with C++17. Tested with clang 23; recent versions (16+) should work.
+- clang with C++17. Tested with clang 18 (Ubuntu 24.04, the WSL default) and clang 23.
 - **Wine with Wine Mono** (.NET for Steamless). A fresh Wine prefix asks to install Wine Mono the first time: accept.
   On Arch, `wine-mono` installs it system-wide.
 
