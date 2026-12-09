@@ -1,0 +1,13 @@
+LIBRARY steam_api.dll
+EXPORTS
+SteamAPI_Init
+SteamAPI_IsSteamRunning
+SteamAPI_RegisterCallback
+SteamAPI_UnregisterCallback
+SteamAPI_RunCallbacks
+SteamAPI_Shutdown
+SteamApps
+SteamFriends
+SteamUser
+SteamUserStats
+SteamUtils

@@ -1,0 +1,25 @@
+# Nothing derived from the game (exe, data, lifted code, textures, archives) is ever committed.
+# Everything setup/build.sh downloads or generates lands in these folders:
+/game/
+/work/
+/dl/
+/dist/
+/toolchains/
+/venv/
+/wineprefix/
+/fnv_decomp/
+/sysroot-*/
+/profiles/*.profdata
+*.exe
+*.dll
+*.bsa
+*.esm
+*.esp
+*.nam
+*.dds
+*.fos
+*.sdp
+*.etc2pack
+*.log
+__pycache__/
+.claude/

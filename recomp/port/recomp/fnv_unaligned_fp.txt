@@ -1,0 +1,3 @@
+# Functions that access floats at addresses not a multiple of 4 (FNV_ALIGNED_FP builds fault there);
+# found with the SIGBUS fixup counts ([bench] host pc lines, symbolized). One hex address per line.
+004f7310

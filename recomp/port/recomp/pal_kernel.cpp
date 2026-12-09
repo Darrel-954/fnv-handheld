@@ -1,0 +1,1536 @@
+// PAL kernel group: handles and waitable objects, threads, TLS, critical sections, interlocked operations, time,
+// files and directories, INI files, heaps, code pages, process information. Standard C++ only, so it builds for the
+// native test host and for Emscripten. Struct layouts are written out (Win32 32-bit offsets).
+#include "pal.h"
+
+#include <setjmp.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+#include "pal_fs.h"
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <map>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <unordered_map>
+#include <vector>
+#include <new>
+
+int64_t g_pal_mem[PAL_MEM_COUNT];
+
+namespace {
+int strcasecmp_portable(const char* a, const char* b);
+// ---- last error -------------------------------------------------------------------------------------------------
+thread_local uint32_t t_last_error;
+void set_err(uint32_t e) { t_last_error = e; }
+
+// ---- handles ----------------------------------------------------------------------------------------------------
+enum ObjType { OBJ_FREE, OBJ_EVENT, OBJ_SEMAPHORE, OBJ_MUTEX, OBJ_THREAD, OBJ_FILE, OBJ_FIND, OBJ_HEAP, OBJ_STD };
+
+struct Obj
+{
+    ObjType type = OBJ_FREE;
+    // waitable state
+    bool signaled = false, manual = false;
+    int32_t count = 0, max = 0;
+    uint32_t owner = 0, recursion = 0;            // mutex
+    uint32_t exit_code = 259;                     // thread (STILL_ACTIVE)
+    int suspend = 0;
+    uint32_t tid = 0;
+    uintptr_t os_thread = 0;                      // fnv_host_spawn's token
+    int priority = 0;
+    // file
+    PalFile* f = nullptr;
+    std::string path;
+    // find
+    std::vector<std::string> found;            // full paths
+    size_t next = 0;
+    int std_id = 0;
+    std::vector<struct Waiter*> waiters;          // threads blocked on this object (wait_many), under g_mx
+};
+
+std::mutex g_mx;                                  // all handle state
+std::condition_variable g_cv;                     // a thread created suspended was resumed (k_CreateThread)
+// A blocked thread waits on its own condition variable and is listed on each object it waits for, so a signal wakes
+// the threads waiting for that object and no others. With one condition variable for every handle, each SetEvent or
+// ReleaseSemaphore woke all of the game's sixty-odd threads, and the one that mattered (the main thread waiting for
+// the AI threads, every frame) queued behind them for g_mx.
+struct Waiter { std::condition_variable cv; };
+void wake(Obj* o) { for (Waiter* w : o->waiters) w->cv.notify_one(); }      // caller holds g_mx
+std::vector<Obj*> g_objs;
+std::map<std::string, uint32_t> g_named;
+
+uint32_t new_handle(Obj* o)
+{
+    std::lock_guard<std::mutex> lk(g_mx);
+    for (size_t i = 0; i < g_objs.size(); ++i)
+        if (!g_objs[i])
+        {
+            g_objs[i] = o;
+            return kPalHandleBase + 4u * (uint32_t)i;
+        }
+    g_objs.push_back(o);
+    return kPalHandleBase + 4u * (uint32_t)(g_objs.size() - 1);
+}
+
+Obj* get(uint32_t h)                              // caller holds g_mx or the object is not shared
+{
+    if (h < kPalHandleBase || (h - kPalHandleBase) % 4) return nullptr;
+    size_t i = (h - kPalHandleBase) / 4;
+    return i < g_objs.size() ? g_objs[i] : nullptr;
+}
+
+std::atomic<uint32_t> g_next_tid{0x100};
+thread_local uint32_t t_tid;
+uint32_t cur_tid()
+{
+    if (!t_tid) t_tid = g_next_tid.fetch_add(4);
+    return t_tid;
+}
+
+// ---- waits ------------------------------------------------------------------------------------------------------
+bool ready(Obj* o, uint32_t tid)
+{
+    switch (o->type)
+    {
+    case OBJ_EVENT: return o->signaled;
+    case OBJ_SEMAPHORE: return o->count > 0;
+    case OBJ_MUTEX: return o->recursion == 0 || o->owner == tid;
+    case OBJ_THREAD: return o->signaled;
+    default: return true;                         // files, std handles: always signaled
+    }
+}
+void consume(Obj* o, uint32_t tid)
+{
+    if (o->type == OBJ_EVENT && !o->manual) o->signaled = false;
+    else if (o->type == OBJ_SEMAPHORE) --o->count;
+    else if (o->type == OBJ_MUTEX) { o->owner = tid; ++o->recursion; }
+}
+
+uint32_t wait_many(uint32_t n, const uint32_t* hs, bool all, uint32_t ms)
+{
+    uint32_t tid = cur_tid();
+    static thread_local Waiter w;
+    std::unique_lock<std::mutex> lk(g_mx);
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
+    for (bool timed_out = false;;)
+    {
+        if (all)
+        {
+            bool ok = true;
+            for (uint32_t i = 0; i < n && ok; ++i)
+            {
+                Obj* o = get(hs[i]);
+                ok = !o || ready(o, tid);
+            }
+            if (ok)
+            {
+                for (uint32_t i = 0; i < n; ++i)
+                    if (Obj* o = get(hs[i])) consume(o, tid);
+                return 0;
+            }
+        }
+        else
+            for (uint32_t i = 0; i < n; ++i)
+            {
+                Obj* o = get(hs[i]);
+                if (!o || ready(o, tid))
+                {
+                    if (o) consume(o, tid);
+                    return i;                         // WAIT_OBJECT_0 + i
+                }
+            }
+        if (ms == 0 || timed_out) return 0x102;       // WAIT_TIMEOUT (checked once more after the time ran out)
+        // listed on every object while asleep; a closed handle wakes its waiters too (k_CloseHandle)
+        for (uint32_t i = 0; i < n; ++i)
+            if (Obj* o = get(hs[i])) o->waiters.push_back(&w);
+        if (ms == 0xffffffffu)
+            w.cv.wait(lk);
+        else
+            timed_out = w.cv.wait_until(lk, deadline) == std::cv_status::timeout;
+        for (uint32_t i = 0; i < n; ++i)
+            if (Obj* o = get(hs[i]))
+            {
+                auto it = std::find(o->waiters.begin(), o->waiters.end(), &w);
+                if (it != o->waiters.end()) o->waiters.erase(it);
+            }
+    }
+}
+
+// ---- strings and paths ------------------------------------------------------------------------------------------
+std::string host_path(const char* p)
+{
+    std::string s(p ? p : "");
+#ifndef _WIN32
+    for (char& c : s)
+        if (c == '\\') c = '/';
+#endif
+    return s;
+}
+
+bool wild_match(const char* pat, const char* str)    // * and ?, case-insensitive (FindFirstFile)
+{
+    if (!*pat) return !*str;
+    if (*pat == '*')
+    {
+        if (!strcmp(pat, "*") || !strcmp(pat, "*.*")) return true;
+        for (const char* s = str;; ++s)
+        {
+            if (wild_match(pat + 1, s)) return true;
+            if (!*s) return false;
+        }
+    }
+    if (!*str) return false;
+    if (*pat != '?' && tolower((unsigned char)*pat) != tolower((unsigned char)*str)) return false;
+    return wild_match(pat + 1, str + 1);
+}
+
+uint64_t to_filetime(int64_t unix_seconds) { return (uint64_t)(unix_seconds + 11644473600LL) * 10000000ull; }
+
+void put_filetime(uint32_t p, uint64_t ft)
+{
+    if (p) { M32(p) = (uint32_t)ft; M32(p + 4) = (uint32_t)(ft >> 32); }
+}
+
+bool stat_path(const std::string& p, PalStat& st) { return pal_fs_stat(p.c_str(), &st); }
+
+void fill_find(uint32_t d, const std::string& full)
+{
+    memset((void*)(uintptr_t)d, 0, 320);
+    PalStat st;
+    if (!stat_path(full, st)) return;
+    M32(d) = st.dir ? 0x10u : 0x20u;
+    uint64_t ft = to_filetime(st.mtime);
+    put_filetime(d + 4, ft);
+    put_filetime(d + 12, ft);
+    put_filetime(d + 20, ft);
+    uint64_t size = st.dir ? 0 : st.size;
+    M32(d + 28) = (uint32_t)(size >> 32);
+    M32(d + 32) = (uint32_t)size;
+    size_t slash = full.find_last_of("\\/");
+    std::string name = slash == std::string::npos ? full : full.substr(slash + 1);
+    strncpy(gbuf(d + 44), name.c_str(), 259);
+}
+
+// ---- INI files --------------------------------------------------------------------------------------------------
+struct Ini
+{
+    int64_t mtime = -1;
+    uint64_t checked = ~0ull;    // pal_fs_change_count() when mtime was last compared
+    std::vector<std::pair<std::string, std::vector<std::pair<std::string, std::string>>>> sections;
+};
+std::mutex g_ini_mx;
+std::unordered_map<std::string, Ini> g_ini;
+
+std::string lower(std::string s)
+{
+    for (char& c : s) c = (char)tolower((unsigned char)c);
+    return s;
+}
+std::string trim(const std::string& s)
+{
+    size_t a = s.find_first_not_of(" \t\r\n"), b = s.find_last_not_of(" \t\r\n");
+    return a == std::string::npos ? std::string() : s.substr(a, b - a + 1);
+}
+
+// The game reads each setting with its own call; a file is re-checked only after something was written through
+// pal_fs (in the browser every stat is a request to the server, and start-up reads hundreds of settings).
+const Ini& load_ini(const std::string& path)
+{
+    Ini& ini = g_ini[lower(path)];
+    uint64_t changes = pal_fs_change_count();
+    if (ini.checked == changes) return ini;
+    PalStat st;
+    int64_t mt = stat_path(path, st) ? st.mtime : -2;
+    ini.checked = changes;
+    if (ini.mtime == mt) return ini;
+    ini = Ini();
+    ini.mtime = mt;
+    ini.checked = changes;
+    PalFile* f = pal_fs_open(path.c_str(), "rb");
+    if (!f) return ini;
+    std::string text;
+    char chunk[65536];
+    for (size_t n; (n = pal_fs_read(chunk, sizeof chunk, f)) > 0;) text.append(chunk, n);
+    pal_fs_close(f);
+    size_t at = 0;
+    while (at < text.size())
+    {
+        size_t eol = text.find('\n', at);
+        std::string raw = text.substr(at, eol == std::string::npos ? std::string::npos : eol - at);
+        at = eol == std::string::npos ? text.size() : eol + 1;
+        const char* line = raw.c_str();
+        std::string l = trim(line);
+        if (l.empty() || l[0] == ';') continue;
+        if (l[0] == '[')
+        {
+            size_t e = l.find(']');
+            ini.sections.push_back({trim(l.substr(1, e == std::string::npos ? std::string::npos : e - 1)), {}});
+            continue;
+        }
+        size_t eq = l.find('=');
+        if (eq == std::string::npos || ini.sections.empty()) continue;
+        ini.sections.back().second.push_back({trim(l.substr(0, eq)), trim(l.substr(eq + 1))});
+    }
+    return ini;
+}
+
+// copies a double-null list or a value the way GetPrivateProfileString does; returns the count it reports
+uint32_t ini_copy(char* out, uint32_t size, const std::vector<std::string>& items, bool list)
+{
+    if (!size) return 0;
+    if (!list)
+    {
+        const std::string& v = items.empty() ? std::string() : items[0];
+        uint32_t n = (uint32_t)std::min<size_t>(v.size(), size - 1);
+        memcpy(out, v.data(), n);
+        out[n] = 0;
+        return n;
+    }
+    uint32_t pos = 0;
+    for (const std::string& it : items)
+    {
+        if (pos + it.size() + 2 > size) { if (size >= 2) { out[size - 2] = out[size - 1] = 0; } return size - 2; }
+        memcpy(out + pos, it.c_str(), it.size() + 1);
+        pos += (uint32_t)it.size() + 1;
+    }
+    out[pos] = 0;
+    return pos;
+}
+
+// FNV_INI="uGridsToLoad:General=3;iSize W:Display=960": settings in the game's own "key:section" notation that answer
+// before any file does. The page's quality tuner (web/recomp/tuner.js) sets it for the settings the game reads only
+// at start-up, so no settings file has to be rewritten.
+// Settings are answered in this order:
+//   1. FNV_INI and FNV_INI_EXTRA: explicit overrides (tests, the browser's tuner); the last entry for a key wins;
+//   2. what the player saved through the game (WritePrivateProfileString), kept in "<file>.port" next to the file;
+//   3. FNV_INI_PRESET: a front end's defaults (the Linux graphics build's low preset);
+//   4. the file itself.
+// So the preset only fills in what the player has not chosen, and a menu change survives the next start.
+struct IniOverride { std::string key, section, value; };
+std::vector<IniOverride> parse_overrides(std::string text)
+{
+    std::vector<IniOverride> list;
+    {
+        size_t at = 0;
+        while (at < text.size())
+        {
+            size_t end = text.find(';', at);
+            std::string item = text.substr(at, end == std::string::npos ? std::string::npos : end - at);
+            at = end == std::string::npos ? text.size() : end + 1;
+            size_t colon = item.find(':'), eq = item.find('=', colon == std::string::npos ? 0 : colon);
+            if (colon == std::string::npos || eq == std::string::npos) continue;
+            list.push_back({trim(item.substr(0, colon)), trim(item.substr(colon + 1, eq - colon - 1)), trim(item.substr(eq + 1))});
+        }
+    }
+    return list;
+}
+const std::vector<IniOverride>& ini_overrides()
+{
+    static const std::vector<IniOverride> v = [] {
+        std::string text = getenv("FNV_INI") ? getenv("FNV_INI") : "";
+        if (const char* e = getenv("FNV_INI_EXTRA")) text = text + ";" + e;
+        return parse_overrides(text);
+    }();
+    return v;
+}
+const std::vector<IniOverride>& ini_defaults()
+{
+    static const std::vector<IniOverride> v = parse_overrides(getenv("FNV_INI_PRESET") ? getenv("FNV_INI_PRESET") : "");
+    return v;
+}
+bool find_override(const std::vector<IniOverride>& list, const char* app, const char* key, std::vector<std::string>& out)
+{
+    for (auto it = list.rbegin(); it != list.rend(); ++it)
+        if (!strcasecmp_portable(it->key.c_str(), key) && !strcasecmp_portable(it->section.c_str(), app))
+        {
+            out.push_back(it->value);
+            return true;
+        }
+    return false;
+}
+bool find_in(const Ini& ini, const char* app, const char* key, std::vector<std::string>& out)
+{
+    for (auto& s : ini.sections)
+        if (!strcasecmp_portable(s.first.c_str(), app))
+            for (auto& kv : s.second)
+                if (!strcasecmp_portable(kv.first.c_str(), key))
+                {
+                    std::string v = kv.second;
+                    if (v.size() >= 2 && (v[0] == '"' || v[0] == '\'') && v.back() == v[0]) v = v.substr(1, v.size() - 2);
+                    out.push_back(v);
+                    return true;
+                }
+    return false;
+}
+
+bool ini_lookup(const char* file, const char* app, const char* key, std::vector<std::string>& out)
+{
+    if (app && key)
+    {
+        if (find_override(ini_overrides(), app, key, out)) return true;
+        std::lock_guard<std::mutex> lk(g_ini_mx);
+        if (find_in(load_ini(host_path(file) + ".port"), app, key, out)) return true;
+        if (find_override(ini_defaults(), app, key, out)) return true;
+    }
+    std::lock_guard<std::mutex> lk(g_ini_mx);
+    const Ini& ini = load_ini(host_path(file));
+    if (!app)
+    {
+        for (auto& s : ini.sections) out.push_back(s.first);
+        return true;
+    }
+    for (auto& s : ini.sections)
+        if (!strcasecmp_portable(s.first.c_str(), app))
+        {
+            if (!key)
+            {
+                for (auto& kv : s.second) out.push_back(kv.first);
+                return true;
+            }
+            for (auto& kv : s.second)
+                if (!strcasecmp_portable(kv.first.c_str(), key))
+                {
+                    std::string v = kv.second;
+                    if (v.size() >= 2 && (v[0] == '"' || v[0] == '\'') && v.back() == v[0]) v = v.substr(1, v.size() - 2);
+                    out.push_back(v);
+                    return true;
+                }
+        }
+    return false;
+}
+
+// ---- low heap: guest-addressable host allocations (pal.h) --------------------------------------------------------
+}  // namespace (the low heap is public, pal.h)
+
+#if UINTPTR_MAX > 0xffffffffu
+// Size classes (16-byte steps to 256, then four per power of two) up to 256 KB, carved from 1 MB arena chunks and
+// recycled through per-class free lists; bigger blocks are mapped and unmapped whole. A 16-byte header in front of
+// each block: class (or kLowBigClass), magic, mapped size.
+namespace {
+const uint32_t kLowHdr = 16, kLowMagic = 0x4c564e46u /* "FNVL" */, kLowBigClass = 0xffffu, kLowChunk = 1u << 20;
+const uint32_t kLowMaxSmall = 256u << 10;
+std::mutex g_low_mx;
+std::vector<uint32_t> g_low_sizes;          // class -> block size (header included)
+std::vector<uint32_t> g_low_free;           // class -> first free block (the next one is stored in the block)
+uint32_t g_low_cur, g_low_end;              // the chunk being carved
+void low_init()
+{
+    for (uint32_t n = 32; n <= 256; n += 16) g_low_sizes.push_back(n);
+    for (uint32_t p = 256; p < kLowMaxSmall; p *= 2)
+        for (uint32_t k = 1; k <= 4; ++k) g_low_sizes.push_back(p + k * (p / 4));
+    g_low_free.assign(g_low_sizes.size(), 0);
+}
+}  // namespace
+
+void* low_alloc(size_t n)
+{
+    if (n > 0xf0000000u) return nullptr;
+    uint32_t need = (uint32_t)n + kLowHdr;
+    uint32_t a;
+    if (need > kLowMaxSmall)
+    {
+        uint32_t mapped = (need + 0xffffu) & ~0xffffu;
+        a = fnv_host_low_map(mapped);
+        if (!a) return nullptr;
+        M32(a) = kLowBigClass; M32(a + 4) = kLowMagic; M32(a + 8) = mapped;
+        return (void*)(uintptr_t)(a + kLowHdr);
+    }
+    std::lock_guard<std::mutex> lk(g_low_mx);
+    if (g_low_sizes.empty()) low_init();
+    uint32_t c = (uint32_t)(std::lower_bound(g_low_sizes.begin(), g_low_sizes.end(), need) - g_low_sizes.begin());
+    uint32_t size = g_low_sizes[c];
+    if ((a = g_low_free[c]))
+        g_low_free[c] = M32(a + kLowHdr);
+    else
+    {
+        if (g_low_end - g_low_cur < size)
+        {
+            uint32_t chunk = fnv_host_low_map(kLowChunk);
+            if (!chunk) return nullptr;
+            g_low_cur = chunk; g_low_end = chunk + kLowChunk;
+        }
+        a = g_low_cur;
+        g_low_cur += size;
+    }
+    M32(a) = c; M32(a + 4) = kLowMagic; M32(a + 8) = size;
+    return (void*)(uintptr_t)(a + kLowHdr);
+}
+void* low_calloc(size_t n, size_t size)
+{
+    if (size && n > 0xf0000000u / size) return nullptr;
+    void* p = low_alloc(n * size);
+    if (p) memset(p, 0, n * size);        // recycled small blocks hold old data; fresh pages are already zero
+    return p;
+}
+void low_free(void* p)
+{
+    if (!p) return;
+    uint32_t a = (uint32_t)(uintptr_t)p - kLowHdr;
+    if ((uintptr_t)p >> 32 || M32(a + 4) != kLowMagic)
+    {
+        static std::atomic<int> logged;
+        if (logged++ < 8)
+        {
+            char buf[96];
+            snprintf(buf, sizeof buf, "[low] free of %p: not a low-heap block (ignored)%c", p, 10);
+            fnv_host_log(buf);
+        }
+        return;
+    }
+    M32(a + 4) = 0;
+    uint32_t c = M32(a);
+    if (c == kLowBigClass)
+    {
+        fnv_host_low_unmap(a, M32(a + 8));
+        return;
+    }
+    std::lock_guard<std::mutex> lk(g_low_mx);
+    M32(a + kLowHdr) = g_low_free[c];
+    g_low_free[c] = a;
+}
+#else
+void* low_alloc(size_t n) { return malloc(n); }
+void* low_calloc(size_t n, size_t size) { return calloc(n, size); }
+void low_free(void* p) { free(p); }
+#endif
+
+namespace {
+
+// ---- heaps: size-prefixed blocks over the low heap ---------------------------------------------------------------
+const uint32_t kHeapHeader = 16;
+uint32_t heap_alloc(uint32_t size, bool zero)
+{
+    uint8_t* p = (uint8_t*)(zero ? low_calloc(1, size + kHeapHeader) : low_alloc(size + kHeapHeader));
+    if (!p) return 0;
+    pal_mem_add(PAL_MEM_HEAP, size);
+    memcpy(p, &size, 4);
+    memcpy(p + 4, "FNVH", 4);
+    return low_u32(p + kHeapHeader);
+}
+bool heap_ours(uint32_t p) { return p && !memcmp((void*)(uintptr_t)(p - kHeapHeader + 4), "FNVH", 4); }
+uint32_t heap_size(uint32_t p) { return M32(p - kHeapHeader); }
+void heap_free(uint32_t p)
+{
+    if (heap_ours(p))
+    {
+        pal_mem_add(PAL_MEM_HEAP, -(int64_t)heap_size(p));
+        memset((void*)(uintptr_t)(p - kHeapHeader + 4), 0, 4);
+        low_free((void*)(uintptr_t)(p - kHeapHeader));
+    }
+}
+
+// ---- thread start -----------------------------------------------------------------------------------------------
+thread_local jmp_buf* t_exit_jmp;
+thread_local uint32_t t_exit_code;
+
+std::chrono::steady_clock::time_point g_t0 = std::chrono::steady_clock::now();
+// The clocks report an uptime of an hour plus the run time: the game compares tick counts against times it initialises
+// to 0 (a near-zero GetTickCount let the loading-menu thread run ahead of start-up and crash on 0x126fac4)
+const uint64_t kUptimeMs = 3600000;
+uint32_t ticks() { return (uint32_t)(kUptimeMs + std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - g_t0).count()); }
+
+} // namespace
+
+namespace {
+int strcasecmp_portable(const char* a, const char* b)
+{
+    for (;; ++a, ++b)
+    {
+        int ca = tolower((unsigned char)*a), cb = tolower((unsigned char)*b);
+        if (ca != cb || !ca) return ca - cb;
+    }
+}
+
+#define A(i) harg(s, (i))
+#define RET(v, n) return hret(s, (uint32_t)(v), (n))
+
+// ---- errors, process -----------------------------------------------------------------------------------------
+void k_GetLastError(FnvCpu& s) { RET(t_last_error, 0); }
+void k_SetLastError(FnvCpu& s) { t_last_error = A(0); RET(0, 1); }
+void k_GetCurrentThreadId(FnvCpu& s) { RET(cur_tid(), 0); }
+void k_GetCurrentProcessId(FnvCpu& s) { RET(0x1234, 0); }
+void k_GetCurrentThread(FnvCpu& s) { RET(0xfffffffeu, 0); }
+void k_GetCurrentProcess(FnvCpu& s) { RET(0xffffffffu, 0); }
+void k_IsDebuggerPresent(FnvCpu& s) { RET(0, 0); }
+
+// ---- interlocked --------------------------------------------------------------------------------------------------
+uint32_t* gp(uint32_t a) { return (uint32_t*)(uintptr_t)a; }
+void k_InterlockedIncrement(FnvCpu& s) { RET(__atomic_add_fetch(gp(A(0)), 1u, __ATOMIC_SEQ_CST), 1); }
+void k_InterlockedDecrement(FnvCpu& s) { RET(__atomic_sub_fetch(gp(A(0)), 1u, __ATOMIC_SEQ_CST), 1); }
+void k_InterlockedExchange(FnvCpu& s) { RET(__atomic_exchange_n(gp(A(0)), A(1), __ATOMIC_SEQ_CST), 2); }
+void k_InterlockedExchangeAdd(FnvCpu& s) { RET(__atomic_fetch_add(gp(A(0)), A(1), __ATOMIC_SEQ_CST), 2); }
+void k_InterlockedCompareExchange(FnvCpu& s)
+{
+    uint32_t expected = A(2);
+    __atomic_compare_exchange_n(gp(A(0)), &expected, A(1), false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+    RET(expected, 3);                                 // the initial value, whether or not it was replaced
+}
+
+// ---- critical sections: DebugInfo (offset 0) holds the host mutex --------------------------------------------------
+std::mutex g_cs_init;
+std::recursive_mutex* cs_of(uint32_t cs)
+{
+    uint32_t m = __atomic_load_n(gp(cs), __ATOMIC_ACQUIRE);
+    if (m && m != 0xffffffffu) return (std::recursive_mutex*)(uintptr_t)m;
+    std::lock_guard<std::mutex> lk(g_cs_init);
+    m = M32(cs);
+    if (!m || m == 0xffffffffu)
+    {
+        m = low_u32(new (low_alloc(sizeof(std::recursive_mutex))) std::recursive_mutex);
+        __atomic_store_n(gp(cs), m, __ATOMIC_RELEASE);
+    }
+    return (std::recursive_mutex*)(uintptr_t)m;
+}
+void cs_init(uint32_t cs)
+{
+    memset((void*)(uintptr_t)cs, 0, 24);
+    M32(cs + 12) = 0;                                 // OwningThread
+    cs_of(cs);
+}
+void k_InitializeCriticalSection(FnvCpu& s) { cs_init(A(0)); RET(0, 1); }
+void k_InitializeCriticalSectionAndSpinCount(FnvCpu& s) { cs_init(A(0)); RET(1, 2); }
+void k_EnterCriticalSection(FnvCpu& s)
+{
+    uint32_t cs = A(0);
+    cs_of(cs)->lock();
+    M32(cs + 12) = cur_tid();
+    ++M32(cs + 8);                                    // RecursionCount (the game never reads it, the CRT might)
+    RET(0, 1);
+}
+void k_TryEnterCriticalSection(FnvCpu& s)
+{
+    uint32_t cs = A(0);
+    if (!cs_of(cs)->try_lock()) RET(0, 1);
+    M32(cs + 12) = cur_tid();
+    ++M32(cs + 8);
+    RET(1, 1);
+}
+void k_LeaveCriticalSection(FnvCpu& s)
+{
+    uint32_t cs = A(0);
+    if (--M32(cs + 8) == 0) M32(cs + 12) = 0;
+    cs_of(cs)->unlock();
+    RET(0, 1);
+}
+void k_DeleteCriticalSection(FnvCpu& s)
+{
+    uint32_t cs = A(0), m = M32(cs);
+    if (m && m != 0xffffffffu)
+    {
+        ((std::recursive_mutex*)(uintptr_t)m)->~recursive_mutex();
+        low_free((void*)(uintptr_t)m);
+    }
+    M32(cs) = 0;
+    RET(0, 1);
+}
+
+// ---- TLS ----------------------------------------------------------------------------------------------------------
+const uint32_t kTlsSlots = 1088;
+std::atomic<bool> g_tls_used[kTlsSlots];
+// Windows clears a slot in every thread when it is freed: TlsFree followed by a TlsAlloc that gets the same index
+// reads 0 everywhere, not what a thread stored for the slot's previous owner. A thread's value only counts when it
+// was stored in the slot's current generation. The model loader's queues keep a per-thread view in a slot: a save
+// load rebuilds them, and a stale view pointed at a freed queue (a jump to garbage at 0x0044ce65).
+std::atomic<uint32_t> g_tls_gen[kTlsSlots];
+thread_local uint32_t t_tls[kTlsSlots];
+thread_local uint32_t t_tls_gen[kTlsSlots];
+void k_TlsAlloc(FnvCpu& s)
+{
+    for (uint32_t i = 0; i < kTlsSlots; ++i)
+    {
+        bool f = false;
+        if (g_tls_used[i].compare_exchange_strong(f, true)) RET(i, 0);
+    }
+    RET(0xffffffffu, 0);
+}
+void k_TlsFree(FnvCpu& s)
+{
+    if (A(0) >= kTlsSlots || !g_tls_used[A(0)]) { set_err(87); RET(0, 1); }
+    g_tls_gen[A(0)].fetch_add(1);
+    g_tls_used[A(0)] = false;
+    RET(1, 1);
+}
+void k_TlsGetValue(FnvCpu& s)
+{
+    set_err(0);
+    uint32_t i = A(0);
+    RET(i < kTlsSlots && t_tls_gen[i] == g_tls_gen[i].load(std::memory_order_relaxed) ? t_tls[i] : 0, 1);
+}
+void k_TlsSetValue(FnvCpu& s)
+{
+    uint32_t i = A(0);
+    if (i < kTlsSlots)
+    {
+        t_tls[i] = A(1);
+        t_tls_gen[i] = g_tls_gen[i].load(std::memory_order_relaxed);
+    }
+    RET(1, 2);
+}
+
+// ---- waitable objects -------------------------------------------------------------------------------------------
+uint32_t named_or_new(const char* name, Obj* o, bool* existed)
+{
+    *existed = false;
+    if (name && *name)
+    {
+        std::lock_guard<std::mutex> lk(g_mx);
+        auto it = g_named.find(name);
+        if (it != g_named.end()) { *existed = true; delete o; return it->second; }
+    }
+    uint32_t h = new_handle(o);
+    if (name && *name)
+    {
+        std::lock_guard<std::mutex> lk(g_mx);
+        g_named[name] = h;
+    }
+    return h;
+}
+void k_CreateEventA(FnvCpu& s)
+{
+    Obj* o = new Obj;
+    o->type = OBJ_EVENT;
+    o->manual = A(1) != 0;
+    o->signaled = A(2) != 0;
+    bool existed;
+    uint32_t h = named_or_new(gstr(A(3)), o, &existed);
+    set_err(existed ? 183 : 0);
+    RET(h, 4);
+}
+void signal_event(uint32_t h, int how)               // 1 set, 0 reset, 2 pulse
+{
+    std::lock_guard<std::mutex> lk(g_mx);
+    if (Obj* o = get(h))
+    {
+        o->signaled = how != 0;
+        if (how) wake(o);
+    }
+}
+void k_SetEvent(FnvCpu& s) { signal_event(A(0), 1); RET(1, 1); }
+void k_ResetEvent(FnvCpu& s) { signal_event(A(0), 0); RET(1, 1); }
+void k_PulseEvent(FnvCpu& s) { signal_event(A(0), 1); signal_event(A(0), 0); RET(1, 1); }
+void k_CreateSemaphoreA(FnvCpu& s)
+{
+    Obj* o = new Obj;
+    o->type = OBJ_SEMAPHORE;
+    o->count = (int32_t)A(1);
+    o->max = (int32_t)A(2);
+    bool existed;
+    uint32_t h = named_or_new(gstr(A(3)), o, &existed);
+    set_err(existed ? 183 : 0);
+    RET(h, 4);
+}
+void k_ReleaseSemaphore(FnvCpu& s)
+{
+    std::lock_guard<std::mutex> lk(g_mx);
+    Obj* o = get(A(0));
+    if (!o) RET(0, 3);
+    if (A(2)) M32(A(2)) = (uint32_t)o->count;
+    if (o->count + (int32_t)A(1) > o->max) { set_err(298); RET(0, 3); }
+    o->count += (int32_t)A(1);
+    wake(o);
+    RET(1, 3);
+}
+void k_CreateMutexA(FnvCpu& s)
+{
+    Obj* o = new Obj;
+    o->type = OBJ_MUTEX;
+    if (A(1)) { o->owner = cur_tid(); o->recursion = 1; }
+    bool existed;
+    uint32_t h = named_or_new(gstr(A(2)), o, &existed);
+    set_err(existed ? 183 : 0);
+    RET(h, 3);
+}
+void k_ReleaseMutex(FnvCpu& s)
+{
+    std::lock_guard<std::mutex> lk(g_mx);
+    Obj* o = get(A(0));
+    if (!o || o->owner != cur_tid() || !o->recursion) RET(0, 1);
+    if (--o->recursion == 0) { o->owner = 0; wake(o); }
+    RET(1, 1);
+}
+void k_WaitForSingleObject(FnvCpu& s)
+{
+    uint32_t h = A(0);
+    bool ours;
+    {
+        std::lock_guard<std::mutex> lk(g_mx);
+        ours = get(h) != nullptr;
+    }
+    if (!ours)
+    {
+        int64_t r = fnv_host_wait_foreign(h, A(1));
+        static int logged;
+        if (logged++ < 20)
+        {
+            char buf[128];
+            snprintf(buf, sizeof buf, "[pal] wait on a foreign handle %08x (%u ms) -> %08x from %08x%c", h, A(1),
+                     (uint32_t)r, M32(s.esp), 10);
+            fnv_host_log(buf);
+        }
+        if (r >= 0) RET((uint32_t)r, 2);
+    }
+    RET(wait_many(1, &h, false, A(1)), 2);
+}
+void k_WaitForSingleObjectEx(FnvCpu& s) { uint32_t h = A(0); RET(wait_many(1, &h, false, A(1)), 3); }
+void k_WaitForMultipleObjects(FnvCpu& s)
+{
+    std::vector<uint32_t> hs(A(0));
+    for (uint32_t i = 0; i < A(0); ++i) hs[i] = M32(A(1) + 4 * i);
+    RET(wait_many(A(0), hs.data(), A(2) != 0, A(3)), 4);
+}
+void k_CloseHandle(FnvCpu& s)
+{
+    std::lock_guard<std::mutex> lk(g_mx);
+    uint32_t h = A(0);
+    Obj* o = get(h);
+    if (!o) RET(fnv_host_close_foreign(h) ? 1 : 1, 1);
+    if (o->type == OBJ_FILE && o->f) pal_fs_close(o->f);
+    if (o->type == OBJ_THREAD && !o->signaled) RET(1, 1);   // the thread still uses its object: keep it until it ends
+    for (auto it = g_named.begin(); it != g_named.end();)
+        it = it->second == h ? g_named.erase(it) : std::next(it);
+    g_objs[(h - kPalHandleBase) / 4] = nullptr;
+    wake(o);                                          // its waiters find the handle gone and return
+    delete o;
+    RET(1, 1);
+}
+
+// ---- threads --------------------------------------------------------------------------------------------------------
+void k_CreateThread(FnvCpu& s)
+{
+    uint32_t fn = A(2), arg = A(3), flags = A(4), ptid = A(5);
+    Obj* o = new Obj;
+    o->type = OBJ_THREAD;
+    o->suspend = (flags & 4) ? 1 : 0;              // CREATE_SUSPENDED
+    o->tid = g_next_tid.fetch_add(4);
+    uint32_t h = new_handle(o);
+    struct Start { uint32_t h, fn, arg, tid; };
+    o->os_thread = fnv_host_spawn([](void* p) {
+        Start st = *(Start*)p;
+        delete (Start*)p;
+        uint32_t h = st.h, fn = st.fn, arg = st.arg;
+        t_tid = st.tid;
+        {
+            std::unique_lock<std::mutex> lk(g_mx);
+            g_cv.wait(lk, [h] { Obj* o = get(h); return !o || o->suspend <= 0; });
+        }
+        jmp_buf jb;
+        t_exit_jmp = &jb;
+        uint32_t code;
+        if (setjmp(jb) == 0)
+            code = fnv_host_thread_main(fn, arg);
+        else
+            code = t_exit_code;                     // ExitThread
+        std::lock_guard<std::mutex> lk(g_mx);
+        if (Obj* o = get(h)) { o->exit_code = code; o->signaled = true; wake(o); }
+    }, new Start{h, fn, arg, o->tid});
+    if (ptid) M32(ptid) = o->tid;
+    RET(h, 6);
+}
+void k_ResumeThread(FnvCpu& s)
+{
+    std::lock_guard<std::mutex> lk(g_mx);
+    Obj* o = get(A(0));
+    if (!o) RET(0xffffffffu, 1);
+    int prev = o->suspend;
+    if (o->suspend > 0) --o->suspend;
+    g_cv.notify_all();
+    RET(prev, 1);
+}
+void k_SuspendThread(FnvCpu& s) { RET(0, 1); }      // not used for real by the game (logged by a trap if it matters)
+void k_ExitThread(FnvCpu& s)
+{
+    t_exit_code = A(0);
+    if (t_exit_jmp) longjmp(*t_exit_jmp, 1);
+    fnv_rtrap(s, 0, "ExitThread on a thread the PAL did not start");
+}
+void k_GetExitCodeThread(FnvCpu& s)
+{
+    std::lock_guard<std::mutex> lk(g_mx);
+    Obj* o = get(A(0));
+    if (A(1)) M32(A(1)) = o ? o->exit_code : 0;
+    RET(o != nullptr, 2);
+}
+void k_true2(FnvCpu& s) { RET(1, 2); }               // SetThreadAffinityMask-like no-ops
+// Priorities matter: the loading-menu thread lowers its own priority and polls state the main thread is still
+// creating (0x126fac4); at equal priority it got there first
+void k_SetThreadPriority(FnvCpu& s)
+{
+    uint32_t h = A(0);
+    int prio = (int)A(1);
+    if (h == 0xfffffffeu) { fnv_host_set_priority(0, prio); RET(1, 2); }
+    std::lock_guard<std::mutex> lk(g_mx);
+    Obj* o = get(h);
+    if (!o || o->type != OBJ_THREAD) RET(0, 2);
+    o->priority = prio;
+    if (o->os_thread) fnv_host_set_priority(o->os_thread, prio);
+    RET(1, 2);
+}
+void k_GetThreadPriorityReal(FnvCpu& s)
+{
+    std::lock_guard<std::mutex> lk(g_mx);
+    Obj* o = get(A(0));
+    RET(o ? (uint32_t)o->priority : 0u, 1);
+}
+void k_true1(FnvCpu& s) { RET(1, 1); }
+void k_SetThreadIdealProcessor(FnvCpu& s) { RET(0, 2); }
+void k_GetThreadPriority(FnvCpu& s) { RET(0, 1); }
+// Sleep on the game's main thread has to end on time: the game's frame limiter (BSTimer::Update, 0x00aa4ee0) sleeps
+// what is left of 10 ms every frame that was shorter, and a late return is a late frame. A timed wait in a browser
+// worker ends on the operating system's timer tick, which on Windows is 15.6 ms unless the browser has raised the
+// timer rate: measured, one frame in twelve took 25 ms instead of 10. So the main thread sleeps in 1 ms steps only
+// while those steps come back on time, and spins for the rest (always for the last millisecond and a half). Other
+// threads keep the plain sleep: several poll with Sleep(1), and spinning there would hold a core each.
+void sleep_on_time(uint32_t ms)
+{
+    using clock = std::chrono::steady_clock;
+    static std::atomic<bool> coarse{false};           // a step overshot: the timer is coarse, spin from now on
+    const auto end = clock::now() + std::chrono::milliseconds(ms);
+    while (!coarse.load(std::memory_order_relaxed))
+    {
+        auto left = std::chrono::duration<double, std::milli>(end - clock::now()).count();
+        if (left < 2.5) break;
+        auto t0 = clock::now();
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        if (std::chrono::duration<double, std::milli>(clock::now() - t0).count() > 2.5) coarse = true;
+    }
+    while (clock::now() < end) {}
+}
+void k_Sleep(FnvCpu& s)
+{
+    if (A(0) == 0) std::this_thread::yield();
+#ifdef __EMSCRIPTEN__
+    else if (A(0) <= 50 && fnv_host_is_main_thread()) sleep_on_time(A(0));
+#endif
+    else std::this_thread::sleep_for(std::chrono::milliseconds(A(0)));
+    RET(0, 1);
+}
+void k_SleepEx(FnvCpu& s) { std::this_thread::sleep_for(std::chrono::milliseconds(A(0))); RET(0, 2); }
+void k_SwitchToThread(FnvCpu& s) { std::this_thread::yield(); RET(1, 0); }
+
+// ---- time -----------------------------------------------------------------------------------------------------------
+void k_GetTickCount(FnvCpu& s) { RET(ticks(), 0); }
+void k_timeGetTime(FnvCpu& s) { RET(ticks(), 0); }
+void k_QueryPerformanceCounter(FnvCpu& s)
+{
+    uint64_t t = kUptimeMs * 1000 + (uint64_t)std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - g_t0).count();
+    M32(A(0)) = (uint32_t)t;
+    M32(A(0) + 4) = (uint32_t)(t >> 32);
+    RET(1, 1);
+}
+void k_QueryPerformanceFrequency(FnvCpu& s) { M32(A(0)) = 1000000; M32(A(0) + 4) = 0; RET(1, 1); }
+uint64_t now_filetime()
+{
+    auto us = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+    return (uint64_t)us * 10ull + 11644473600ull * 10000000ull;
+}
+void k_GetSystemTimeAsFileTime(FnvCpu& s) { put_filetime(A(0), now_filetime()); RET(0, 1); }
+void filetime_to_systemtime(uint64_t ft, uint32_t st)
+{
+    int64_t secs = (int64_t)(ft / 10000000ull) - 11644473600LL;
+    uint32_t ms = (uint32_t)((ft / 10000ull) % 1000);
+    int64_t days = secs / 86400, rem = secs % 86400;
+    if (rem < 0) { rem += 86400; --days; }
+    // civil from days (Howard Hinnant)
+    int64_t z = days + 719468, era = (z >= 0 ? z : z - 146096) / 146097;
+    uint32_t doe = (uint32_t)(z - era * 146097), yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    int64_t y = (int64_t)yoe + era * 400;
+    uint32_t doy = doe - (365 * yoe + yoe / 4 - yoe / 100), mp = (5 * doy + 2) / 153;
+    uint32_t d = doy - (153 * mp + 2) / 5 + 1, m = mp < 10 ? mp + 3 : mp - 9;
+    y += m <= 2;
+    uint16_t v[8] = {(uint16_t)y, (uint16_t)m, (uint16_t)((days + 4) % 7 < 0 ? (days + 4) % 7 + 7 : (days + 4) % 7),
+                     (uint16_t)d, (uint16_t)(rem / 3600), (uint16_t)(rem / 60 % 60), (uint16_t)(rem % 60), (uint16_t)ms};
+    memcpy((void*)(uintptr_t)st, v, 16);
+}
+void k_FileTimeToSystemTime(FnvCpu& s)
+{
+    uint64_t ft = M32(A(0)) | ((uint64_t)M32(A(0) + 4) << 32);
+    filetime_to_systemtime(ft, A(1));
+    RET(1, 2);
+}
+void k_FileTimeToLocalFileTime(FnvCpu& s) { M32(A(1)) = M32(A(0)); M32(A(1) + 4) = M32(A(0) + 4); RET(1, 2); }
+void k_CompareFileTime(FnvCpu& s)
+{
+    uint64_t a = M32(A(0)) | ((uint64_t)M32(A(0) + 4) << 32), b = M32(A(1)) | ((uint64_t)M32(A(1) + 4) << 32);
+    RET(a < b ? 0xffffffffu : a > b ? 1u : 0u, 2);
+}
+void k_GetSystemTime(FnvCpu& s) { filetime_to_systemtime(now_filetime(), A(0)); RET(0, 1); }
+void k_GetLocalTime(FnvCpu& s) { filetime_to_systemtime(now_filetime(), A(0)); RET(0, 1); }
+void k_GetTimeZoneInformation(FnvCpu& s) { memset((void*)(uintptr_t)A(0), 0, 172); RET(0, 1); }
+
+// ---- files ----------------------------------------------------------------------------------------------------------
+uint32_t g_std[3];
+void k_GetStdHandle(FnvCpu& s)
+{
+    int i = (int)(-10 - (int32_t)A(0));
+    if (i < 0 || i > 2) RET(0xffffffffu, 1);
+    if (!g_std[i])
+    {
+        Obj* o = new Obj;
+        o->type = OBJ_STD;
+        o->std_id = i;
+        g_std[i] = new_handle(o);
+    }
+    RET(g_std[i], 1);
+}
+void k_GetFileType(FnvCpu& s)
+{
+    std::lock_guard<std::mutex> lk(g_mx);
+    Obj* o = get(A(0));
+    RET(!o ? 0 : o->type == OBJ_FILE ? 1 : 2, 1);
+}
+thread_local std::string t_last_media;
+static bool fs_trace() { static const bool v = getenv("FNV_FS_TRACE") != nullptr; return v; }
+void k_CreateFileA(FnvCpu& s)
+{
+    std::string p = host_path(gstr(A(0)));
+    if (fs_trace()) { char b[600]; snprintf(b, sizeof b, "[fs] CreateFileA %s -> %s\n", gstr(A(0)), p.c_str()); fnv_host_log(b); }
+    uint32_t access = A(1), disp = A(4);
+    PalStat st;
+    bool exists = stat_path(p, st);
+    if (exists && st.dir) { set_err(5); RET(0xffffffffu, 7); }
+    const char* mode = "rb";
+    if (access & 0x40000000u)                          // GENERIC_WRITE
+    {
+        switch (disp)
+        {
+        case 1: if (exists) { set_err(80); RET(0xffffffffu, 7); } mode = "w+b"; break;   // CREATE_NEW
+        case 2: mode = "w+b"; break;                                                    // CREATE_ALWAYS
+        case 3: if (!exists) { set_err(2); RET(0xffffffffu, 7); } mode = "r+b"; break;  // OPEN_EXISTING
+        case 4: mode = exists ? "r+b" : "w+b"; break;                                   // OPEN_ALWAYS
+        case 5: if (!exists) { set_err(2); RET(0xffffffffu, 7); } mode = "w+b"; break;  // TRUNCATE_EXISTING
+        }
+    }
+    else if (!exists || disp == 1 || disp == 2)
+    {
+        if (!exists && (disp == 2 || disp == 4 || disp == 1))
+            mode = "w+b";
+        else { set_err(2); RET(0xffffffffu, 7); }
+    }
+    PalFile* f = pal_fs_open(p.c_str(), mode);
+    if (!f) { set_err(exists ? 32 : 3); RET(0xffffffffu, 7); }
+    if (p.size() > 4 && !strcasecmp_portable(p.c_str() + p.size() - 4, ".mp3")) t_last_media = pal_fs_resolve(p.c_str());
+    Obj* o = new Obj;
+    o->type = OBJ_FILE;
+    o->f = f;
+    o->path = p;
+    set_err(exists && (disp == 2 || disp == 4) ? 183 : 0);
+    RET(new_handle(o), 7);
+}
+Obj* file_of(uint32_t h)
+{
+    std::lock_guard<std::mutex> lk(g_mx);
+    Obj* o = get(h);
+    return o && (o->type == OBJ_FILE || o->type == OBJ_STD) ? o : nullptr;
+}
+void k_ReadFile(FnvCpu& s)
+{
+    Obj* o = file_of(A(0));
+    if (!o || !o->f) { if (A(3)) M32(A(3)) = 0; set_err(6); RET(0, 5); }
+    size_t n = pal_fs_read(gbuf(A(1)), A(2), o->f);
+    if (A(3)) M32(A(3)) = (uint32_t)n;
+    RET(1, 5);
+}
+void k_WriteFile(FnvCpu& s)
+{
+    Obj* o = file_of(A(0));
+    if (!o) { set_err(6); RET(0, 5); }
+    size_t n = A(2);
+    if (o->type == OBJ_STD)
+        fnv_host_log(std::string(gstr(A(1)), n).c_str());
+    else
+        n = pal_fs_write(gstr(A(1)), n, o->f);
+    if (A(3)) M32(A(3)) = (uint32_t)n;
+    RET(1, 5);
+}
+void k_SetFilePointer(FnvCpu& s)
+{
+    Obj* o = file_of(A(0));
+    if (!o || !o->f) { set_err(6); RET(0xffffffffu, 4); }
+    int64_t off = (int32_t)A(1);
+    if (A(2)) off = (int64_t)(((uint64_t)M32(A(2)) << 32) | A(1));
+    int whence = A(3) == 0 ? SEEK_SET : A(3) == 1 ? SEEK_CUR : SEEK_END;
+    if (pal_fs_seek(o->f, off, whence)) { set_err(131); RET(0xffffffffu, 4); }
+    int64_t pos = pal_fs_tell(o->f);
+    if (A(2)) M32(A(2)) = (uint32_t)((uint64_t)pos >> 32);
+    set_err(0);
+    RET((uint32_t)pos, 4);
+}
+void k_GetFileSize(FnvCpu& s)
+{
+    Obj* o = file_of(A(0));
+    if (!o || !o->f) { set_err(6); RET(0xffffffffu, 2); }
+    int64_t cur = pal_fs_tell(o->f);
+    pal_fs_seek(o->f, 0, SEEK_END);
+    int64_t size = pal_fs_tell(o->f);
+    pal_fs_seek(o->f, cur, SEEK_SET);
+    if (A(1)) M32(A(1)) = (uint32_t)((uint64_t)size >> 32);
+    RET((uint32_t)size, 2);
+}
+void k_GetFileSizeEx(FnvCpu& s)
+{
+    Obj* o = file_of(A(0));
+    if (!o || !o->f) { set_err(6); RET(0, 2); }
+    int64_t cur = pal_fs_tell(o->f);
+    pal_fs_seek(o->f, 0, SEEK_END);
+    int64_t size = pal_fs_tell(o->f);
+    pal_fs_seek(o->f, cur, SEEK_SET);
+    M32(A(1)) = (uint32_t)size;
+    M32(A(1) + 4) = (uint32_t)((uint64_t)size >> 32);
+    RET(1, 2);
+}
+void k_FlushFileBuffers(FnvCpu& s) { if (Obj* o = file_of(A(0))) if (o->f) pal_fs_flush(o->f); RET(1, 1); }
+void k_SetEndOfFile(FnvCpu& s) { RET(1, 1); }        // only used after full rewrites here
+void k_GetFileTime(FnvCpu& s)
+{
+    Obj* o = file_of(A(0));
+    PalStat st;
+    if (!o || !stat_path(o->path, st)) { set_err(6); RET(0, 4); }
+    uint64_t ft = to_filetime(st.mtime);
+    put_filetime(A(1), ft);
+    put_filetime(A(2), ft);
+    put_filetime(A(3), ft);
+    RET(1, 4);
+}
+void k_GetFileAttributesA(FnvCpu& s)
+{
+    PalStat st;
+    if (!stat_path(host_path(gstr(A(0))), st))
+    {
+        if (fs_trace()) { char b[600]; snprintf(b, sizeof b, "[fs] GetFileAttributesA %s: missing\n", gstr(A(0))); fnv_host_log(b); }
+        set_err(2); RET(0xffffffffu, 1);
+    }
+    RET(st.dir ? 0x10u : 0x20u, 1);
+}
+void k_CreateDirectoryA(FnvCpu& s)
+{
+    std::string p = host_path(gstr(A(0)));
+    PalStat st;
+    if (stat_path(p, st)) { set_err(183); RET(0, 2); }
+    RET(pal_fs_mkdir(p.c_str()), 2);
+}
+void k_DeleteFileA(FnvCpu& s) { RET(pal_fs_remove(host_path(gstr(A(0))).c_str()), 1); }
+void k_MoveFileA(FnvCpu& s) { RET(pal_fs_rename(host_path(gstr(A(0))).c_str(), host_path(gstr(A(1))).c_str()), 2); }
+void k_CopyFileA(FnvCpu& s)
+{
+    const std::string from = host_path(gstr(A(0))), to = host_path(gstr(A(1)));
+    if (pal_fs_copy(from.c_str(), to.c_str(), A(2) != 0)) RET(1, 3);
+    PalStat st;
+    if (!stat_path(from, st)) set_err(2); // ERROR_FILE_NOT_FOUND
+    else if (A(2) && stat_path(to, st)) set_err(80); // ERROR_FILE_EXISTS
+    else set_err(5); // ERROR_ACCESS_DENIED
+    RET(0, 3);
+}
+void k_FindFirstFileA(FnvCpu& s)
+{
+    std::string pat = host_path(gstr(A(0)));
+    size_t slash = pat.find_last_of("\\/");
+    std::string dir = slash == std::string::npos ? "." : pat.substr(0, slash), name = slash == std::string::npos ? pat : pat.substr(slash + 1);
+    Obj* o = new Obj;
+    o->type = OBJ_FIND;
+    if (name.find_first_of("*?") == std::string::npos)
+    {
+        PalStat st;
+        if (stat_path(pat, st)) o->found.push_back(pat);
+    }
+    else
+    {
+        std::vector<std::string> names;
+        pal_fs_list(dir.c_str(), names);
+        for (const std::string& n : names)
+            if (wild_match(name.c_str(), n.c_str()))
+                o->found.push_back(dir + "/" + n);
+    }
+    if (o->found.empty()) { delete o; set_err(2); RET(0xffffffffu, 2); }
+    fill_find(A(1), o->found[0]);
+    o->next = 1;
+    RET(new_handle(o), 2);
+}
+void k_FindNextFileA(FnvCpu& s)
+{
+    Obj* o;
+    {
+        std::lock_guard<std::mutex> lk(g_mx);
+        o = get(A(0));
+    }
+    if (!o || o->type != OBJ_FIND || o->next >= o->found.size()) { set_err(18); RET(0, 2); }
+    fill_find(A(1), o->found[o->next++]);
+    RET(1, 2);
+}
+void k_FindClose(FnvCpu& s)
+{
+    std::lock_guard<std::mutex> lk(g_mx);
+    uint32_t h = A(0);
+    if (Obj* o = get(h)) { g_objs[(h - kPalHandleBase) / 4] = nullptr; delete o; }
+    RET(1, 1);
+}
+
+// ---- INI ------------------------------------------------------------------------------------------------------------
+void k_GetPrivateProfileStringA(FnvCpu& s)
+{
+    const char *app = gstr(A(0)), *key = gstr(A(1)), *def = gstr(A(2)), *file = gstr(A(5));
+    char* out = gbuf(A(3));
+    uint32_t size = A(4);
+    std::vector<std::string> items;
+    bool list = !app || !key;
+    if (!file || !ini_lookup(file, app, key, items))
+    {
+        items.clear();
+        if (!list) items.push_back(def ? trim(def) : std::string());
+    }
+    RET(ini_copy(out, size, items, list), 6);
+}
+void k_GetPrivateProfileIntA(FnvCpu& s)
+{
+    std::vector<std::string> items;
+    if (!ini_lookup(gstr(A(3)), gstr(A(0)), gstr(A(1)), items) || items.empty()) RET(A(2), 4);
+    RET((uint32_t)strtol(items[0].c_str(), nullptr, 0), 4);
+}
+// Set (value), delete (value null) or drop a whole section (key null) in an INI file, keeping every other line.
+bool ini_write(const std::string& path, const char* app, const char* key, const char* value)
+{
+    std::string text;
+    if (PalFile* f = pal_fs_open(path.c_str(), "rb"))
+    {
+        char chunk[65536];
+        for (size_t n; (n = pal_fs_read(chunk, sizeof chunk, f)) > 0;) text.append(chunk, n);
+        pal_fs_close(f);
+    }
+    std::vector<std::string> lines;
+    for (size_t at = 0; at < text.size();)
+    {
+        size_t eol = text.find('\n', at);
+        std::string l = text.substr(at, eol == std::string::npos ? std::string::npos : eol - at);
+        if (!l.empty() && l.back() == '\r') l.pop_back();
+        lines.push_back(l);
+        at = eol == std::string::npos ? text.size() : eol + 1;
+    }
+    int sec = -1, end = (int)lines.size(), hit = -1;
+    for (int i = 0; i < (int)lines.size(); ++i)
+    {
+        std::string t = trim(lines[i]);
+        if (!t.empty() && t[0] == '[')
+        {
+            if (sec >= 0) { end = i; break; }
+            size_t e = t.find(']');
+            if (!strcasecmp_portable(trim(t.substr(1, e == std::string::npos ? std::string::npos : e - 1)).c_str(), app)) sec = i;
+            continue;
+        }
+        if (sec < 0 || !key || t.empty() || t[0] == ';') continue;
+        size_t eq = t.find('=');
+        if (eq != std::string::npos && !strcasecmp_portable(trim(t.substr(0, eq)).c_str(), key)) hit = i;
+    }
+    if (!key)
+    {
+        if (sec < 0) return true;
+        lines.erase(lines.begin() + sec, lines.begin() + end);
+    }
+    else if (!value) { if (hit >= 0) lines.erase(lines.begin() + hit); else return true; }
+    else
+    {
+        std::string line = std::string(key) + "=" + value;
+        if (hit >= 0) { if (lines[hit] == line) return true; lines[hit] = line; }
+        else if (sec >= 0)
+        {
+            int at = end;                                   // after the section's last non-blank line
+            while (at > sec + 1 && trim(lines[at - 1]).empty()) --at;
+            lines.insert(lines.begin() + at, line);
+        }
+        else { lines.push_back("[" + std::string(app) + "]"); lines.push_back(line); }
+    }
+    std::string out;
+    for (auto& l : lines) out += l + "\r\n";
+    PalFile* f = pal_fs_open(path.c_str(), "w+b");
+    if (!f) return false;
+    pal_fs_write(out.data(), out.size(), f);
+    pal_fs_close(f);
+    g_ini.erase(lower(path));
+    return true;
+}
+// WritePrivateProfileStringA(app, key, value, file): the game saves its settings menu here. The file gets the change,
+// and "<file>.port" records it as the player's own choice (it then outranks the front end's preset, see ini_lookup).
+void k_WritePrivateProfileStringA(FnvCpu& s)
+{
+    const char *app = gstr(A(0)), *key = gstr(A(1)), *value = gstr(A(2)), *file = gstr(A(3));
+    if (!app || !file) RET(0, 4);
+    std::string path = host_path(file);
+    bool ok;
+    {
+        std::lock_guard<std::mutex> lk(g_ini_mx);
+        ok = ini_write(path, app, key, value) && ini_write(path + ".port", app, key, value);
+    }
+    static int logged;
+    if (logged < 400)
+    {
+        ++logged;
+        char m[300];
+        snprintf(m, sizeof m, "[ini] saved [%s] %s=%s in %s%s\n", app, key ? key : "(section)", value ? value : "(deleted)",
+                 file, ok ? "" : " (failed)");
+        fnv_host_log(m);
+    }
+    RET(ok ? 1 : 0, 4);
+}
+
+// ---- heaps ------------------------------------------------------------------------------------------------------------
+void k_HeapCreate(FnvCpu& s) { Obj* o = new Obj; o->type = OBJ_HEAP; RET(new_handle(o), 3); }
+void k_GetProcessHeap(FnvCpu& s)
+{
+    static uint32_t h = [] { Obj* o = new Obj; o->type = OBJ_HEAP; return new_handle(o); }();
+    RET(h, 0);
+}
+void k_HeapDestroy(FnvCpu& s) { RET(1, 1); }
+void k_HeapAlloc(FnvCpu& s) { RET(heap_alloc(A(2), (A(1) & 8) != 0), 3); }
+void k_HeapFree(FnvCpu& s) { heap_free(A(2)); RET(1, 3); }
+void k_HeapSize(FnvCpu& s) { RET(heap_ours(A(2)) ? heap_size(A(2)) : 0xffffffffu, 3); }
+void k_HeapReAlloc(FnvCpu& s)
+{
+    uint32_t p = A(2), size = A(3);
+    if (!p) RET(heap_alloc(size, (A(1) & 8) != 0), 4);
+    uint32_t old = heap_ours(p) ? heap_size(p) : 0;
+    if (A(1) & 0x10) RET(size <= old ? p : 0, 4);       // HEAP_REALLOC_IN_PLACE_ONLY
+    uint32_t q = heap_alloc(size, (A(1) & 8) != 0);
+    if (!q) RET(0, 4);
+    memcpy((void*)(uintptr_t)q, (void*)(uintptr_t)p, std::min(old, size));
+    heap_free(p);
+    RET(q, 4);
+}
+void k_HeapValidate(FnvCpu& s) { RET(1, 3); }
+void k_LocalAlloc(FnvCpu& s) { RET(heap_alloc(A(1), (A(0) & 0x40) != 0), 2); }
+void k_LocalFree(FnvCpu& s) { heap_free(A(0)); RET(0, 1); }
+void k_GlobalAlloc(FnvCpu& s) { RET(heap_alloc(A(1), (A(0) & 0x40) != 0), 2); }
+void k_GlobalFree(FnvCpu& s) { heap_free(A(0)); RET(0, 1); }
+
+// ---- strings and code pages -----------------------------------------------------------------------------------------
+void k_lstrcpyA(FnvCpu& s) { strcpy(gbuf(A(0)), gstr(A(1))); RET(A(0), 2); }
+void k_lstrcatA(FnvCpu& s) { strcat(gbuf(A(0)), gstr(A(1))); RET(A(0), 2); }
+void k_lstrlenA(FnvCpu& s) { RET(A(0) ? strlen(gstr(A(0))) : 0, 1); }
+void k_lstrcmpiA(FnvCpu& s) { RET((uint32_t)strcasecmp_portable(gstr(A(0)), gstr(A(1))), 2); }
+void k_GetACP(FnvCpu& s) { RET(1252, 0); }
+void k_GetOEMCP(FnvCpu& s) { RET(437, 0); }
+void k_IsValidCodePage(FnvCpu& s) { RET(1, 1); }
+void k_GetCPInfo(FnvCpu& s)
+{
+    uint32_t p = A(1);
+    memset((void*)(uintptr_t)p, 0, 20);
+    M32(p) = 1;                                          // MaxCharSize
+    M8(p + 4) = '?';                                     // DefaultChar
+    RET(1, 2);
+}
+void k_MultiByteToWideChar(FnvCpu& s)
+{
+    const uint8_t* src = (const uint8_t*)gstr(A(2));
+    int32_t n = (int32_t)A(3);
+    if (n < 0) n = (int32_t)strlen((const char*)src) + 1;
+    uint32_t dst = A(4), cap = A(5);
+    if (!cap) RET(n, 6);
+    int32_t k = std::min<int32_t>(n, (int32_t)cap);
+    for (int32_t i = 0; i < k; ++i) *(uint16_t*)(uintptr_t)(dst + 2 * i) = src[i];
+    RET(k, 6);
+}
+void k_WideCharToMultiByte(FnvCpu& s)
+{
+    const uint16_t* src = (const uint16_t*)(uintptr_t)A(2);
+    int32_t n = (int32_t)A(3);
+    if (n < 0) { n = 0; while (src[n]) ++n; ++n; }
+    uint32_t dst = A(4), cap = A(5);
+    if (!cap) RET(n, 8);
+    int32_t k = std::min<int32_t>(n, (int32_t)cap);
+    for (int32_t i = 0; i < k; ++i) M8(dst + i) = src[i] < 256 ? (uint8_t)src[i] : '?';
+    RET(k, 8);
+}
+void k_LCMapStringW(FnvCpu& s)
+{
+    uint32_t flags = A(1);
+    const uint16_t* src = (const uint16_t*)(uintptr_t)A(2);
+    int32_t n = (int32_t)A(3);
+    if (n < 0) { n = 0; while (src[n]) ++n; ++n; }
+    uint32_t dst = A(4), cap = A(5);
+    if (!cap) RET(n, 6);
+    int32_t k = std::min<int32_t>(n, (int32_t)cap);
+    for (int32_t i = 0; i < k; ++i)
+    {
+        uint16_t c = src[i];
+        if ((flags & 0x100) && c < 128) c = (uint16_t)tolower(c);
+        if ((flags & 0x200) && c < 128) c = (uint16_t)toupper(c);
+        *(uint16_t*)(uintptr_t)(dst + 2 * i) = c;
+    }
+    RET(k, 6);
+}
+void k_GetStringTypeW(FnvCpu& s)
+{
+    const uint16_t* src = (const uint16_t*)(uintptr_t)A(1);
+    int32_t n = (int32_t)A(2);
+    if (n < 0) { n = 0; while (src[n]) ++n; ++n; }
+    uint16_t* out = (uint16_t*)(uintptr_t)A(3);
+    for (int32_t i = 0; i < n; ++i)
+    {
+        int c = src[i] < 256 ? src[i] : 0;
+        uint16_t t = 0;
+        if (isupper(c)) t |= 1;
+        if (islower(c)) t |= 2;
+        if (isdigit(c)) t |= 4;
+        if (isspace(c)) t |= 8;
+        if (ispunct(c)) t |= 0x10;
+        if (iscntrl(c)) t |= 0x20;
+        if (c == ' ' || c == '\t') t |= 0x40;
+        if (isxdigit(c)) t |= 0x80;
+        if (isalpha(c)) t |= 0x100;
+        out[i] = t;
+    }
+    RET(1, 4);
+}
+
+// ---- process information --------------------------------------------------------------------------------------------
+void k_GetCommandLineA(FnvCpu& s) { static char cl[] = "\"FalloutNV.exe\""; RET((uintptr_t)cl, 0); }
+void k_GetCommandLineW(FnvCpu& s) { static uint16_t cl[] = {'F', 'a', 'l', 'l', 'o', 'u', 't', 'N', 'V', '.', 'e', 'x', 'e', 0}; RET((uintptr_t)cl, 0); }
+void k_GetStartupInfoA(FnvCpu& s) { memset((void*)(uintptr_t)A(0), 0, 68); M32(A(0)) = 68; RET(0, 1); }
+void k_GetEnvironmentStringsW(FnvCpu& s) { static uint16_t env[2] = {0, 0}; RET((uintptr_t)env, 0); }
+void k_GetEnvironmentStringsA(FnvCpu& s) { static char env[2] = {0, 0}; RET((uintptr_t)env, 0); }
+void k_GetEnvironmentVariableA(FnvCpu& s) { set_err(203); RET(0, 3); }
+void k_SetHandleCount(FnvCpu& s) { RET(A(0), 1); }
+void k_GetVersionExA(FnvCpu& s)
+{
+    uint32_t p = A(0);
+    M32(p + 4) = 6; M32(p + 8) = 1; M32(p + 12) = 7601; M32(p + 16) = 2;   // Windows 7 SP1, NT platform
+    strcpy(gbuf(p + 20), "Service Pack 1");
+    RET(1, 1);
+}
+void k_GetVersion(FnvCpu& s) { RET(0x1db10106u, 0); }
+void k_GetSystemInfo(FnvCpu& s)
+{
+    uint32_t p = A(0);
+    memset((void*)(uintptr_t)p, 0, 36);
+    M32(p + 4) = 4096;                                  // page size
+    M32(p + 8) = 0x10000; M32(p + 12) = 0x7ffeffff;     // application address range
+    M32(p + 16) = 0xf;                                  // active processor mask
+    M32(p + 20) = 4;                                    // processors
+    M32(p + 24) = 586;
+    M32(p + 28) = 0x10000;                              // allocation granularity
+    RET(0, 1);
+}
+void k_GlobalMemoryStatusEx(FnvCpu& s)
+{
+    uint32_t p = A(0);
+    uint64_t v[7] = {4ull << 30, 3ull << 30, 8ull << 30, 6ull << 30, 2ull << 30, 1ull << 30, 0};
+    M32(p + 4) = 25;
+    memcpy((void*)(uintptr_t)(p + 8), v, sizeof v);
+    RET(1, 1);
+}
+void k_GlobalMemoryStatus(FnvCpu& s)
+{
+    uint32_t p = A(0);
+    uint32_t v[8] = {32, 25, 0x7fffffff, 0x60000000, 0x7fffffff, 0x60000000, 0x7ffe0000, 0x40000000};
+    memcpy((void*)(uintptr_t)p, v, sizeof v);
+    RET(0, 1);
+}
+void k_GetUserNameA(FnvCpu& s) { strcpy(gbuf(A(0)), "Player"); if (A(1)) M32(A(1)) = 7; RET(1, 2); }
+void k_GetComputerNameA(FnvCpu& s) { strcpy(gbuf(A(0)), "PC"); if (A(1)) M32(A(1)) = 2; RET(1, 2); }
+void k_GetCurrentDirectoryA(FnvCpu& s)
+{
+    std::string d = pal_fs_cwd();
+    if (A(0) <= d.size()) RET(d.size() + 1, 2);
+    strcpy(gbuf(A(1)), d.c_str());
+    RET(d.size(), 2);
+}
+void k_RaiseException(FnvCpu& s)
+{
+    if (A(0) == 0x406D1388u)                            // SetThreadName for a debugger: name the OS thread
+    {
+        // THREADNAME_INFO {0x1000, name, thread id (-1: the caller), flags}
+        uint32_t info = A(3);
+        if (A(2) >= 3 && info && M32(info) == 0x1000u && M32(info + 4))
+        {
+            const char* name = gstr(M32(info + 4));
+            uint32_t tid = M32(info + 8);
+            uintptr_t token = 0;
+            bool found = tid == 0xffffffffu || tid == cur_tid();
+            if (!found)
+            {
+                std::lock_guard<std::mutex> lk(g_mx);
+                for (Obj* o : g_objs)
+                    if (o && o->type == OBJ_THREAD && o->tid == tid && o->os_thread) { token = o->os_thread; found = true; break; }
+            }
+            if (found) fnv_host_set_thread_name(token, name);
+            char buf[128];
+            snprintf(buf, sizeof buf, "[thread] %08x named \"%s\"%s\n", tid, name, found ? "" : " (unknown thread)");
+            fnv_host_log(buf);
+        }
+        RET(0, 4);
+    }
+    char buf[128];
+    snprintf(buf, sizeof buf, "RaiseException(%08x): guest SEH dispatch is not implemented yet", A(0));
+    fnv_rtrap(s, M32(s.esp), buf);
+}
+void k_OutputDebugStringA(FnvCpu& s) { fnv_host_log("[dbgstr] "); fnv_host_log(gstr(A(0))); RET(0, 1); }
+void k_RegOpenKeyExA(FnvCpu& s) { RET(2, 5); }          // ERROR_FILE_NOT_FOUND: no registry
+void k_RegQueryValueExA(FnvCpu& s) { RET(2, 6); }
+void k_RegCloseKey(FnvCpu& s) { RET(0, 1); }
+void k_RegCreateKeyExA(FnvCpu& s) { RET(5, 9); }
+void k_RegSetValueExA(FnvCpu& s) { RET(5, 6); }
+
+const PalEntry kKernel[] = {
+    {"GetLastError", k_GetLastError}, {"SetLastError", k_SetLastError},
+    {"GetCurrentThreadId", k_GetCurrentThreadId}, {"GetCurrentProcessId", k_GetCurrentProcessId},
+    {"GetCurrentThread", k_GetCurrentThread}, {"GetCurrentProcess", k_GetCurrentProcess},
+    {"IsDebuggerPresent", k_IsDebuggerPresent},
+    {"InterlockedIncrement", k_InterlockedIncrement}, {"InterlockedDecrement", k_InterlockedDecrement},
+    {"InterlockedExchange", k_InterlockedExchange}, {"InterlockedExchangeAdd", k_InterlockedExchangeAdd},
+    {"InterlockedCompareExchange", k_InterlockedCompareExchange},
+    {"InitializeCriticalSection", k_InitializeCriticalSection},
+    {"InitializeCriticalSectionAndSpinCount", k_InitializeCriticalSectionAndSpinCount},
+    {"EnterCriticalSection", k_EnterCriticalSection}, {"TryEnterCriticalSection", k_TryEnterCriticalSection},
+    {"LeaveCriticalSection", k_LeaveCriticalSection}, {"DeleteCriticalSection", k_DeleteCriticalSection},
+    {"TlsAlloc", k_TlsAlloc}, {"TlsFree", k_TlsFree}, {"TlsGetValue", k_TlsGetValue}, {"TlsSetValue", k_TlsSetValue},
+    {"CreateEventA", k_CreateEventA}, {"SetEvent", k_SetEvent}, {"ResetEvent", k_ResetEvent}, {"PulseEvent", k_PulseEvent},
+    {"CreateSemaphoreA", k_CreateSemaphoreA}, {"ReleaseSemaphore", k_ReleaseSemaphore},
+    {"CreateMutexA", k_CreateMutexA}, {"ReleaseMutex", k_ReleaseMutex},
+    {"WaitForSingleObject", k_WaitForSingleObject}, {"WaitForSingleObjectEx", k_WaitForSingleObjectEx},
+    {"WaitForMultipleObjects", k_WaitForMultipleObjects}, {"CloseHandle", k_CloseHandle},
+    {"CreateThread", k_CreateThread}, {"ResumeThread", k_ResumeThread}, {"SuspendThread", k_SuspendThread},
+    {"ExitThread", k_ExitThread}, {"GetExitCodeThread", k_GetExitCodeThread},
+    {"SetThreadPriority", k_SetThreadPriority}, {"SetThreadAffinityMask", k_true2}, {"SetThreadIdealProcessor", k_SetThreadIdealProcessor},
+    {"GetThreadPriority", k_GetThreadPriorityReal}, {"SetPriorityClass", k_true2},
+    {"Sleep", k_Sleep}, {"SleepEx", k_SleepEx}, {"SwitchToThread", k_SwitchToThread},
+    {"GetTickCount", k_GetTickCount}, {"timeGetTime", k_timeGetTime},
+    {"QueryPerformanceCounter", k_QueryPerformanceCounter}, {"QueryPerformanceFrequency", k_QueryPerformanceFrequency},
+    {"GetSystemTimeAsFileTime", k_GetSystemTimeAsFileTime}, {"FileTimeToSystemTime", k_FileTimeToSystemTime},
+    {"FileTimeToLocalFileTime", k_FileTimeToLocalFileTime}, {"CompareFileTime", k_CompareFileTime},
+    {"GetSystemTime", k_GetSystemTime}, {"GetLocalTime", k_GetLocalTime}, {"GetTimeZoneInformation", k_GetTimeZoneInformation},
+    {"GetStdHandle", k_GetStdHandle}, {"GetFileType", k_GetFileType}, {"CreateFileA", k_CreateFileA},
+    {"ReadFile", k_ReadFile}, {"WriteFile", k_WriteFile}, {"SetFilePointer", k_SetFilePointer},
+    {"GetFileSize", k_GetFileSize}, {"GetFileSizeEx", k_GetFileSizeEx}, {"FlushFileBuffers", k_FlushFileBuffers},
+    {"SetEndOfFile", k_SetEndOfFile}, {"GetFileTime", k_GetFileTime}, {"GetFileAttributesA", k_GetFileAttributesA},
+    {"CreateDirectoryA", k_CreateDirectoryA}, {"DeleteFileA", k_DeleteFileA}, {"MoveFileA", k_MoveFileA},
+    {"CopyFileA", k_CopyFileA},
+    {"FindFirstFileA", k_FindFirstFileA}, {"FindNextFileA", k_FindNextFileA}, {"FindClose", k_FindClose},
+    {"GetPrivateProfileStringA", k_GetPrivateProfileStringA}, {"GetPrivateProfileIntA", k_GetPrivateProfileIntA},
+    {"WritePrivateProfileStringA", k_WritePrivateProfileStringA},
+    {"HeapCreate", k_HeapCreate}, {"GetProcessHeap", k_GetProcessHeap}, {"HeapDestroy", k_HeapDestroy},
+    {"HeapAlloc", k_HeapAlloc}, {"HeapFree", k_HeapFree}, {"HeapSize", k_HeapSize}, {"HeapReAlloc", k_HeapReAlloc},
+    {"HeapValidate", k_HeapValidate}, {"LocalAlloc", k_LocalAlloc}, {"LocalFree", k_LocalFree},
+    {"GlobalAlloc", k_GlobalAlloc}, {"GlobalFree", k_GlobalFree},
+    {"lstrcpyA", k_lstrcpyA}, {"lstrcatA", k_lstrcatA}, {"lstrlenA", k_lstrlenA}, {"lstrcmpiA", k_lstrcmpiA},
+    {"GetACP", k_GetACP}, {"GetOEMCP", k_GetOEMCP}, {"IsValidCodePage", k_IsValidCodePage}, {"GetCPInfo", k_GetCPInfo},
+    {"MultiByteToWideChar", k_MultiByteToWideChar}, {"WideCharToMultiByte", k_WideCharToMultiByte},
+    {"LCMapStringW", k_LCMapStringW}, {"GetStringTypeW", k_GetStringTypeW},
+    {"GetCommandLineA", k_GetCommandLineA}, {"GetCommandLineW", k_GetCommandLineW}, {"GetStartupInfoA", k_GetStartupInfoA},
+    {"GetEnvironmentStringsW", k_GetEnvironmentStringsW}, {"GetEnvironmentStrings", k_GetEnvironmentStringsA},
+    {"FreeEnvironmentStringsW", k_true1}, {"FreeEnvironmentStringsA", k_true1},
+    {"GetEnvironmentVariableA", k_GetEnvironmentVariableA}, {"SetHandleCount", k_SetHandleCount},
+    {"GetVersionExA", k_GetVersionExA}, {"GetVersion", k_GetVersion}, {"GetSystemInfo", k_GetSystemInfo},
+    {"GlobalMemoryStatusEx", k_GlobalMemoryStatusEx}, {"GlobalMemoryStatus", k_GlobalMemoryStatus},
+    {"GetUserNameA", k_GetUserNameA}, {"GetComputerNameA", k_GetComputerNameA},
+    {"GetCurrentDirectoryA", k_GetCurrentDirectoryA}, {"RaiseException", k_RaiseException},
+    {"OutputDebugStringA", k_OutputDebugStringA},
+    {"RegOpenKeyExA", k_RegOpenKeyExA}, {"RegQueryValueExA", k_RegQueryValueExA}, {"RegCloseKey", k_RegCloseKey},
+    {"RegCreateKeyExA", k_RegCreateKeyExA}, {"RegSetValueExA", k_RegSetValueExA},
+    {nullptr, nullptr}};
+} // namespace
+
+const char* pal_media_last_open() { return t_last_media.c_str(); }
+const PalEntry* pal_kernel_entries() { return kKernel; }

@@ -1,0 +1,12 @@
+# Lifted functions wrapped by hand-written hooks in fnv_hooks.cpp (tools/recomp.py renames the lifted body f_X_orig).
+00b660d0   # BSShaderAccumulator::BSShaderAccumulator: second batch renderer for MT rendering
+00448cc0   # ModelLoader::ProcessQueuedTasks: stats (FNV_HOOK_STATS), per-frame bucket walk
+007fae70   # FORenderedMenu::SetScreenTexture: FNV_HOOK_LOG logs the texture and caller (Pip-Boy screen diagnosis)
+00c44c40   # BSParallelTaskManager::RunTask: serialised (concurrent callers crashed the game on firing a gun)
+00c4f070   # NiCullingProcess::Process(camera, scene, set): occlusion culling, the main pass (pal_occlusion.h)
+00c4ee90   # BSCullingProcess::Process(NiAVObject*): occlusion culling, the per-object test
+00974960   # UpdateTempEffect: FNV_TEMPFX_LOG diagnosis (impact smoke that never goes away)
+007cc6e0   # StartMenu::CreateMenuElements: adds Settings > Display > Image Space (Off/On)
+00b994f0   # BSBatchRenderer::RenderPassImmediately: FNV_PASS_LOG pass statistics
+00bdf790   # BSShaderPPLightingProperty::GetRenderPasses_2x: FNV_MAX_LIGHTS cap (single-pass lighting in light-heavy interiors)
+00878110   # MemoryManager::GetMainThreadMemoryProblemPassSignal: port raises the signal so the game runs its own reclaim GC

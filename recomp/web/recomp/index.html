@@ -1,0 +1,1060 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" href="favicon.ico" sizes="any">
+<link rel="icon" type="image/png" href="icon-192.png" sizes="192x192">
+<link rel="apple-touch-icon" href="apple-touch-icon.png">
+<title>New Vegas Web</title>
+<meta name="description" content="Play your own copy of Fallout: New Vegas in a web browser. The game is recompiled to WebAssembly and runs on WebGPU, with saves.">
+<!-- where "Report a problem" sends reports (web/recomp/report.js); the development server keeps them in out/reports -->
+<meta name="fnv-report" content="/report">
+<script src="report.js"></script>
+<!-- checks the device can run the game, and estimates the load time (web/recomp/precheck.js) -->
+<script src="precheck.js"></script>
+<!-- the chat server's WebSocket; the players' chat (web/recomp/chat.js) is off, but the play-activity ping still finds its host here -->
+<meta name="fnv-chat" content="">
+<style>
+  :root { color-scheme: dark; --bg: #0d0d0d; --fg: #d8d2c4; --dim: #8a8478; --accent: #e0a040; }
+  body { margin: 0; background: var(--bg); color: var(--fg); font: 13px/1.45 system-ui, sans-serif; }
+  #wrap { max-width: 1280px; margin: 0 auto; padding: 8px 16px; box-sizing: border-box; }
+  canvas { display: block; width: 100%; aspect-ratio: 16 / 9; background: #000; cursor: none; outline: none; }
+  #bar { display: flex; gap: 14px; flex-wrap: wrap; align-items: baseline; padding: 6px 0; color: var(--dim); }
+  #bar b { color: var(--accent); font-weight: 600; }
+  #log { white-space: pre-wrap; font: 11.5px ui-monospace, Consolas, monospace; color: var(--dim); max-height: 28vh; overflow: auto; margin-top: 6px; }
+  #log .err { color: #e77; }
+  /* the live page (the bundle, tools/recomp_bundle.py) has no log; ?debug in the address brings it back */
+  html:not(.dev) #log { display: none; }
+  #stage { position: relative; }
+  #stage:fullscreen { width: 100%; height: 100%; display: flex; align-items: center; justify-content: center; background: #000; }
+  #stage:fullscreen #screen { width: 100%; height: 100%; max-height: none !important; object-fit: contain; }
+  #fullscreen-exit { display: none; }
+  #stage:fullscreen #fullscreen-exit { display: block; position: absolute; top: 8px; right: 8px; z-index: 10; padding: 6px 10px; background: #1e1c16; color: #d8d2c4; border: 1px solid #6a5838; border-radius: 4px; cursor: pointer; }
+  #start { position: absolute; inset: 0; display: flex; background: rgba(0, 0, 0, .82); overflow: auto; }
+  #start .box { margin: auto; }
+  /* a phone's game area is shorter than the panel: the panel sits in the page flow and scrolls with it */
+  @media (max-width: 700px), (max-height: 450px) { #start { position: static; overflow: visible; background: none; } #start .box { margin: 10px auto; } }
+  #start[hidden] { display: none; }
+  #start .box { max-width: 520px; padding: 20px 24px; border: 1px solid #3a3528; background: #14130f; }
+  #start h1 { margin: 0 0 4px; font-size: 17px; color: var(--accent); font-weight: 600; }
+  #start p { margin: 0 0 14px; color: var(--dim); }
+  #start button { display: block; width: 100%; margin: 8px 0 0; padding: 10px 14px; text-align: left; cursor: pointer;
+    font: inherit; color: var(--fg); background: #1e1c16; border: 1px solid #3a3528; border-radius: 4px; }
+  #start button:hover, #start button:focus-visible { border-color: var(--accent); outline: none; }
+  #start button b { display: block; color: var(--fg); font-weight: 600; }
+  #start button span { color: var(--dim); }
+  #start button em.eta { display: block; margin-top: 3px; font-style: normal; font-size: 12px; color: var(--accent); }
+  #start button em.eta:empty { display: none; }
+  #start [hidden] { display: none; }
+  #boot { position: absolute; left: 0; right: 0; bottom: 0; padding: 14px 18px 16px; background: linear-gradient(transparent, rgba(0, 0, 0, .85) 35%);
+    transition: opacity .6s; pointer-events: none; }
+  #boot[hidden] { display: none; }
+  #boot.done { opacity: 0; }
+  #boot .phase { display: flex; justify-content: space-between; gap: 12px; color: var(--fg); margin-bottom: 6px; }
+  #boot .track { height: 6px; background: #2a271f; border-radius: 3px; overflow: hidden; }
+  #boot .fill { height: 100%; width: 0; background: var(--accent); }
+  #boot .detail { margin-top: 5px; color: var(--dim); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  #boot .stall { color: #e7b267; white-space: pre-line; }
+  #boot.failed .fill { background: #c55; }
+  /* touch controls (phones and tablets, or ?touch=1): a joystick on the left, swipe to look, buttons on the right */
+  #touch { position: absolute; inset: 0; touch-action: none; user-select: none; -webkit-user-select: none; }
+  #touch[hidden] { display: none; }
+  #stick { position: absolute; width: 120px; height: 120px; margin: -60px 0 0 -60px; border-radius: 50%;
+    border: 2px solid rgba(224, 160, 64, .45); background: rgba(20, 19, 15, .35); pointer-events: none; }
+  #stick.idle { opacity: .55; }
+  #knob { position: absolute; left: 50%; top: 50%; width: 52px; height: 52px; margin: -26px 0 0 -26px; border-radius: 50%;
+    background: rgba(224, 160, 64, .55); border: 2px solid rgba(255, 210, 140, .7); }
+  #tbtns { position: absolute; right: 10px; bottom: 10px; display: grid; grid-template-columns: repeat(3, 54px); gap: 8px; }
+  #tbtns button { width: 54px; height: 54px; border-radius: 50%; padding: 0; border: 1px solid rgba(224, 160, 64, .6);
+    background: rgba(20, 19, 15, .5); color: #f2d39c; font: 600 11px system-ui, sans-serif; touch-action: none; }
+  #tbtns button.on { background: rgba(224, 160, 64, .6); color: #000; }
+  #tbtns button.fire { border-color: rgba(255, 120, 90, .8); }
+  @media (max-width: 700px), (max-height: 450px) {
+    #tbtns { grid-template-columns: repeat(3, 44px); gap: 6px; }
+    #tbtns button { width: 44px; height: 44px; font-size: 10px; }
+    #stick { width: 96px; height: 96px; margin: -48px 0 0 -48px; }
+    #knob { width: 42px; height: 42px; margin: -21px 0 0 -21px; }
+  }
+  /* save and load, under the game */
+  #saves { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; padding: 8px 0 2px; color: var(--dim); }
+  #saves button { font: inherit; color: var(--fg); background: #1e1c16; border: 1px solid #3a3528; border-radius: 4px;
+    padding: 6px 14px; cursor: pointer; }
+  #saves button:hover:not(:disabled), #saves button:focus-visible { border-color: var(--accent); outline: none; }
+  #saves button:disabled { opacity: .5; cursor: default; }
+  #savesMsg { flex: 1 1 260px; }
+  /* the built-in controls replace any touch bar the hosting page adds under the game */
+  html.touch #touch-controls, html.touch #touch-hint { display: none !important; }
+  /* The touch overlay owns input. Keep the canvas from receiving touch even before the overlay is ready. */
+  @media (pointer: coarse) { #screen { pointer-events: none; } }
+  html.touch #screen { max-height: calc(100dvh - 56px) !important; pointer-events: none; }
+  #about { color: var(--dim); max-width: 860px; padding: 14px 0 8px; }
+  #about h2 { color: var(--fg); font-size: 15px; margin: 0 0 4px; }
+  #about a { color: var(--accent); }
+  /* the write-up below the game: how the port was made, for a reader new to the subject */
+  #sitenav { display: flex; gap: 14px; flex-wrap: wrap; padding: 12px 0 16px; margin-top: 8px; border-top: 1px solid #2a271f; font-size: 12.5px; }
+  #sitenav a { color: var(--dim); }
+</style>
+</head>
+<body>
+<script>
+// The hosting page supplies the fullscreen button; fullscreen only the game and its overlays.
+document.addEventListener('click', (event) => {
+  if (!event.target.closest('#fullscreen-toggle, #fullscreen-exit')) return;
+  event.stopImmediatePropagation();
+  const action = document.fullscreenElement ? document.exitFullscreen() : document.getElementById('stage').requestFullscreen();
+  Promise.resolve(action).catch((error) => console.error('Fullscreen unavailable', error));
+}, true);
+// development page or live page: the bundle (tools/recomp_bundle.py) writes `false` here. ?debug shows the log anyway.
+if (/*FNV_DEV*/true || new URLSearchParams(location.search).has('debug')) document.documentElement.classList.add('dev');
+</script>
+<div id="wrap">
+  <div id="gamePane">
+  <div id="bar"><b>FalloutNV.exe (recompiled to WebAssembly)</b><span id="status">starting…</span><a href="credits.html" target="_blank" rel="noopener" style="margin-left:auto;color:var(--dim)">Credits</a></div>
+  <div id="stage">
+    <canvas id="screen" width="1280" height="720" tabindex="0"></canvas>
+    <button id="fullscreen-exit" type="button">Exit fullscreen</button>
+    <div id="boot" hidden role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-label="Loading the game">
+      <div class="phase"><span id="bootPhase">Starting</span><span id="bootPct"></span></div>
+      <div class="track"><div class="fill" id="bootFill"></div></div>
+      <div class="detail" id="bootDetail"></div>
+    </div>
+    <div id="touch" hidden aria-label="Touch controls">
+      <div id="stick" class="idle"><div id="knob"></div></div>
+      <div id="tbtns">
+        <button data-key="15">Pip-Boy</button><button data-key="47">VATS</button><button data-key="1">Menu</button>
+        <button data-key="19">Reload</button><button data-key="29">Crouch</button><button data-key="57">Jump</button>
+        <button data-key="18">Use</button><button data-mouse="1">Aim</button><button data-mouse="0" class="fire">Fire</button>
+      </div>
+    </div>
+    <div id="start" hidden>
+      <div class="box">
+        <div id="stepStart">
+        <button id="startNormal"><b>Start normally</b></button>
+        <button id="startQuick"><b>Start in the wasteland</b></button>
+        </div>
+      </div>
+    </div>
+  </div>
+  <div id="saves">
+    <button id="saveGame" type="button" disabled title="Quicksave, then download the save to your disk">Save game</button>
+    <button id="loadGame" type="button" title="Pick a .fos save from your disk">Load game</button>
+    <input id="loadFile" type="file" accept=".fos" multiple hidden>
+    <button id="reportIssue" type="button" title="Tell us what went wrong; the game's log is sent with it">Report a problem</button>
+    <label id="autoQLabel" title="Shortens the view distance when the game runs under 60 frames a second, and restores it when there is time to spare"><input id="autoQ" type="checkbox" disabled> Auto quality</label>
+    <span id="autoQState"></span>
+    <span id="savesMsg"></span>
+  </div>
+  <section id="about" aria-label="About this page">
+    <p>This page runs <i>Fallout: New Vegas</i> from your own copy of the game: the game's program is recompiled to
+      WebAssembly and drawn with WebGPU. It contains no game files, so you link the folder of your installed copy and the
+      browser reads it from your computer. The project's README has the steps and how it works.</p>
+  </section>
+  <div id="log"></div>
+  </div>
+  <nav id="sitenav" aria-label="Site"><a href="credits.html">Credits</a><a href="https://github.com/SgtMetz/fnv-web-recomp">GitHub</a></nav>
+</div>
+<script type="module">
+import { Renderer, createDevice, OP } from './renderer.js';
+import { startTuner, startupIni, tunerEnabled } from './tuner.js';
+
+const logEl = document.getElementById('log'), status = document.getElementById('status');
+const DEV = document.documentElement.classList.contains('dev');
+const touchUI = matchMedia('(pointer: coarse)').matches || new URLSearchParams(location.search).get('touch') === '1';
+if (touchUI) document.documentElement.classList.add('touch');
+let logLines = 0;
+function log(m, err) {
+  window.fnvReport?.add(err === 'stderr' ? '2' : err ? 'E' : '-', m);   // the report's log keeps everything (report.js)
+  if (logLines++ > 4000) return;
+  const d = document.createElement('div');
+  if (err) d.className = 'err';
+  d.textContent = m;
+  logEl.appendChild(d);
+  logEl.scrollTop = logEl.scrollHeight;
+}
+
+if (!crossOriginIsolated) log('page is not cross-origin isolated: SharedArrayBuffer (wasm threads) is unavailable', true);
+let device, features, adapter, compat;
+try {
+  ({ device, features, adapter, compat } = await createDevice());
+} catch (e) {
+  // no WebGPU (or no adapter): say so where the player looks, not only in the hidden log
+  status.textContent = 'cannot start: ' + e.message;
+  log('WebGPU: ' + (e.stack || e), true);
+  const bootRoot = document.getElementById('boot');
+  bootRoot.hidden = false; bootRoot.classList.add('failed');
+  document.getElementById('bootPhase').textContent = 'This browser cannot run the game: ' + e.message;
+  document.getElementById('bootDetail').textContent = /Android/i.test(navigator.userAgent)
+    ? 'It needs WebGPU, and this browser gave the page no graphics adapter. Update Chrome, then restart it (a browser that '
+      + 'had a graphics crash turns WebGPU off until it restarts). If it still fails, Chrome may have blocked your phone\'s '
+      + 'graphics driver: chrome://gpu says so, and the chrome://flags option "Unsafe WebGPU Support" lifts the block. '
+      + 'Report a problem (below) if none of this helps.'
+    : 'It needs WebGPU: a recent Chrome or Edge on a desktop, or Chrome on Android. Report a problem (below) if you think it should work.';
+  throw e;
+}
+// for problem reports (report.js): the adapter the game runs on
+window.fnvGpu = { info: { vendor: adapter.info?.vendor, architecture: adapter.info?.architecture, device: adapter.info?.device,
+  description: adapter.info?.description }, fallback: adapter.isFallbackAdapter, compat, features: [...adapter.features], required: features,
+  limits: Object.fromEntries(Object.keys(Object.getPrototypeOf(adapter.limits)).filter((k) => typeof adapter.limits[k] === 'number').map((k) => [k, adapter.limits[k]])) };
+device.lost.then((i) => log(`WebGPU device lost (${i.reason}): ${i.message}`, true));
+const canvas = document.getElementById('screen');
+const renderer = new Renderer(device, canvas, { log: (m) => log('[renderer] ' + m, true), compat });
+window.renderer = renderer;
+log('WebGPU features: ' + features.join(', ') + (compat ? ' (compatibility mode: no full WebGPU adapter here)' : ''));
+
+// FNV_* settings from the query string (?FNV_TRACE_IMPORTS=1), read by the game's getenv
+const env = {};
+for (const [k, v] of new URLSearchParams(location.search)) if (k.startsWith('FNV_')) env[k] = v;
+
+// textures and sounds: "high" reads the game's own archives; "low" reads smaller copies of the texture and sound
+// archives (tools/mobile_archives.py: textures up to 256 pixels, sounds at half rate) in their place where the server
+// has them, and fetches smaller blocks (port/recomp/pal_fs_web.cpp, FNV_ARCHIVES=mobile). Low is about a third of the
+// download and much less memory; blurrier. The page picks it, with no question: low on phones, tablets and devices
+// that report under 4 GB of memory (the tab would not survive the full set), high everywhere else.
+// ?quality=low|high (or the older ?mobile=1|0) overrides it for one visit. The frame rate is tuner.js's business.
+const query = new URLSearchParams(location.search);
+const PHONE = navigator.userAgentData ? navigator.userAgentData.mobile || /Android/i.test(navigator.userAgentData.platform || '')
+  : /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent) || (/Macintosh/.test(navigator.userAgent) && navigator.maxTouchPoints > 1);
+const qualityParam = query.get('quality') || { 1: 'low', 0: 'high' }[query.get('mobile')];
+const quality = qualityParam === 'low' || qualityParam === 'high' ? qualityParam
+  : PHONE || (navigator.deviceMemory && navigator.deviceMemory < 4) ? 'low' : 'high';
+const LOW = quality === 'low';
+window.fnvQuality = quality;      // for precheck.js's load-time estimate
+try { localStorage.removeItem('fnv.quality'); } catch { /* the old start-panel choice */ }
+
+const t0 = performance.now();
+window.Module = {
+  arguments: ['--exe', 'G:/game/FalloutNV.exe', '--docs', 'G:/docs'],
+  fnvEnv: env,
+  print: (m) => log(m),
+  printErr: (m) => log(m, 'stderr'),
+  onAbort: (m) => { status.textContent = 'aborted'; log('abort: ' + m, true); boot.fail('The game stopped: ' + m); },
+  onRuntimeInitialized: () => { log(`runtime ready in ${((performance.now() - t0) / 1000).toFixed(1)} s`); boot.runtime = true; pump(); startAudio(); },
+};
+
+// ---- start-up progress ------------------------------------------------------------------------------------------------
+// A loading bar over the canvas until the game is ready (the main menu, or Doc's porch for a quick start), so a slow
+// device does not look hung. Three parts:
+//   download  the wasm's bytes, counted as instantiateStreaming reads them (the fetch wrapper below);
+//   compile   from the last byte until the game's main thread starts (no progress events: the bar creeps, the time shows);
+//   load      the game's own start-up: g_pal_boot (port/recomp/pal.h, Module._fnv_boot) counts the kilobytes the
+//             file layer fetches, against what the last start on this browser needed (localStorage) or a default,
+//             and says when the main menu is up and when a quick start reaches the porch.
+// The state is window.fnvBoot and a 'fnv-progress' event on window; an embedding page gets it as a postMessage
+// {type: 'fnv-progress', ...}. Nothing changing for 20 s shows a note, and the log below has the details.
+// A variant of the page whose files come from somewhere else (the player's own folder) may set
+// window.fnvFileSource = { hint() → a line shown under the bar when reads go wrong, state() → kept with the record }.
+// The record of each start (localStorage fnv.boot.last, every 2 s and at the end) is what a report sent after a
+// reload shows (report.js keeps the one from before the page loaded).
+const boot = window.fnvBoot = {
+  phase: 'download', fraction: 0, text: 'Starting', detail: '', ready: false, failed: false, stalled: false,
+  download: { got: 0, total: 0, scale: 1, done: false }, runtime: false, stage: 0, kb: 0, fetches: 0, retries: 0, file: '',
+  frames: 0, elapsed: 0, mode: 'normal', quality,
+  fail(m) { this.failed = true; this.failText = m; tickBoot(); },
+};
+const W_DOWNLOAD = 0.15, W_COMPILE = 0.05;   // shares of the bar; the game's loading gets the rest
+// kilobytes fetched until ready, measured on the GOG 1.4.0.525 install (desktop, and the phone version's archives)
+const DEFAULT_KB = () => LOW ? { normal: 91000, quick: 358000 } : { normal: 141000, quick: 1073000 };
+const bootEl = { root: document.getElementById('boot'), phase: document.getElementById('bootPhase'),
+  pct: document.getElementById('bootPct'), fill: document.getElementById('bootFill'), detail: document.getElementById('bootDetail') };
+const kbKey = () => 'fnv.boot.kb.' + boot.mode + (LOW ? '.mobile' : '');
+const expectedKb = () => +localStorage.getItem(kbKey()) || DEFAULT_KB()[boot.mode] || 0;
+const mb = (bytes) => (bytes / 1048576).toFixed(bytes < 10485760 ? 1 : 0);
+const clock = (s) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, '0')}`;
+const utf8 = new TextDecoder();
+let retriesSeen = 0, retriesAt = 0;
+let bootT0 = 0, lastChange = 0, lastSig = '', compileT0 = 0, bootTimer = 0, savedAt = 0;
+const fileSource = (part) => { try { return window.fnvFileSource?.[part]?.() || null; } catch { return null; } };
+function saveBoot(now, pct) {
+  savedAt = now;
+  try {
+    localStorage.setItem('fnv.boot.last', JSON.stringify({ at: new Date().toISOString(), mode: boot.mode, quality,
+      phase: boot.phase, pct, text: boot.text, detail: boot.detail, stage: boot.stage, kb: boot.kb, fetches: boot.fetches,
+      retries: boot.retries, file: boot.file, elapsed: Math.round(boot.elapsed), ready: boot.ready, failed: boot.failed,
+      failText: boot.failText || '', stalled: boot.stalled, stalledSec: boot.stalled ? Math.round((now - lastChange) / 1000) : 0,
+      files: fileSource('state') }));
+  } catch {}
+}
+
+// count the wasm's bytes as the streaming compile reads them, as downloaded (compressed) megabytes. When the server
+// compresses the response (Content-Encoding), the body arrives decoded: the counted bytes are scaled by the
+// compressed/uncompressed sizes in the bundle's VERSION.json (absent in development: then uncompressed MB).
+const realFetch = window.fetch.bind(window);
+window.fetch = async (input, init) => {
+  const res = await realFetch(input, init);
+  const url = typeof input === 'string' ? input : input.url;
+  if (!/fnv_web\.wasm(\?|$)/.test(url) || !res.ok || !res.body) return res;
+  const enc = res.headers.get('content-encoding'), dl = boot.download;
+  if (!enc || enc === 'identity') dl.total = +res.headers.get('content-length') || 0;
+  else realFetch('/VERSION.json', { cache: 'no-store' }).then((r) => r.ok ? r.json() : null).then((v) => {
+    const full = v && v.wasm_bytes, packed = v && (enc === 'br' ? v.wasm_br_bytes : enc === 'gzip' ? v.wasm_gz_bytes : 0);
+    if (full) { dl.total = packed || full; dl.scale = packed ? packed / full : 1; }
+  }).catch(() => {});
+  const count = new TransformStream({
+    transform(chunk, c) { dl.got += chunk.byteLength; c.enqueue(chunk); },
+    flush() { dl.done = true; compileT0 = performance.now(); },
+  });
+  return new Response(res.body.pipeThrough(count), { status: res.status, statusText: res.statusText, headers: res.headers });
+};
+
+function tickBoot() {
+  const now = performance.now();
+  boot.elapsed = (now - bootT0) / 1000;
+  const M = window.Module;
+  if (boot.runtime && M._fnv_boot) {
+    const H32 = M.HEAPU32, b = M._fnv_boot() >>> 2;
+    boot.stage = H32[b]; boot.fetches = H32[b + 1]; boot.kb = H32[b + 2]; boot.retries = H32[b + 3];
+    const f = M.HEAPU8.slice(b * 4 + 16, b * 4 + 16 + 112);
+    const end = f.indexOf(0);
+    boot.file = utf8.decode(f.subarray(0, end < 0 ? f.length : end)).replace(/^.*[\/\\]/, '');
+  }
+  boot.frames = renderer.frames;
+  const readyStage = boot.mode === 'quick' ? 4 : 2;
+  const dl = boot.download;
+  let frac, text, detail;
+  if (!boot.runtime && !dl.done) {
+    boot.phase = 'download';
+    const got = dl.got * dl.scale;
+    frac = dl.total ? W_DOWNLOAD * Math.min(1, got / dl.total) : 0;
+    text = 'Downloading the game';
+    detail = dl.total ? `${mb(got)} / ${mb(dl.total)} MB downloaded` : dl.got ? `${mb(got)} MB downloaded` : 'Connecting';
+  } else if (!boot.stage) {
+    boot.phase = 'compile';
+    const s = compileT0 ? (now - compileT0) / 1000 : 0;
+    frac = W_DOWNLOAD + W_COMPILE * (1 - Math.exp(-s / 20));
+    text = 'Compiling the game';
+    detail = `${s.toFixed(0)} s. Slow devices can take a minute or more here.`;
+  } else {
+    boot.phase = 'load';
+    const want = expectedKb();
+    const share = want ? Math.min(0.98, boot.kb / want) : 1 - Math.exp(-boot.kb / 400000);
+    frac = W_DOWNLOAD + W_COMPILE + (1 - W_DOWNLOAD - W_COMPILE) * share;
+    text = boot.stage >= 3 ? (boot.mode === 'quick' ? 'Going outside' : 'Loading the world')
+      : boot.stage >= 2 ? "Starting a new game in Doc Mitchell's house"
+      : 'Loading game data';
+    // game data: what the file layer has fetched, out of what this start needed last time on this browser (or the
+    // default); the total grows with the count when a start needs more than that
+    detail = `${mb(boot.kb * 1024)} / ${mb(Math.max(want, boot.kb) * 1024)} MB downloaded` + (boot.file ? ` · ${boot.file}` : '');
+    // requests sent again (timeouts, dropped connections, server errors): shown while recent, so a bad connection
+    // reads as one rather than as a hang
+    if (boot.retries !== retriesSeen) { retriesSeen = boot.retries; retriesAt = now; }
+    if (boot.retries && now - retriesAt < 60000) detail += ` · weak connection, ${boot.retries} request${boot.retries > 1 ? 's' : ''} retried`;
+  }
+  const hint = !boot.ready && !boot.failed ? fileSource('hint') : null;
+  if (boot.stage >= readyStage && !boot.ready) {
+    boot.ready = true;
+    // from here on a new shader combination compiles in the background (renderer.js draw); ?pipelines=sync for the old way
+    renderer.asyncPipelines = query.get('pipelines') !== 'sync';
+    if (boot.kb) localStorage.setItem(kbKey(), String(boot.kb));
+    // how long this start took, for the next visit's load-time estimate (precheck.js)
+    localStorage.setItem(`fnv.boot.sec.${boot.mode}.${quality}`, String(Math.round(boot.elapsed)));
+    log(`ready in ${boot.elapsed.toFixed(1)} s (${boot.mode}): ${boot.kb} KB in ${boot.fetches} fetches`);
+    // automatic quality (tuner.js): view distance follows the frame rate from here on
+    tuner = startTuner({ renderer, pump: pumpInfo, log });
+    autoQ.disabled = false;
+  }
+  if (boot.ready) { frac = 1; text = 'Ready'; }
+  if (boot.failed) text = boot.failText;
+  boot.fraction = Math.max(boot.fraction, frac);   // never moves back
+  // a stall: nothing at all has changed for 20 s (compiling has no events, so its time is shown instead)
+  const sig = `${dl.got}|${boot.runtime}|${boot.stage}|${boot.kb}|${boot.frames}|${boot.retries}`;
+  if (sig !== lastSig) { lastSig = sig; lastChange = now; }
+  boot.stalled = !boot.ready && !boot.failed && boot.phase !== 'compile' && now - lastChange > 20000;
+  boot.text = text; boot.detail = detail;
+  const pct = Math.floor(boot.fraction * 100);
+  bootEl.phase.textContent = text;
+  bootEl.pct.textContent = boot.failed ? '' : `${pct}% · ${clock(boot.elapsed)}`;
+  bootEl.fill.style.width = (boot.fraction * 100).toFixed(1) + '%';
+  bootEl.root.setAttribute('aria-valuenow', String(pct));
+  bootEl.detail.textContent = (boot.stalled ? `No progress for ${Math.round((now - lastChange) / 1000)} s · ${detail}` : detail) +
+    (hint ? '\n' + hint : '');
+  bootEl.detail.classList.toggle('stall', boot.stalled || !!hint);
+  bootEl.root.classList.toggle('failed', boot.failed);
+  if (!boot.ready) status.textContent = `${text} · ${pct}%`;
+  const info = { phase: boot.phase, fraction: boot.fraction, text, detail, ready: boot.ready, failed: boot.failed,
+    stalled: boot.stalled, elapsed: boot.elapsed, stage: boot.stage, kb: boot.kb, retries: boot.retries, quality,
+    download: { ...dl } };
+  window.dispatchEvent(new CustomEvent('fnv-progress', { detail: info }));
+  if (window.parent !== window) window.parent.postMessage({ type: 'fnv-progress', ...info }, '*');
+  if (boot.ready || boot.failed || now - savedAt > 2000) saveBoot(now, pct);
+  if (boot.ready || boot.failed) {
+    clearInterval(bootTimer);
+    if (boot.ready) { bootEl.root.classList.add('done'); setTimeout(() => { bootEl.root.hidden = true; }, 700); }
+  }
+}
+function startBoot(mode) {
+  boot.mode = mode;
+  bootT0 = lastChange = performance.now();
+  bootEl.root.hidden = false;
+  bootTimer = setInterval(tickBoot, 250);
+  tickBoot();
+}
+
+// the D3D9 command ring (port/recomp/pal_d3d9.h D3dRing: data, size, write, read, frames_sent, frames_done, enabled)
+let ring = 0, lastFrames = 0, lastT = performance.now(), fps = 0;
+const yieldChannel = new MessageChannel();
+const yieldWaiters = [];
+yieldChannel.port1.onmessage = () => { const f = yieldWaiters.shift(); if (f) f(); };
+const yieldSoon = () => new Promise((res) => { yieldWaiters.push(res); yieldChannel.port2.postMessage(0); });
+const pumpInfo = window.fnvPump = { calls: 0, packets: 0, error: null };
+// automatic quality (tuner.js): the box under the game turns it off and on, and shows what it has changed
+let tuner = null;
+const autoQ = document.getElementById('autoQ'), autoQState = document.getElementById('autoQState');
+autoQ.checked = tunerEnabled();
+autoQ.addEventListener('change', () => {
+  if (tuner) tuner.setEnabled(autoQ.checked);
+  else try { localStorage.setItem('fnv.tuner.on', autoQ.checked ? '1' : '0'); } catch { /* private mode */ }
+});
+// Frame pacing at each Present (?pace=off turns it off):
+//   an even cadence               (paceRefresh, before the frame is drawn to the canvas) Frames are shown every N
+//                                 screen refreshes, the same N every time, so each one is on screen for the same
+//                                 length of time. N is the smallest that keeps a frame at least 9.9 ms long: the
+//                                 game's own frame limiter (BSTimer::Update, 0x00aa4ee0) sleeps away what is left of
+//                                 10 ms, so it cannot go faster, and trying to makes every frame a different length.
+//                                 60 Hz and 100 Hz screens get every refresh, 120 and 144 Hz every second one (60 and
+//                                 72 fps), 240 Hz every third (80 fps). Measured on a 210 Hz screen before this: frames
+//                                 4 to 28 ms apart, one refresh, then three, then two (judder); now every third.
+//                                 ?fps=60 asks for a lower rate. A game that cannot keep its cadence (more than one
+//                                 frame in ten late) gets one refresh more per frame, and one less again once it
+//                                 has that much time to spare. Only while animation frames arrive: a hidden page
+//                                 gets none, and the game keeps running there.
+//   two frames on the GPU at most  (paceGpu, before the game is released) The browser queues submitted work without
+//                                 limit. When the graphics side is the slower one the queue grew to most of a second
+//                                 (measured: 0.7-0.9 s), and then uploads blocked for 60-80 ms at a time: late input
+//                                 and frames in bursts.
+const PACE = new URLSearchParams(location.search).get('pace') !== 'off';
+const FRAME_FLOOR_MS = 9.9;
+const fpsCap = +new URLSearchParams(location.search).get('fps') || 0;
+const pace = window.fnvPace = { refreshMs: 0, every: 1, extra: 0, shown: 0, lateTotal: 0, stallTotal: 0, history: [] };
+let rafSeq = 0, rafAt = 0, rafT = 0, presentSeq = -1, inFrame = false;
+const rafWaiters = [], rafGaps = [], gpuFrames = [];
+function paceEvery() {
+  const r = pace.refreshMs || 16.7;
+  const floor = Math.max(FRAME_FLOOR_MS, fpsCap > 0 ? 1000 / fpsCap - 0.5 : 0);
+  return Math.max(1, Math.ceil(floor / r - 0.02)) + pace.extra;
+}
+const onRefresh = (t) => {
+  // the screen's refresh interval: the median gap between animation frames
+  if (rafT) { const g = t - rafT; if (g > 1 && g < 100) { rafGaps.push(g); if (rafGaps.length > 120) rafGaps.shift(); } }
+  rafT = t;
+  if ((rafSeq & 15) === 0 && rafGaps.length >= 20) {
+    const m = [...rafGaps].sort((x, y) => x - y)[rafGaps.length >> 1];
+    if (!pace.refreshMs || Math.abs(m - pace.refreshMs) > pace.refreshMs * 0.04) pace.refreshMs = m;
+    pace.every = paceEvery();
+  }
+  rafSeq++; rafAt = performance.now();
+  // work done from here until the browser's next task is drawn at this refresh; anything later waits for the next
+  inFrame = true;
+  yieldSoon().then(() => { inFrame = false; });
+  for (let i = 0; i < rafWaiters.length;) { if (rafWaiters[i].seq <= rafSeq) rafWaiters.splice(i, 1)[0].f(); else i++; }
+  requestAnimationFrame(onRefresh);
+};
+requestAnimationFrame(onRefresh);
+const within = (ms, arm) => new Promise((res) => { let done = false; const f = () => { if (!done) { done = true; res(); } }; arm(f); setTimeout(f, ms); });
+// the cadence follows what the game can do: its own counters say how long it was held back each frame (the time to
+// spare), and the frames that missed their refresh say when it cannot keep up. A frame that is late by more than two
+// of its own lengths is a stall (a loading screen, a cell loading in), not a game that is a little too slow: windows
+// with stalls in them change nothing, or every loading screen would end in a few seconds at half the frame rate
+// (measured: start-up took the cadence from 70 to 30 fps before this).
+let paceWin = null, paceHold = 0, paceHoldMs = 20000, paceSteppedAt = 0;
+function paceAdapt() {
+  const M = window.Module, w = M._fnv_perf() >>> 2, H = M.HEAPU32;
+  const cur = { frames: H[w] + H[w + 1] * 4294967296, wait: H[w + 4] + H[w + 5] * 4294967296, late: pace.lateTotal, stalls: pace.stallTotal, t: performance.now() };
+  const prev = paceWin;
+  paceWin = boot.ready ? cur : null;
+  if (!prev || !boot.ready || cur.frames - prev.frames < 60 || cur.t - prev.t > 8000) return;
+  const frames = cur.frames - prev.frames, spare = (cur.wait - prev.wait) / frames / 1000, late = cur.late - prev.late;
+  if (cur.stalls - prev.stalls > frames * 0.02) return;
+  const r = pace.refreshMs || 16.7;
+  const note = (m) => { pace.history.push(`${new Date().toISOString().slice(11, 19)} ${m}`); if (pace.history.length > 30) pace.history.shift(); };
+  if (late > frames * 0.1 && (paceEvery() + 1) * r <= 67) {
+    // a faster cadence that was just tried and did not hold: wait longer before trying it again
+    if (paceSteppedAt && cur.t - paceSteppedAt < 30000) { paceHoldMs = Math.min(600000, paceHoldMs * 2); paceHold = cur.t + paceHoldMs; }
+    paceSteppedAt = 0;
+    pace.extra++; pace.every = paceEvery();
+    note(`${late} of ${frames} frames late: every ${pace.every} refreshes (${(1000 / (pace.every * r)).toFixed(0)} fps)`);
+  } else if (pace.extra > 0 && late <= frames * 0.01 && spare > r * 1.3 && cur.t > paceHold) {
+    pace.extra -= Math.min(pace.extra, Math.max(1, Math.floor((spare - r * 0.3) / r))); pace.every = paceEvery(); paceSteppedAt = cur.t;
+    note(`${spare.toFixed(1)} ms to spare: every ${pace.every} refreshes (${(1000 / (pace.every * r)).toFixed(0)} fps)`);
+  }
+}
+async function paceRefresh() {
+  if (!PACE || performance.now() - rafAt > 100) { presentSeq = rafSeq; return 0; }
+  if (++pace.shown % 120 === 0) paceAdapt();
+  const due = presentSeq + pace.every;
+  if (rafSeq > due || (rafSeq === due && !inFrame)) {
+    // late: its refresh has gone. Shown at the next one; the cadence carries on from there
+    if (presentSeq >= 0) { if (rafSeq - due <= 2 * pace.every) pace.lateTotal++; else pace.stallTotal++; }
+    presentSeq = inFrame ? rafSeq : rafSeq + 1;
+    return 0;
+  }
+  presentSeq = due;
+  if (rafSeq === due) return 0;                     // right on its refresh
+  const t0 = performance.now();
+  pumpInfo.vsyncWaits = (pumpInfo.vsyncWaits || 0) + 1;
+  await within(Math.max(40, (due - rafSeq + 2) * (pace.refreshMs || 16.7)), (f) => rafWaiters.push({ seq: due, f }));
+  if (rafSeq < due) presentSeq = rafSeq;            // no animation frames came (the page was hidden meanwhile)
+  return performance.now() - t0;
+}
+async function paceGpu() {
+  if (!PACE) return 0;
+  const t0 = performance.now();
+  const frame = { done: false, wake: null };
+  const fin = () => { frame.done = true; if (frame.wake) frame.wake(); };
+  device.queue.onSubmittedWorkDone().then(fin, fin);
+  gpuFrames.push(frame);
+  while (gpuFrames.length && gpuFrames[0].done) gpuFrames.shift();
+  if (gpuFrames.length <= 2) return 0;
+  while (gpuFrames.length > 2) {
+    const oldest = gpuFrames.shift();
+    if (!oldest.done) { pumpInfo.gpuWaits = (pumpInfo.gpuWaits || 0) + 1; await within(250, (f) => { oldest.wake = f; }); }
+  }
+  return performance.now() - t0;
+}
+// Atomics.notify takes a signed view; the heap views the build exports are unsigned
+let wakeI32 = null;
+const wakeView = (H32) => (wakeI32 && wakeI32.buffer === H32.buffer ? wakeI32 : (wakeI32 = new Int32Array(H32.buffer)));
+async function pump() {
+  pumpInfo.calls++;
+  const M = window.Module;
+  if (!ring) ring = M._fnv_ring();
+  const H32 = M.HEAPU32, H8 = M.HEAPU8, F32 = M.HEAPF32, b = ring >>> 2;
+  const t0p = performance.now(), deadline = t0p + 14;
+  let more = false, paced = 0;
+  try {
+    for (;;) {
+      const data = Atomics.load(H32, b), wr = Atomics.load(H32, b + 2);
+      let rd = Atomics.load(H32, b + 3);
+      if (!data || rd === wr) {
+        // nothing queued: poll again soon within this tick (a message-channel yield, no timer clamp)
+        if (data && performance.now() < deadline - 2) { await yieldSoon(); continue; }
+        pumpInfo.empty = (pumpInfo.empty || 0) + 1;
+        break;
+      }
+      // everything written so far; the read counter is published every 64 packets, at a Present and at the end
+      let n = 0;
+      while (rd !== wr) {
+        const pi = (data + rd) >>> 2, op = H32[pi], len = H32[pi + 1];
+        if (op === 0xffff) { rd = 0; continue; }
+        n++;
+        if (!renderer.execHeap(op, H32, F32, pi + 2)) {
+          const p = data + rd;
+          if (op === OP.PRESENT) { Atomics.store(H32, b + 3, rd); paced += await paceRefresh(); }
+          let presented = renderer.exec(op, H32.subarray(pi + 2, pi + 2 + (len >>> 2)), H8.subarray(p + 8, p + 8 + len));
+          if (presented && presented.then) presented = await presented;
+          // a Present releases the game; keep going while it has more queued and the tick's budget lasts, so the
+          // game is not held to one frame per display tick (only the last frame of a tick reaches the screen)
+          if (presented === true) {
+            rd += 8 + len; Atomics.store(H32, b + 3, rd);
+            paced += await paceGpu();
+            Atomics.add(H32, b + 5, 1);
+            Atomics.notify(wakeView(H32), b + 5);     // the game sleeps on this counter (port/recomp/pal_d3d9.cpp dv_Present)
+            continue;
+          }
+        }
+        rd += 8 + len;
+        if ((n & 63) === 0) { Atomics.store(H32, b + 3, rd); if (performance.now() > deadline) break; }
+      }
+      Atomics.store(H32, b + 3, rd);
+      pumpInfo.packets += n;
+      if (rd !== wr) { pumpInfo.budget = (pumpInfo.budget || 0) + 1; more = true; break; }
+    }
+  } catch (e) {
+    pumpInfo.error = String(e.stack || e);
+    log('renderer: ' + (e.stack || e), true);
+  }
+  const now = performance.now();
+  pumpInfo.busyMs = (pumpInfo.busyMs || 0) + (now - t0p - paced);     // not the time spent holding a frame back
+  pumpInfo.pacedMs = (pumpInfo.pacedMs || 0) + paced;
+  if (now - lastT > 1000) {
+    fps = (renderer.frames - lastFrames) * 1000 / (now - lastT);
+    lastFrames = renderer.frames; lastT = now;
+    const snd = audio.ctx ? (audio.ctx.state === 'running' ? `sound ${(audio.peak * 100).toFixed(0)}%` : 'sound: click to start') : '';
+    const tl = tuner && tuner.enabled && tuner.label ? ` · ${tuner.label}` : '';
+    autoQState.textContent = !tuner || !tuner.enabled ? '' : tuner.pendingRes ? `lower resolution (${tuner.pendingRes}) from the next start` : tuner.label;
+    if (boot.ready && !DEV) status.textContent = `${fps.toFixed(0)} fps${tl}`;
+    else if (boot.ready) status.textContent = `frame ${renderer.frames} · ${fps.toFixed(0)} fps · ${renderer.stats.draws} draws · ${renderer.pipelines.size} pipelines · ${renderer.stats.skipped} skipped${renderer.pendingPipelines ? ` · ${renderer.pendingPipelines} compiling` : ''} · ${snd}${tl}`;
+  }
+  // the game waits on the renderer, and a hidden or embedded page may get no animation frames: whichever of the
+  // next frame and a short timer comes first runs the pump
+  // (still behind after the budget: continue right after the browser's pending work, not a whole display tick later)
+  if (more) { yieldSoon().then(pump); return; }
+  let due = true;
+  const go = () => { if (due) { due = false; pump(); } };
+  requestAnimationFrame(go);
+  setTimeout(go, 20);
+}
+
+// sound: the PAL's mixer ring (port/recomp/pal_sound.h) through an AudioWorklet. Browsers start audio only after a
+// user gesture, so a suspended context is resumed on the first click or key press; until then the mixer keeps time.
+const audio = window.fnvAudio = { ctx: null, peak: 0, underruns: 0 };
+async function startAudio() {
+  try {
+    if (!audio.ctx) {
+      audio.ctx = new AudioContext({ sampleRate: 48000, latencyHint: 'interactive' });
+      await audio.ctx.audioWorklet.addModule('./audio-worklet.js');
+      const node = new AudioWorkletNode(audio.ctx, 'fnv-audio', { outputChannelCount: [2] });
+      node.port.onmessage = (e) => { audio.peak = e.data.peak; audio.underruns = e.data.underruns; };
+      node.port.postMessage({ buffer: window.Module.HEAPU8.buffer, ring: window.Module._fnv_audio() });
+      node.connect(audio.ctx.destination);
+      audio.node = node;
+    }
+    if (audio.ctx.state !== 'running') await audio.ctx.resume();
+  } catch (e) {
+    log('audio: ' + e, true);
+  }
+}
+for (const ev of ['click', 'keydown']) canvas.addEventListener(ev, () => { if (audio.ctx && audio.ctx.state !== 'running') audio.ctx.resume(); });
+
+// music: the game's DirectShow graphs (port/recomp/pal_dshow.cpp) name an MP3 track; the browser decodes and plays it.
+// cmd 1 play from pos, 2 pause, 3 stop, 4 volume (hundredths of a dB), 5 seek
+// voices: libvorbisfile in the PAL hands over a whole Ogg stream; decode it here into 16-bit PCM in the wasm heap.
+// request words: data, bytes, done, pcm, frames, channels, rate, ok (port/recomp/pal_user.cpp ov_open_callbacks_)
+audio.decodes = 0;
+window.fnvDecode = async (req) => {
+  const M = window.Module, w = (req >>> 0) >>> 2;   // heap addresses above 2 GB arrive as negative numbers
+  const finish = (ok) => { M.HEAPU32[w + 7] = ok ? 1 : 0; Atomics.store(M.HEAPU32, w + 2, 1); };
+  try {
+    const bytes = M.HEAPU8.slice(M.HEAPU32[w], M.HEAPU32[w] + M.HEAPU32[w + 1]);   // HEAPU32 values are unsigned
+    const ctx = audio.ctx || new OfflineAudioContext(2, 1, 48000);
+    const buf = await ctx.decodeAudioData(bytes.buffer);
+    const ch = Math.min(2, buf.numberOfChannels), n = buf.length;
+    const p = M._malloc(n * ch * 2) >>> 0;
+    const out = new Int16Array(M.HEAPU8.buffer, p, n * ch);
+    for (let c = 0; c < ch; c++) {
+      const d = buf.getChannelData(c);
+      for (let i = 0; i < n; i++) out[i * ch + c] = Math.max(-32768, Math.min(32767, Math.round(d[i] * 32767)));
+    }
+    M.HEAPU32[w + 3] = p; M.HEAPU32[w + 4] = n; M.HEAPU32[w + 5] = ch; M.HEAPU32[w + 6] = buf.sampleRate;
+    audio.decodes++;
+    finish(true);
+  } catch (e) {
+    log('voice decode: ' + e, true);
+    finish(false);
+  }
+};
+
+const tracks = new Map();
+audio.tracks = tracks;
+const decoded = new Map();      // path -> Promise<AudioBuffer>
+function trackBuffer(path) {
+  if (!decoded.has(path)) {
+    decoded.set(path, (async () => {
+      const q = encodeURIComponent(path);
+      const st = await (await fetch('/fs/stat?p=' + q)).json();
+      const bytes = await (await fetch(`/fs/read?p=${q}&o=0&n=${st.size}`)).arrayBuffer();
+      return audio.ctx.decodeAudioData(bytes);
+    })());
+  }
+  return decoded.get(path);
+}
+window.fnvMusic = (id, cmd, path, volume, pos) => {
+  id >>>= 0;
+  if (!audio.ctx || !path) return;
+  let t = tracks.get(id);
+  if (!t) {
+    t = { gain: audio.ctx.createGain(), src: null, offset: 0, startedAt: 0, playing: false, path };
+    t.gain.connect(audio.ctx.destination);
+    tracks.set(id, t);
+  }
+  const stopSrc = () => { if (t.src) { try { t.src.stop(); } catch {} t.src.disconnect(); t.src = null; } };
+  const setVol = (v) => { t.gain.gain.value = v <= -10000 ? 0 : Math.pow(10, Math.min(0, v) / 2000); };
+  const start = async (from) => {
+    const buf = await trackBuffer(path);
+    t.duration = buf.duration;
+    window.Module._fnv_music_duration(id, buf.duration);
+    if (!t.playing) return;
+    stopSrc();
+    t.src = audio.ctx.createBufferSource();
+    t.src.buffer = buf;
+    t.src.connect(t.gain);
+    t.offset = Math.min(from, buf.duration);
+    t.startedAt = audio.ctx.currentTime;
+    t.src.start(0, t.offset);
+  };
+  if (cmd === 1) { setVol(volume); t.playing = true; start(pos).catch((e) => log('music ' + path + ': ' + e, true)); log('music: ' + path); }
+  else if (cmd === 2) { t.playing = false; stopSrc(); }
+  else if (cmd === 3) { t.playing = false; stopSrc(); tracks.delete(id); t.gain.disconnect(); }
+  else if (cmd === 4) setVol(volume);
+  else if (cmd === 5 && t.playing) start(pos);
+};
+
+// Recent game input (a deployment can report it, e.g. for a player count): nothing here.
+function notePlayInput() {}
+canvas.addEventListener('keydown', (e) => { if (e.isTrusted) notePlayInput(); });
+canvas.addEventListener('pointerdown', (e) => { if (e.isTrusted) notePlayInput(); });
+canvas.addEventListener('wheel', (e) => { if (e.isTrusted) notePlayInput(); });
+canvas.addEventListener('mousemove', (e) => {
+  if (e.isTrusted && document.pointerLockElement === canvas && (e.movementX || e.movementY)) notePlayInput();
+});
+
+// input: DirectInput scan codes, mouse deltas under pointer lock
+const DIK = { Escape: 1, Digit1: 2, Digit2: 3, Digit3: 4, Digit4: 5, Digit5: 6, Digit6: 7, Digit7: 8, Digit8: 9, Digit9: 10,
+  Digit0: 11, Minus: 12, Equal: 13, Backspace: 14, Tab: 15, KeyQ: 16, KeyW: 17, KeyE: 18, KeyR: 19, KeyT: 20, KeyY: 21,
+  KeyU: 22, KeyI: 23, KeyO: 24, KeyP: 25, BracketLeft: 26, BracketRight: 27, Enter: 28, ControlLeft: 29, KeyA: 30,
+  KeyS: 31, KeyD: 32, KeyF: 33, KeyG: 34, KeyH: 35, KeyJ: 36, KeyK: 37, KeyL: 38, Semicolon: 39, Quote: 40,
+  Backquote: 41, ShiftLeft: 42, Backslash: 43, KeyZ: 44, KeyX: 45, KeyC: 46, KeyV: 47, KeyB: 48, KeyN: 49, KeyM: 50,
+  Comma: 51, Period: 52, Slash: 53, ShiftRight: 54, NumpadMultiply: 55, AltLeft: 56, Space: 57, CapsLock: 58, F1: 59,
+  F2: 60, F3: 61, F4: 62, F5: 63, F6: 64, F7: 65, F8: 66, F9: 67, F10: 68, NumLock: 69, ScrollLock: 70, Numpad7: 71,
+  Numpad8: 72, Numpad9: 73, NumpadSubtract: 74, Numpad4: 75, Numpad5: 76, Numpad6: 77, NumpadAdd: 78, Numpad1: 79,
+  Numpad2: 80, Numpad3: 81, Numpad0: 82, NumpadDecimal: 83, F11: 87, F12: 88, NumpadEnter: 156, ControlRight: 157,
+  NumpadDivide: 181, AltRight: 184, Home: 199, ArrowUp: 200, PageUp: 201, ArrowLeft: 203, ArrowRight: 205, End: 207,
+  ArrowDown: 208, PageDown: 209, Insert: 210, Delete: 211 };
+const key = (e, down) => {
+  const d = DIK[e.code];
+  if (!d || !window.Module._fnv_key) return;
+  e.preventDefault();
+  window.Module._fnv_key(d, down ? 1 : 0);
+};
+canvas.addEventListener('keydown', (e) => { if (!e.repeat) key(e, true); });
+canvas.addEventListener('keyup', (e) => key(e, false));
+// Escape should reach the game even if a site control took focus, but never while typing in a form.
+document.addEventListener('keydown', (e) => {
+  if (e.code !== 'Escape' || e.repeat || e.target === canvas || e.target.closest('input, textarea, select, [contenteditable="true"]') || !boot.ready) return;
+  key(e, true);
+});
+document.addEventListener('keyup', (e) => {
+  if (e.code === 'Escape' && e.target !== canvas) key(e, false);
+});
+window.addEventListener('blur', () => window.Module?._fnv_key?.(1, 0));
+// The mouse as a game reads it: no pointer acceleration from the operating system (unadjustedMovement, where the
+// browser has it), and every movement as it happens (pointerrawupdate) instead of once per drawn frame.
+function lockPointer() {
+  if (document.pointerLockElement === canvas || !canvas.requestPointerLock) return;
+  let p = null;
+  try { p = canvas.requestPointerLock({ unadjustedMovement: true }); } catch { p = null; }
+  if (p && p.catch) p.catch((e) => {
+    if (!e || e.name !== 'NotSupportedError') return;
+    try { const q = canvas.requestPointerLock(); if (q && q.catch) q.catch(() => {}); } catch { /* no pointer lock */ }
+  });
+}
+canvas.addEventListener('click', () => { canvas.focus(); lockPointer(); });
+const mouseMoved = (e) => {
+  if (document.pointerLockElement === canvas && window.Module._fnv_mouse && (e.movementX || e.movementY)) window.Module._fnv_mouse(e.movementX, e.movementY, 0, -1, 0);
+};
+canvas.addEventListener('onpointerrawupdate' in canvas ? 'pointerrawupdate' : 'mousemove', mouseMoved);
+// In fullscreen the keys a game uses stay with the game: Escape opens its menu instead of leaving fullscreen (hold
+// Escape to leave), and Tab, the function keys and Ctrl combinations are not taken by the browser.
+document.addEventListener('fullscreenchange', () => {
+  const kb = navigator.keyboard;
+  if (!kb || !kb.lock) return;
+  if (document.fullscreenElement) kb.lock().catch(() => {}); else kb.unlock();
+});
+canvas.addEventListener('mousedown', (e) => { if (document.pointerLockElement === canvas) window.Module._fnv_mouse?.(0, 0, 0, e.button === 2 ? 1 : e.button === 1 ? 2 : 0, 1); });
+canvas.addEventListener('mouseup', (e) => { if (document.pointerLockElement === canvas) window.Module._fnv_mouse?.(0, 0, 0, e.button === 2 ? 1 : e.button === 1 ? 2 : 0, 0); });
+canvas.addEventListener('wheel', (e) => { e.preventDefault(); window.Module._fnv_mouse?.(0, 0, e.deltaY < 0 ? 120 : -120, -1, 0); }, { passive: false });
+canvas.addEventListener('contextmenu', (e) => e.preventDefault());
+
+// Feed standard-mapped controllers to the game's own XInput handling.
+if (navigator.getGamepads) {
+  const buttons = [0x1000, 0x2000, 0x4000, 0x8000, 0x100, 0x200, 0, 0,
+    0x20, 0x10, 0x40, 0x80, 0x1, 0x2, 0x4, 0x8];
+  const axis = (value) => Math.round(Math.max(-1, Math.min(1, value || 0)) * (value < 0 ? 32768 : 32767));
+  const stick = (x, y) => (axis(x) & 0xffff) | (axis(-y) << 16);
+  const disconnect = () => window.Module?._fnv_gamepad?.(0, 0, 0, 0);
+  let last = null;
+  function pollGamepad() {
+    requestAnimationFrame(pollGamepad);
+    const update = window.Module?._fnv_gamepad;
+    if (!update || !document.hasFocus() || document.hidden) return;
+    let pad;
+    try { pad = Array.from(navigator.getGamepads()).find((p) => p?.connected && p.mapping === 'standard'); }
+    catch { return; }  // the embedding page can disable the Gamepad API
+    if (!pad) { if (last) disconnect(); last = null; return; }
+    let digital = 0;
+    for (let i = 0; i < buttons.length; i++) if (pad.buttons[i]?.pressed) digital |= buttons[i];
+    const trigger = (i) => Math.round((pad.buttons[i]?.value || 0) * 255);
+    const state = [digital | (trigger(6) << 16) | (trigger(7) << 24),
+      stick(pad.axes[0], pad.axes[1]), stick(pad.axes[2], pad.axes[3])];
+    if (digital || trigger(6) > 32 || trigger(7) > 32 || pad.axes.some((value) => Math.abs(value) > 0.25)) notePlayInput();
+    if (!last || state.some((value, i) => value !== last[i])) { update(1, ...state); last = state; }
+  }
+  const releaseGamepad = () => {
+    if (!last) return;
+    window.Module?._fnv_gamepad?.(1, 0, 0, 0);
+    last = [0, 0, 0];
+  };
+  window.addEventListener('blur', releaseGamepad);
+  document.addEventListener('visibilitychange', () => { if (document.hidden) releaseGamepad(); });
+  requestAnimationFrame(pollGamepad);
+}
+
+// ---- touch controls ---------------------------------------------------------------------------------------------------
+// On a touch screen (or with ?touch=1), once the game is ready: a joystick on the left half of the game (it starts where
+// the thumb lands) presses W/A/S/D, a drag anywhere else turns the view (or moves the menu cursor) and a short tap there
+// is a left click, and the buttons press their keys or mouse buttons. The game polls DirectInput state, so a tap is
+// held for 80 ms to be seen by at least one poll.
+if (touchUI) {
+  const pad = document.getElementById('touch'), stick = document.getElementById('stick'), knob = document.getElementById('knob');
+  const keyTo = (dik, down) => window.Module?._fnv_key?.(dik, down ? 1 : 0);
+  const mouseTo = (dx, dy, button, down) => window.Module?._fnv_mouse?.(dx, dy, 0, button, down ? 1 : 0);
+  const wakeAudio = () => { if (audio.ctx && audio.ctx.state !== 'running') audio.ctx.resume(); };
+  const DIK = { up: 17, left: 30, down: 31, right: 32 };     // W A S D
+  const held = new Set();
+  const setMove = (want) => {
+    for (const k of [...held]) if (!want.has(k)) { keyTo(k, false); held.delete(k); }
+    for (const k of want) if (!held.has(k)) { keyTo(k, true); held.add(k); }
+  };
+  const rest = () => {
+    const r = pad.getBoundingClientRect(), small = r.width < 700 || r.height < 450;
+    stick.style.left = (small ? 70 : 90) + 'px'; stick.style.top = (r.height - (small ? 70 : 90)) + 'px';
+    knob.style.transform = ''; stick.classList.add('idle');
+  };
+  let move = null, look = null;
+  pad.addEventListener('pointerdown', (e) => { if (e.isTrusted) notePlayInput(); }, { capture: true });
+  pad.addEventListener('pointermove', (e) => {
+    if (e.isTrusted && (e.pointerId === move?.id || e.pointerId === look?.id)) notePlayInput();
+  });
+  pad.addEventListener('pointerdown', (e) => {
+    if (e.target.closest('button')) return;
+    e.preventDefault(); wakeAudio();
+    const r = pad.getBoundingClientRect(), x = e.clientX - r.left, y = e.clientY - r.top;
+    try { pad.setPointerCapture(e.pointerId); } catch {}
+    if (!move && x < r.width * 0.45) {
+      move = { id: e.pointerId, x, y, radius: stick.offsetWidth / 2 };
+      stick.style.left = x + 'px'; stick.style.top = y + 'px'; stick.classList.remove('idle');
+    } else if (!look) {
+      look = { id: e.pointerId, x: e.clientX, y: e.clientY, travel: 0, t: performance.now() };
+    }
+  });
+  pad.addEventListener('pointermove', (e) => {
+    if (move && e.pointerId === move.id) {
+      const r = pad.getBoundingClientRect();
+      let dx = e.clientX - r.left - move.x, dy = e.clientY - r.top - move.y;
+      const len = Math.hypot(dx, dy), max = move.radius;
+      if (len > max) { dx *= max / len; dy *= max / len; }
+      knob.style.transform = `translate(${dx}px, ${dy}px)`;
+      const t = max * 0.35, want = new Set();
+      if (dy < -t) want.add(DIK.up); if (dy > t) want.add(DIK.down);
+      if (dx < -t) want.add(DIK.left); if (dx > t) want.add(DIK.right);
+      setMove(want);
+    } else if (look && e.pointerId === look.id) {
+      const dx = e.clientX - look.x, dy = e.clientY - look.y;
+      look.x = e.clientX; look.y = e.clientY; look.travel += Math.abs(dx) + Math.abs(dy);
+      mouseTo(Math.round(dx * 2), Math.round(dy * 2), -1, false);
+    }
+  });
+  const end = (e) => {
+    if (move && e.pointerId === move.id) { move = null; setMove(new Set()); rest(); }
+    else if (look && e.pointerId === look.id) {
+      if (e.type === 'pointerup' && look.travel < 12 && performance.now() - look.t < 350) {
+        mouseTo(0, 0, 0, true); setTimeout(() => mouseTo(0, 0, 0, false), 80);
+      }
+      look = null;
+    }
+  };
+  for (const ev of ['pointerup', 'pointercancel', 'lostpointercapture']) pad.addEventListener(ev, end);
+  for (const b of pad.querySelectorAll('button')) {
+    let downAt = 0;
+    const press = (down) => {
+      b.classList.toggle('on', down);
+      if (b.dataset.key) keyTo(+b.dataset.key, down); else mouseTo(0, 0, +b.dataset.mouse, down);
+    };
+    b.addEventListener('pointerdown', (e) => { e.preventDefault(); e.stopPropagation(); wakeAudio(); try { b.setPointerCapture(e.pointerId); } catch {} downAt = performance.now(); press(true); });
+    const up = () => {
+      if (!b.classList.contains('on')) return;
+      const wait = Math.max(0, 80 - (performance.now() - downAt));   // a quick tap still spans a poll
+      setTimeout(() => press(false), wait);
+      b.classList.remove('on');
+    };
+    for (const ev of ['pointerup', 'pointercancel', 'lostpointercapture']) b.addEventListener(ev, up);
+    b.addEventListener('contextmenu', (e) => e.preventDefault());
+  }
+  pad.addEventListener('contextmenu', (e) => e.preventDefault());
+  window.addEventListener('blur', () => { move = look = null; setMove(new Set()); rest(); });
+  window.addEventListener('resize', () => { if (!move) rest(); });
+  window.addEventListener('fnv-progress', (e) => { if (e.detail.ready && pad.hidden) { pad.hidden = false; rest(); } });
+}
+
+// ---- saves on the player's disk ---------------------------------------------------------------------------------------
+// The server's saves and settings are only read: what the game writes to them stays in this tab (port/recomp/
+// pal_fs_web.cpp, the local /docs layer), because every player shares the server's copy. Save game quicksaves (F5),
+// waits for the save to be written and downloads it (or the newest save made in this tab, when the game cannot
+// quicksave right then). Load game puts .fos files from the player's disk in the Saves folder, where the game's own
+// Load menu lists them; picked before the game has started, they go in once it has.
+{
+  const DEFAULT_DIR = '/docs/My Games/FalloutNV/Saves';
+  const saveBtn = document.getElementById('saveGame'), loadBtn = document.getElementById('loadGame');
+  const loadFile = document.getElementById('loadFile'), msgEl = document.getElementById('savesMsg');
+  const msg = (m) => { msgEl.textContent = m; };
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const M = () => window.Module;
+  const ready = () => boot.runtime && !!M()._fnv_docs_list;
+  const cstr = (s) => {
+    const b = new TextEncoder().encode(s + '\0'), p = M()._malloc(b.length) >>> 0;
+    M().HEAPU8.set(b, p);
+    return p;
+  };
+  // the .fos files this tab keeps, newest first: {path, size, mtime}
+  const kept = () => {
+    if (!ready()) return [];
+    let cap = 65536, p, need;
+    for (;;) {
+      p = M()._malloc(cap) >>> 0;
+      need = M()._fnv_docs_list(p, cap);
+      if (need <= cap) break;
+      M()._free(p); cap = need;
+    }
+    const text = utf8.decode(M().HEAPU8.slice(p, p + need - 1));
+    M()._free(p);
+    return text.split('\n').filter(Boolean).map((l) => { const [path, size, mtime] = l.split('\t'); return { path, size: +size, mtime: +mtime }; })
+      .filter((f) => /\.fos$/i.test(f.path)).sort((a, b) => b.mtime - a.mtime);
+  };
+  const readKept = (path) => {
+    const p = cstr(path);
+    const size = M()._fnv_docs_read(p, 0, 0);
+    let bytes = null;
+    if (size >= 0) {
+      const d = M()._malloc(Math.max(1, size)) >>> 0;
+      if (M()._fnv_docs_read(p, d, size) === size) bytes = M().HEAPU8.slice(d, d + size);
+      M()._free(d);
+    }
+    M()._free(p);
+    return bytes;
+  };
+  window.fnvSaves = { list: kept, read: readKept };    // for problem reports (report.js)
+  const baseName = (path) => path.slice(path.lastIndexOf('/') + 1);
+  const download = (f) => {
+    const bytes = readKept(f.path);
+    if (!bytes) return false;
+    const url = URL.createObjectURL(new Blob([bytes], { type: 'application/octet-stream' }));
+    const a = document.createElement('a');
+    a.href = url; a.download = baseName(f.path);
+    document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 30000);
+    return true;
+  };
+  const sig = (f) => `${f.path}|${f.mtime}|${f.size}`;
+  let busy = false;
+  saveBtn.addEventListener('click', async () => {
+    if (busy || !boot.ready) return;
+    busy = true; saveBtn.disabled = true;
+    try {
+      const before = new Set(kept().map(sig));
+      msg('Saving…');
+      M()._fnv_key(63, 1); await sleep(100); M()._fnv_key(63, 0);        // F5, the game's quicksave
+      // a new or changed save, once its size has held for half a second (written)
+      let found = null, last = '';
+      for (const t = performance.now(); performance.now() - t < 15000;) {
+        await sleep(500);
+        const fresh = kept().find((f) => !before.has(sig(f)));
+        if (fresh && sig(fresh) === last) { found = fresh; break; }
+        last = fresh ? sig(fresh) : '';
+      }
+      if (found && download(found)) msg(`Saved to your disk: ${baseName(found.path)}`);
+      else {
+        const newest = kept()[0];
+        if (newest && download(newest)) msg(`The game could not quicksave just now (it cannot in menus, dialogue or combat), so your last save went to your disk: ${baseName(newest.path)}`);
+        else msg('Nothing to save yet: the game quicksaves once you are playing, not in a menu or dialogue. Try again in the world.');
+      }
+    } catch (e) {
+      msg('Saving failed: ' + e);
+      log('save: ' + (e.stack || e), true);
+    }
+    busy = false; saveBtn.disabled = false;
+    canvas.focus();
+  });
+  const pending = [];
+  const putPending = () => {
+    if (!pending.length || !ready()) return;
+    const k = kept()[0], dir = k ? k.path.slice(0, k.path.lastIndexOf('/')) : DEFAULT_DIR;
+    const names = [];
+    for (const s of pending.splice(0)) {
+      const p = cstr(`${dir}/${s.name}`), d = M()._malloc(Math.max(1, s.bytes.length)) >>> 0;
+      M().HEAPU8.set(s.bytes, d);
+      if (M()._fnv_docs_put(p, d, s.bytes.length)) names.push(s.name);
+      M()._free(p); M()._free(d);
+    }
+    msg(`Ready to load: ${names.join(', ')}. Open Load in the game (on the main menu, or Esc in game) and pick it.`);
+  };
+  loadBtn.addEventListener('click', () => loadFile.click());
+  loadFile.addEventListener('change', async () => {
+    const files = [...loadFile.files];
+    loadFile.value = '';
+    const bad = [];
+    for (const file of files) {
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      if (utf8.decode(bytes.subarray(0, 11)) !== 'FO3SAVEGAME') { bad.push(file.name); continue; }
+      pending.push({ name: file.name.replace(/[\\/:*?"<>|]/g, '_'), bytes });
+    }
+    const skipped = bad.length ? ` Not a New Vegas save (.fos), skipped: ${bad.join(', ')}.` : '';
+    if (!pending.length) { msg(skipped.trim()); return; }
+    if (ready()) putPending();
+    else msg(`${pending.length === 1 ? pending[0].name + ' goes' : pending.length + ' saves go'} in once the game has started; then choose Load on the main menu.`);
+    msgEl.textContent += skipped;
+  });
+  window.addEventListener('fnv-progress', (e) => {
+    putPending();
+    if (e.detail.ready) saveBtn.disabled = busy;
+  });
+}
+
+// start mode, chosen before the game loads: ?start=normal|quick, or the panel over the canvas. Quick sets FNV_START,
+// which port/recomp/pal_start.cpp turns into a new game outside Doc Mitchell's house with the default character.
+const startParam = new URLSearchParams(location.search).get('start');
+const startMode = startParam === 'quick' || startParam === 'normal' ? startParam : await new Promise((resolve) => {
+  const panel = document.getElementById('start');
+  panel.hidden = false;
+  status.textContent = 'choose how to start';
+  // estimated load times from the device precheck (precheck.js), filled in once it has measured
+  const showEta = () => {
+    const pc = window.fnvPrecheck;
+    if (!pc) return;
+    for (const el of panel.querySelectorAll('em.eta')) {
+      const e = pc.estimate(quality, el.dataset.mode);
+      el.textContent = !e ? 'Estimating load time…' : `Load time ${e.text}` + (e.last ? ' (last time here)' : '');
+    }
+  };
+  showEta();
+  window.fnvPrecheck?.ready.then(showEta);
+  const pick = (m) => { panel.hidden = true; canvas.focus(); resolve(m); };
+  document.getElementById('startNormal').addEventListener('click', () => pick('normal'));
+  document.getElementById('startQuick').addEventListener('click', () => pick('quick'));
+  document.getElementById('startNormal').focus();
+});
+if (startMode === 'quick') env.FNV_START = 'quick';
+if (LOW) env.FNV_ARCHIVES = 'mobile';
+// weakly ordered CPUs (ARM: Apple Silicon, phones, Snapdragon laptops) need the game's lock unlocks as release stores
+// (port/recomp/fnv_recomp.h MREL), or another thread can see a critical section half written. x86 keeps plain stores.
+// Unknown counts as weak: Safari and Firefox say "Intel Mac OS X" on Apple Silicon too. ?memory=weak|x86 overrides.
+const memoryOrder = await (async () => {
+  const p = query.get('memory');
+  if (p === 'weak' || p === 'x86') return p;
+  try {
+    const ua = navigator.userAgentData && await Promise.race([
+      navigator.userAgentData.getHighEntropyValues(['architecture']), new Promise((r) => setTimeout(r, 1000))]);
+    if (ua && ua.architecture) return ua.architecture === 'x86' ? 'x86' : 'weak';
+  } catch {}
+  return /Windows NT|x86_64|x64|i686|WOW64|CrOS x86/.test(navigator.userAgent) && !/ARM|aarch64/i.test(navigator.userAgent) ? 'x86' : 'weak';
+})();
+if (memoryOrder === 'weak') env.FNV_MEMORY_ORDER = 'weak';
+log(`memory order: ${memoryOrder}`);
+// automatic quality's start-up part: a lower resolution when earlier visits found the graphics side to be the limit
+// ?res=1920x1080 (or ?res=native: the screen's own size, 16:9, up to 2560x1440) sets the size the game draws at; it
+// picks its size at start-up, like the automatic quality's lower resolutions below, which a choice here overrides
+const resParam = query.get('res');
+if (resParam) {
+  let m = /^(\d{3,4})x(\d{3,4})$/.exec(resParam), w = 0, h = 0;
+  if (m) { w = +m[1]; h = +m[2]; }
+  else if (resParam === 'native') { w = Math.min(2560, Math.round(screen.width * (window.devicePixelRatio || 1))); h = Math.round(w * 9 / 16); }
+  w &= ~1; h &= ~1;
+  if (w >= 640 && h >= 360 && w <= 3840 && h <= 2160) {
+    const ini = `iSize W:Display=${w};iSize H:Display=${h}`;
+    env.FNV_INI = env.FNV_INI ? env.FNV_INI + ';' + ini : ini;
+    log(`resolution: ${w}x${h}`);
+  }
+}
+const tunerIni = resParam ? '' : startupIni();
+if (tunerIni) { env.FNV_INI = env.FNV_INI ? env.FNV_INI + ';' + tunerIni : tunerIni; log('automatic quality: ' + tunerIni); }
+log(LOW ? 'textures and sounds: the small set (phone, tablet or little memory)' : 'textures and sounds: full');
+startBoot(startMode);
+log('start: ' + (startMode === 'quick' ? "outside Doc Mitchell's house (default character)" : 'main menu'));
+status.textContent = 'starting…';
+
+const s = document.createElement('script');
+s.src = '/build/fnv_web.js';
+s.onerror = () => log('cannot load /build/fnv_web.js: build it with FNV_WEB_TARGET=browser python tools/recomp_build_web.py', true);
+document.body.appendChild(s);
+</script>
+</body>
+</html>
