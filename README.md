@@ -105,21 +105,31 @@ delete `~/fnv-handheld-build` in Ubuntu afterwards to free that space.
 WSL gets half of the PC's RAM by default, so a 16 GB PC builds with about 4 jobs. That is slower but works. To give
 WSL more, create `%UserProfile%\.wslconfig` with `[wsl2]` and `memory=12GB` on the next line, then run `wsl --shutdown`.
 
-Copying to the device from Windows: ROCKNIX's games partition on the system SD card is ext4, which Windows cannot write.
-If your `roms` folder is on a second, exFAT-formatted SD card, copy to that card directly. Otherwise copy over the
-network: with Wi-Fi and Samba enabled in ROCKNIX's network settings, open `\\<device IP>\games-roms\ports` in
-Explorer.
+Then copy `dist\` to the device as described in the next section (the SD card or the network share).
 
 ## Install on the device
 
-Copy to the games partition of the SD card, or over the network: `rsync -rt --info=progress2 dist/ root@<device>:/storage/roms/ports/`
-(`-rt`, not `-a`: the games partition is often exFAT, which has no owners or permissions). Enable SSH, and see the
-root password, in ROCKNIX's network settings.
+Two things go into the `roms/ports` folder of the device's games partition:
 
 ```
 dist/fnv/                   ->  roms/ports/fnv/
 dist/Fallout New Vegas.sh   ->  roms/ports/Fallout New Vegas.sh
 ```
+
+Choose one way to copy them (8.5 GB):
+
+- **SD card in the PC.** This works when the games partition is a second SD card formatted as exFAT, which Windows,
+  macOS and Linux can all write. ROCKNIX's own games partition on the system card is ext4: Linux can write it (as
+  root), Windows cannot.
+- **Network share (Windows).** On the device, connect to Wi-Fi and turn on Samba in Network Settings (it is off by
+  default). In Explorer, open `\\<device IP>\games-roms\ports` and sign in as `root` with the root password. That
+  password is `rocknix` unless you changed it; Network Settings shows it.
+- **rsync over SSH (Linux).** Turn on SSH in Network Settings (it is off by default), then run:
+  ```sh
+  rsync -rt --info=progress2 dist/ root@<device IP>:/storage/roms/ports/
+  ```
+  Enter the root password when asked (`rocknix` unless you changed it). Use `-rt`, not `-a`: exFAT has no owners or
+  permissions, so `-a` prints an error for every file and ends with exit code 23 (the copy itself still works).
 
 Refresh the game list (or restart EmulationStation) and start **Fallout New Vegas** from Ports. The first start takes
 about a minute to reach the main menu, and new areas are slower the first time while the shader cache fills.

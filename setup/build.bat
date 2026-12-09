@@ -44,7 +44,7 @@ wsl.exe -u root --cd "%REPO%" -e bash setup/wsl.sh deps || goto :fail
 wsl.exe --cd "%REPO%" -e bash setup/wsl.sh build "%GAME%" "%OUT%" "%TEMP%" || goto :fail
 
 echo.
-echo Done. Copy to the device's games partition (SD card, or the network share \\^<device IP^>\games-roms):
+echo Done. Copy to the device: exFAT games SD card, or the network share \\^<device IP^>\games-roms ^(turn on Samba in the device's Network Settings, user root, password rocknix unless changed^):
 echo   %OUT%\fnv                     -^>  roms\ports\fnv
 echo   %OUT%\Fallout New Vegas.sh    -^>  roms\ports\Fallout New Vegas.sh
 if defined ASKED pause
