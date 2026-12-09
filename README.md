@@ -112,7 +112,9 @@ Explorer.
 
 ## Install on the device
 
-Copy to the games partition of the SD card (or over the network, e.g. `rsync -a dist/ root@<device>:/storage/roms/ports/`):
+Copy to the games partition of the SD card, or over the network: `rsync -rt --info=progress2 dist/ root@<device>:/storage/roms/ports/`
+(`-rt`, not `-a`: the games partition is often exFAT, which has no owners or permissions). Enable SSH, and see the
+root password, in ROCKNIX's network settings.
 
 ```
 dist/fnv/                   ->  roms/ports/fnv/
