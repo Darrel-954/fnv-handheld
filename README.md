@@ -1,5 +1,8 @@
 # Fallout: New Vegas on the RG35XX Pro (and other H700 handhelds)
 
+**This port was vibecoded: it was written with AI assistance, mainly by Claude (Anthropic), with some secondary work
+by Qwen 4 A3B.**
+
 A native port of Fallout: New Vegas to ARM Linux handhelds running ROCKNIX. It runs as a **static recompilation**:
 your copy of `FalloutNV.exe` is translated to C++ on your PC and compiled for the handheld. Windows, Direct3D 9,
 DirectSound and the rest are replaced by a small platform layer (SDL2, OpenGL ES 3, the system's audio). It uses no
