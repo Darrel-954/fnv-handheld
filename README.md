@@ -34,14 +34,21 @@ build time), but at roughly half the frame rate:
 ROCKNIX already ships the blob for other devices with the same GPU, but on the H700 it does not work out of the box:
 the kernel driver never takes the GPU out of reset, the blob uses AFBC framebuffer compression that the H700's
 Mali-G31 lacks, and the display can only show window buffers in contiguous memory.
-**[rocknix-h700-mali](<rocknix-h700-mali repository>)** fixes all three. It builds a complete ROCKNIX image for H700
+**[rocknix-h700-mali](https://github.com/Darrel-954/rocknix-h700-mali)** fixes all three. It builds a complete ROCKNIX image for H700
 devices with:
 - the Mali blob as the default GPU driver, with OpenGL ES 3.2 and Vulkan;
 - Panfrost still available through the GPU driver option in ROCKNIX's settings (and a reboot).
 
-To use the blob, **build that image and flash it**, following its README. Its `build.sh` compiles all of ROCKNIX from
-source: plan for several hours and about 80 GB of disk space. Then install this port as described below. This port
-was developed and measured on such an image. Keep zram swap enabled with either driver (see Memory below).
+To use the blob, **install a ROCKNIX image from that project**:
+- **Ready-made images** are on its [Releases page](https://github.com/Darrel-954/rocknix-h700-mali/releases/latest):
+  a fresh-install image (`.img.gz`) in DDR3 and DDR4 variants, plus a `.tar` that updates an existing ROCKNIX
+  install and keeps your settings and games. Its README explains which variant your device needs and how to install
+  it ("Installing the result").
+- Or **build the image yourself** with its `build.sh`: it compiles all of ROCKNIX from source, so plan for several
+  hours and about 80 GB of disk space.
+
+Then install this port as described below. This port was developed and measured on such an image. Keep zram swap
+enabled with either driver (see Memory below).
 
 **If you stay on Panfrost**, the GPU is the limit, so the settings that reduce its work help most (Settings > Display,
 measured in Goodsprings): **Draw Distance** Medium 13.6 fps, **Near 16.9**; **Resolution** 480x360 13.6 fps, 400x300
