@@ -11,5 +11,6 @@ systemctl stop essway.service
 M=/sys/class/misc/mali0/device/mempool; [ -w $M/max_size ] && { echo ${MALI_POOL:-1024} > $M/max_size; echo ${MALI_POOL:-1024} > $M/ctx_default_max_size; }
 sleep 2
 export XDG_RUNTIME_DIR=/var/run/0-runtime-dir WAYLAND_DISPLAY=wayland-1 SDL_VIDEODRIVER=wayland
+chmod +x ./fnv_a64gfx 2>/dev/null   # in case the copy (network share) dropped the execute bit
 ./fnv_a64gfx --exe "$D/FalloutNV.exe" --docs "$D/docs" --log "$D/play.log" >"$D/play.out" 2>&1
 systemctl start essway.service

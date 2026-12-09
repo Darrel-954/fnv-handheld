@@ -1,0 +1,5 @@
+# Keep LF line endings in a Windows checkout too: the build runs these files in WSL (bash, python) and on the device.
+* text=auto eol=lf
+*.bat text eol=crlf
+*.png binary
+*.ico binary

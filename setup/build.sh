@@ -1,13 +1,14 @@
 #!/usr/bin/env bash
-# Builds everything the handheld needs from YOUR Steam copy of Fallout: New Vegas, on an x86-64 Linux PC:
+# Builds everything the handheld needs from YOUR Steam copy of Fallout: New Vegas, on an x86-64 Linux PC
+# (or in WSL on Windows: setup\build.bat runs this script there):
 #   1. downloads the tools (Arm GNU toolchain, Steamless, fnv_decomp, etcpak, capstone, Debian arm64 SDL2/GLES libraries)
-#   2. removes the Steam DRM wrapper from a copy of FalloutNV.exe (Steamless, under Wine)
+#   2. removes the Steam DRM wrapper from a copy of FalloutNV.exe (Steamless, under Wine; natively on Windows/WSL)
 #   3. recompiles the exe to C++ and builds the aarch64 binary
 #   4. makes the ETC2 texture pack and the shrunk texture/sound archives
 #   5. assembles a ready-to-copy folder: <out>/fnv (goes to roms/ports/fnv) and <out>/Fallout New Vegas.sh (roms/ports)
 #
 # usage: setup/build.sh "<path to the Fallout New Vegas folder>" [<out folder, default ./dist>]
-# env:   FNV_JOBS (compile jobs, default: cores; each needs ~1.5 GB RAM), FNV_SKIP_DATA=1 (binary only)
+# env:   FNV_JOBS (compile jobs; default: cores, limited to one per ~1.5 GB of RAM), FNV_SKIP_DATA=1 (binary only)
 # Nothing from the game ever leaves your machine; everything generated stays in git-ignored folders.
 set -euo pipefail
 
@@ -15,7 +16,10 @@ R=$(cd "$(dirname "$0")/.." && pwd)
 GAME=${1:?usage: setup/build.sh "<Fallout New Vegas folder>" [out folder]}
 GAME=$(cd "$GAME" && pwd)
 OUT=$(mkdir -p "${2:-$R/dist}" && cd "${2:-$R/dist}" && pwd)
-JOBS=${FNV_JOBS:-$(nproc)}
+MEM_JOBS=$(awk '/^MemTotal:/ { j = int(($2 / 1024 - 2048) / 1536); print (j < 1 ? 1 : j) }' /proc/meminfo)
+JOBS=${FNV_JOBS:-$(( $(nproc) < MEM_JOBS ? $(nproc) : MEM_JOBS ))}
+IN_WSL=0
+grep -qi microsoft /proc/sys/kernel/osrelease 2>/dev/null && IN_WSL=1   # Windows Subsystem for Linux
 
 # ---- pinned inputs --------------------------------------------------------------------------------------------------
 STEAM_EXE_SHA=3a87f92f011e5dc9179ddf733cf08be2b39ea6e5b7a8a9e3a9a72dafcc1b104d     # Steam FalloutNV.exe 1.4.0.525
@@ -34,7 +38,9 @@ die() { printf 'error: %s\n' "$*" >&2; exit 1; }
 
 # ---- 0. checks ------------------------------------------------------------------------------------------------------
 missing=
-for t in clang clang++ ld.lld llvm-objcopy python3 git curl unzip xz tar wine sha256sum; do
+TOOLS="clang clang++ ld.lld llvm-objcopy python3 git curl unzip xz tar sha256sum"
+[ $IN_WSL = 1 ] || TOOLS="$TOOLS wine"                                  # WSL runs Steamless on Windows itself
+for t in $TOOLS; do
   command -v $t >/dev/null || missing="$missing $t"
 done
 [ -z "$missing" ] || die "missing tools:$missing (see README.md, Requirements)"
@@ -72,12 +78,28 @@ if [ ! -f game/FalloutNV.exe ] || [ "$(sha256sum < game/FalloutNV.exe | cut -d' 
     die "FalloutNV.exe is not the Steam 1.4.0.525 exe this port is built for (or is already modified: verify the game files in Steam)"
   cp "$GAME/FalloutNV.exe" game/FalloutNV.steam.exe
   rm -f game/FalloutNV.steam.exe.unpacked.exe
-  ( cd dl/steamless && cp -f Plugins/Steamless.API.dll Plugins/SharpDisasm.dll . 2>/dev/null || true
-    export WINEPREFIX="$R/wineprefix" WINEDEBUG=-all
-    echo "running Steamless under Wine (a first run creates the Wine prefix; accept the Wine Mono install if asked)"
-    wine Steamless.CLI.exe --quiet "$(winepath -w "$R/game/FalloutNV.steam.exe" 2>/dev/null)" )
-  [ -f game/FalloutNV.steam.exe.unpacked.exe ] || die "Steamless produced no output (is Wine Mono installed?)"
-  mv game/FalloutNV.steam.exe.unpacked.exe game/FalloutNV.exe
+  if [ $IN_WSL = 1 ]; then
+    # Windows runs Steamless (.NET Framework 4, part of Windows) from its temp folder: .NET does not load plugins from
+    # the \\wsl$ network path the Linux files would have
+    WT=${FNV_WINTMP:-$(cd /mnt/c 2>/dev/null; cmd.exe /c 'echo %TEMP%' 2>/dev/null | tr -d '\r')}
+    [ -n "$WT" ] || die "cannot find the Windows temp folder (is WSL interop enabled?)"
+    SL="$(wslpath -a "$WT")/fnv-steamless"
+    rm -rf "$SL" && mkdir -p "$SL" && cp -r dl/steamless/. "$SL/" && cp game/FalloutNV.steam.exe "$SL/" && chmod +x "$SL/Steamless.CLI.exe"
+    ( cd "$SL" && cp -f Plugins/Steamless.API.dll Plugins/SharpDisasm.dll . 2>/dev/null || true
+      echo "running Steamless on Windows"
+      ./Steamless.CLI.exe --quiet "$(wslpath -w "$SL/FalloutNV.steam.exe")" ) || true
+    [ -f "$SL/FalloutNV.steam.exe.unpacked.exe" ] ||
+      die "Steamless produced no output (needs .NET Framework 4.x; antivirus may have blocked it: see README.md)"
+    mv "$SL/FalloutNV.steam.exe.unpacked.exe" game/FalloutNV.exe
+    rm -rf "$SL"
+  else
+    ( cd dl/steamless && cp -f Plugins/Steamless.API.dll Plugins/SharpDisasm.dll . 2>/dev/null || true
+      export WINEPREFIX="$R/wineprefix" WINEDEBUG=-all
+      echo "running Steamless under Wine (a first run creates the Wine prefix; accept the Wine Mono install if asked)"
+      wine Steamless.CLI.exe --quiet "$(winepath -w "$R/game/FalloutNV.steam.exe" 2>/dev/null)" )
+    [ -f game/FalloutNV.steam.exe.unpacked.exe ] || die "Steamless produced no output (is Wine Mono installed?)"
+    mv game/FalloutNV.steam.exe.unpacked.exe game/FalloutNV.exe
+  fi
   [ "$(sha256sum < game/FalloutNV.exe | cut -d' ' -f1)" = $UNPACKED_EXE_SHA ] || die "the unpacked exe is not the expected one"
 fi
 echo "ok: game/FalloutNV.exe"

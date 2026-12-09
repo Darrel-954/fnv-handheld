@@ -44,7 +44,8 @@ tested. The game folder takes about 9 GB on the games partition.
 
 ## Requirements (build PC)
 
-- x86-64 Linux, **16 GB RAM** recommended (lower `FNV_JOBS` with less: each compile job needs ~1.5 GB), ~20 GB free disk.
+- x86-64 Linux, or Windows 10/11 with WSL (see [Building on Windows](#building-on-windows)). **16 GB RAM**
+  recommended; the script runs one compile job per ~1.5 GB of RAM. ~20 GB free disk.
 - Fallout: New Vegas from **Steam**, installed and unmodified (version 1.4.0.525, the only Steam version). The script
   checks the exe's hash before doing anything.
 - Packages:
@@ -82,6 +83,32 @@ already done:
 
 Options: a second argument sets the output folder (it can be the mounted SD card); `FNV_JOBS=4` limits compile jobs;
 `FNV_SKIP_DATA=1` builds only the binary.
+
+### Building on Windows
+
+`setup\build.bat` runs the same build in WSL (Windows Subsystem for Linux). It has not been tested on Windows yet:
+please report problems.
+
+1. Install WSL with Ubuntu once. In an administrator PowerShell, run `wsl --install -d Ubuntu`, restart Windows, then
+   open Ubuntu from the Start menu and create a user.
+2. Get this repository: `git clone <this repository>`, or download it as a ZIP and extract it.
+3. Double-click `setup\build.bat`. It finds the game in the default Steam library
+   (`C:\Program Files (x86)\Steam\steamapps\common\Fallout New Vegas`), or asks for the folder. You can also run
+   it from a command prompt: `setup\build.bat "D:\SteamLibrary\steamapps\common\Fallout New Vegas"`.
+
+The batch file installs the build packages in Ubuntu (`apt-get`; no password needed). It copies the sources to
+`~/fnv-handheld-build` inside WSL, because compiling on the Windows drive is several times slower. It runs Steamless on
+Windows itself, so Wine is not needed, and writes the result to `dist\` in the repository folder. `FNV_JOBS` and
+`FNV_SKIP_DATA` set in the command prompt (`set FNV_JOBS=2`) are passed on. WSL's virtual disk grows by about 15 GB:
+delete `~/fnv-handheld-build` in Ubuntu afterwards to free that space.
+
+WSL gets half of the PC's RAM by default, so a 16 GB PC builds with about 4 jobs. That is slower but works. To give
+WSL more, create `%UserProfile%\.wslconfig` with `[wsl2]` and `memory=12GB` on the next line, then run `wsl --shutdown`.
+
+Copying to the device from Windows: ROCKNIX's games partition on the system SD card is ext4, which Windows cannot write.
+If your `roms` folder is on a second, exFAT-formatted SD card, copy to that card directly. Otherwise copy over the
+network: with Wi-Fi and Samba enabled in ROCKNIX's network settings, open `\\<device IP>\games-roms\ports` in
+Explorer.
 
 ## Install on the device
 
@@ -125,7 +152,9 @@ cleanup at 700 MB and stops EmulationStation while you play (it restarts when yo
 | --- | --- |
 | `FalloutNV.exe is not the Steam 1.4.0.525 exe` | Verify the game files in Steam (a modded or 4GB-patched exe is not supported; patch tools such as FNV 4GB Patcher replace it). |
 | Steamless produced no output | Wine Mono is missing. Run `WINEPREFIX=$PWD/wineprefix wine uninstaller` once and install Mono, or install your distro's `wine-mono`. |
-| Compiler killed / out of memory | `FNV_JOBS=2 setup/build.sh ...` |
+| Compiler killed / out of memory | `FNV_JOBS=2 setup/build.sh ...` (Windows: `set FNV_JOBS=2`, then `setup\build.bat ...`) |
+| Windows: "WSL is not installed" / "no Linux distribution" | `wsl --install -d Ubuntu`, restart, open Ubuntu once. |
+| Windows: Steamless produced no output | Your antivirus may have removed `Steamless.CLI.exe` from `%TEMP%\fnv-steamless`: allow it, or run Steamless yourself on a copy of `FalloutNV.exe` and put the `.unpacked.exe` in `~/fnv-handheld-build/game/FalloutNV.exe` inside WSL. Steamless needs .NET Framework 4.x, which Windows 10/11 include. |
 | Black screen, back to the menu | Read `fnv/play.log` (and `play.out`) on the device. |
 
 ## How it works
