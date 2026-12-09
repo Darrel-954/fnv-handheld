@@ -139,7 +139,10 @@ step "recompiling FalloutNV.exe to C++ (a few minutes)"
 cd "$R/recomp"
 export FNV_DECOMP="$R/fnv_decomp"
 mkdir -p out/recomp
-if [ ! -f out/recomp/recomp_63.cpp ] || [ out/recomp/recomp_63.cpp -ot "$R/game/FalloutNV.exe" ]; then
+# lift again when the exe, the lifter or its hook/fix-up lists changed (a new hook renames the lifted body: stale
+# sources then fail to link with a duplicate symbol)
+if [ ! -f out/recomp/recomp_63.cpp ] || [ out/recomp/recomp_63.cpp -ot "$R/game/FalloutNV.exe" ] ||
+   [ -n "$(find tools/recomp.py port/recomp -maxdepth 1 -name '*.py' -o -maxdepth 1 -name '*.txt' 2>/dev/null | while read f; do [ "$f" -nt out/recomp/recomp_63.cpp ] && echo "$f"; done)" ]; then
   "$R/venv/bin/python" -B tools/recomp.py --exe "$R/game/FalloutNV.exe" --shards 64
 fi
 "$R/venv/bin/python" -B tools/gen_import_table.py --exe "$R/game/FalloutNV.exe"
@@ -150,7 +153,8 @@ PGO_ENV=
 if [ -f "$R/profiles/a64gfx.profdata" ] && [ -d "$R/toolchains/aarch64-clang-rt/lib" ]; then
   PGO_ENV="FNV_PGO=use=$R/profiles/a64gfx.profdata"
 fi
-env FNV_JOBS=$JOBS FNV_TARGET=aarch64 FNV_GFX=1 FNV_VARIANT=a64gfx $PGO_ENV python3 -B tools/recomp_build_linux.py
+# -O3: +3.7% in a busy interior, same elsewhere (device A/B, 2026-12-10)
+env FNV_JOBS=$JOBS FNV_OPT=-O3 FNV_TARGET=aarch64 FNV_GFX=1 FNV_VARIANT=a64gfx $PGO_ENV python3 -B tools/recomp_build_linux.py
 cd "$R"
 
 [ "${FNV_SKIP_DATA:-0}" = 1 ] && { echo "binary: recomp/out/recomp/linux_aarch64_a64gfx/fnv_linux"; exit 0; }

@@ -294,8 +294,14 @@ bool occluded(uint32_t b)
         for (int x = ix0; x <= ix1; ++x) zmax = fmaxf(zmax, z[y * (int)lw[L] + x]);
     if (zmax >= 0.99999f) return false;                            // sky somewhere in the rectangle
     float dmax = k.n * k.f / (k.f - zmax * (k.f - k.n));            // D3D depth -> view depth
-    last_dn = dn;
-    snprintf(last_why, sizeof last_why, "rect %d,%d-%d,%d level %u zmax %.6f -> depth %.0f", ix0, iy0, ix1, iy1, L, zmax, dmax);
+    // the reason is only read by the FNV_OCC_LOG culled-object lines; formatting it on every test cost ~12% of the
+    // game thread (vfprintf with floats, tens of thousands of tests per second on the Strip)
+    static const bool why = getenv("FNV_OCC_LOG") != nullptr;
+    if (why)
+    {
+        last_dn = dn;
+        snprintf(last_why, sizeof last_why, "rect %d,%d-%d,%d level %u zmax %.6f -> depth %.0f", ix0, iy0, ix1, iy1, L, zmax, dmax);
+    }
     return dn > dmax * 1.02f + 16.f;
 }
 // Screen-size cull: an object whose projected bounds are smaller than g_screen_cull_px (pixel diagonal) is a distant
@@ -1117,4 +1123,72 @@ void f_00878110(FnvCpu& s)
         }
     }
     f_00878110_orig(s);
+}
+
+// NiDX9VertexBufferManager::LockVB(source, offset, length, flags) (thiscall, ret 0x10): Gamebryo locks the D3D buffer,
+// copies its contents into a private staging buffer (+0x40) unless the lock is DISCARD/NOOVERWRITE, hands the staging
+// buffer out, and the matching release (CopyAndRelease 0x00e8c0d0, or the same code inlined) copies [+0x40] back to
+// the lock pointer [+0x48] for [+0x4c] bytes and unlocks. On a PC the lock pointer is uncached driver memory; here it is
+// the buffer's ordinary shadow copy, so the game writes into it directly: lock pointer out, copy length 0 (every
+// release path then copies nothing and unlocks as before). Removes two copies per skinned/dynamic vertex lock
+// (2.7% + 0.4% of the game thread in the Ultra-Luxe). FNV_VB_STAGING=1 restores the original.
+void f_00e8bff0_orig(FnvCpu& s);
+void f_00e8bff0(FnvCpu& s)
+{
+    static const bool staging = getenv("FNV_VB_STAGING") && atoi(getenv("FNV_VB_STAGING"));
+    if (staging) return f_00e8bff0_orig(s);
+    const uint32_t self = s.ecx, src = M32(s.esp + 4), off = M32(s.esp + 8), len = M32(s.esp + 12),
+                   flags = M32(s.esp + 16), esp0 = s.esp;
+    s.esp -= 16;                                      // guest local for the lock pointer
+    const uint32_t outp = s.esp;
+    M32(outp) = 0;
+    const uint32_t la[5] = {src, off, len, outp, flags};
+    const uint32_t hr = fnv_guest_call(s, M32(M32(src) + 0x2c), la, 5);   // IDirect3DVertexBuffer9::Lock
+    const uint32_t out = M32(outp);
+    s.esp = esp0;
+    if ((int32_t)hr < 0) return hret(s, 0, 4);
+    const uint32_t cs = self + 0x80;
+    fnv_guest_call(s, M32(0x00fdf05cu), &cs, 1);      // EnterCriticalSection (the release leaves it)
+    M32(self + 0x48) = out;
+    M32(self + 0x4c) = 0;
+    hret(s, out, 4);
+}
+
+// TESWaterSystem::AddLODWater(apLODWater, apWorldSpace, apWaterLODRoot, apBound, abLODWaterHeight) (thiscall): adds the
+// distant (LOD) water of a worldspace unless the worldspace has the "No LOD Water" flag (TESWorldSpace +0x4c bit 0x10,
+// checked here for the current and the given worldspace). The walled Strip and Freeside worldspaces inherit
+// WastelandNV's LOD water (Lake Mead and the rest under the map) without the flag, so their water passes ran every
+// frame for water that is never visible (8-9% of the game thread on the Strip). Same fix as the "Aqua Performa"
+// plugin (in the Unofficial Patch NVSE): set the flag on those worldspaces (FalloutNV.esm form IDs). Lucky38World
+// already has it; the Fort and Boulder City are left alone (Lake Mead is in view there). FNV_LOD_WATER=1 keeps it.
+void f_004e4c80_orig(FnvCpu& s);
+void f_004e4c80(FnvCpu& s)
+{
+    static const bool keep = getenv("FNV_LOD_WATER") && atoi(getenv("FNV_LOD_WATER"));
+    // the given worldspace may be the LOD parent (WastelandNV): check the current one ([TES + 0x88]) too
+    const uint32_t tes = M32(0x011dea10u), worlds[2] = {M32(s.esp + 8), tes ? M32(tes + 0x88) : 0u};
+    static const uint32_t kWalled[] = {0x0013b308u /* TheStripWorldNew */, 0x0010beeau /* FreesideWorld */,
+                                       0x0012d94du /* FreesideNorthWorld */, 0x0012d94eu /* FreesideFortWorld */};
+    for (uint32_t w : worlds)
+    {
+        if (keep || !w) continue;
+        const uint32_t id = M32(w + 0xc);
+        for (uint32_t k : kWalled)
+            if (id == k && !(M8(w + 0x4c) & 0x10))
+            {
+                M8(w + 0x4c) |= 0x10;
+                char b[96];
+                snprintf(b, sizeof b, "[water] no LOD water for worldspace %08x (walled city)\n", id);
+                fnv_host_log(b);
+            }
+    }
+    static int nlog;
+    if (nlog++ < 4)
+    {
+        char b[120];
+        snprintf(b, sizeof b, "[water] AddLODWater: world %08x, current %08x\n", worlds[0] ? M32(worlds[0] + 0xc) : 0,
+                 worlds[1] ? M32(worlds[1] + 0xc) : 0);
+        fnv_host_log(b);
+    }
+    f_004e4c80_orig(s);
 }

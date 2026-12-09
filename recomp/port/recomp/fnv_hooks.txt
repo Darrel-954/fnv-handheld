@@ -10,3 +10,5 @@
 00b994f0   # BSBatchRenderer::RenderPassImmediately: FNV_PASS_LOG pass statistics
 00bdf790   # BSShaderPPLightingProperty::GetRenderPasses_2x: FNV_MAX_LIGHTS cap (single-pass lighting in light-heavy interiors)
 00878110   # MemoryManager::GetMainThreadMemoryProblemPassSignal: port raises the signal so the game runs its own reclaim GC
+00e8bff0   # NiDX9VertexBufferManager::LockVB: write into the lock pointer directly (no staging copy in and out)
+004e4c80   # TESWaterSystem::AddLODWater: "No LOD Water" flag on the walled Strip/Freeside worldspaces (Aqua Performa)
