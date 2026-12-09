@@ -159,17 +159,30 @@ code layout). Noise: headless porch runs agree within ~0.3%; graphics runs ~1-3%
 samples swing ~50 MB (compare series, not points).
 
 ### Saves and scenes
+No saves are in this repository (they are game data). Saves go in `fnv/docs/My Games/FalloutNV/Saves/` on the
+device; `FNV_START=load:<name>` loads `Saves/<name>.fos`.
+
+Starts that need no save:
+
 | Name | What | Used for |
 |---|---|---|
-| `FNV_START=quick` | scripted new game, out to Doc Mitchell's porch (opening skipped by console) | headless CPU bench |
+| `FNV_START=quick` | scripted new game, out to Doc Mitchell's porch (opening skipped by console) | `devbench.sh`, `devprof.sh`, headless CPU bench |
 | `house`, `strip`, `at:<ref>[,x,y,z[,a]]` | Doc's interior, Lucky 38 plaza, any persistent ref | headless/graphics scenes |
-| `Saves/sky.fos` | copy of the user's Save 14 (Goodsprings, camera straight up at the sky) | `sky.sh`: empty-view frame cost |
-| `Saves/porch.fos` | made by `gfxrun.sh mksave FNV_START=quick FNV_SAVE=porch,45` | `gfxrun.sh` default |
-| `firetest.fos` | user's Goodsprings save, gun drawn, facing a wall (GPU-bound, occlusion) | firing test, wall fps, smoke |
-| `saloon.fos` | user's Prospector Saloon (many lights) | interior / renderer-thread tests |
-| `facetest.fos` | Sunny Smiles in Goodsprings | faces (FaceGen buffers) |
-| `route.fos` | user's "Save 11", Mojave, past character creation | travel route, open-world fps/memory |
-A save from a `quick` start gets the character-creation name menu on leaving Goodsprings: use `route.fos` for travel.
+
+Saves the scripts can make themselves (`FNV_SAVE=<name>[,seconds]` saves once a scripted start has been there that
+long):
+
+| Save | Make it with | Used for |
+|---|---|---|
+| `porch.fos` | `END=130 sh gfxrun.sh mksave FNV_START=quick FNV_SAVE=porch,45` | `gfxrun.sh` default |
+
+Saves you must make by playing (copy them to the name given):
+
+| Save | What it must show | Used for |
+|---|---|---|
+| `sky.fos` | outdoors, camera pointing straight up at the sky (no geometry in view) | `sky.sh`: frame cost without rendering |
+| `route.fos` | anywhere in the Mojave **past character creation** (a `quick`-start save gets the name menu on leaving Goodsprings and stalls the run); or pass `SAVE=<name>` | `route.sh`: travel route, open-world fps/memory |
+| optional, any name | e.g. facing a wall with a gun drawn (GPU-bound), the Prospector Saloon (many lights), a close-up of an NPC's face | one-off measurements: `sh devgfx.sh <tag> ./fnv_a64gfx <end_s> FNV_START=load:<name>` |
 
 ### CPU (game thread)
 - **Headless porch bench**: `scripts/build_deploy.sh <variant> --bench` (armhf) or on the device
