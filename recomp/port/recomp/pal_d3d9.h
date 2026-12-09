@@ -13,7 +13,7 @@ enum D3dOp : uint32_t
     OP_CREATE_TEXTURE = 1,      // id, kind (0 2d, 1 cube, 2 volume, 3 render target, 4 depth surface), fmt, w, h, depth, levels, usage
     OP_DESTROY = 2,             // id
     OP_UPLOAD_TEXTURE = 3,      // id, face, level, x, y, w, h (pixels), bytes per row, row count, data
-    OP_CREATE_BUFFER = 4,       // id, size, kind (0 vertex, 1 index16, 2 index32)
+    OP_CREATE_BUFFER = 4,       // id, size, kind (0 vertex, 1 index16, 2 index32), usage (D3DUSAGE_*)
     OP_UPLOAD_BUFFER = 5,       // id, offset, size, data
     OP_CREATE_SHADER = 6,       // id, stage (0 vs, 1 ps), sha1[5], token bytes, tokens
     OP_CREATE_DECL = 7,         // id, count, D3DVERTEXELEMENT9[count]

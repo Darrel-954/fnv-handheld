@@ -772,7 +772,7 @@ uint32_t new_buffer(Device* d, uint32_t size, uint32_t kind, uint32_t usage, uin
     b->mem = low_u32(low_calloc(1, size ? size : 4));
     pal_mem_add(PAL_MEM_BUF, size);
     b->obj = com_new(buffer_class(kind != 0), b);
-    emit(OP_CREATE_BUFFER, {b->id, size, kind});
+    emit(OP_CREATE_BUFFER, {b->id, size, kind, usage});        // usage: D3DUSAGE_* (the renderer suballocates static buffers)
     return b->obj;
 }
 void dv_CreateVertexBuffer(FnvCpu& s) { M32(A(5)) = new_buffer(D(s), A(1), 0, A(2), A(3), 100, A(4)); RET(0, 7); }

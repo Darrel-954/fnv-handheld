@@ -43,6 +43,10 @@ To use the blob, **build that image and flash it**, following its README. Its `b
 source: plan for several hours and about 80 GB of disk space. Then install this port as described below. This port
 was developed and measured on such an image. Keep zram swap enabled with either driver (see Memory below).
 
+**If you stay on Panfrost**, the GPU is the limit, so the settings that reduce its work help most (Settings > Display,
+measured in Goodsprings): **Draw Distance** Medium 13.6 fps, **Near 16.9**; **Resolution** 480x360 13.6 fps, 400x300
+15.2, **320x240 16.6**.
+
 Other H700 devices (RG35XX Plus/H/SP/2024, RG40XX, RG CubeXX, RG34XX) should work the same, but only the Pro has been
 tested. The game folder takes about 9 GB on the games partition.
 
@@ -146,6 +150,8 @@ To update the port later: back up `roms/ports/fnv/docs/` (your settings and save
   - **Draw Distance**: Full, Far, Medium or Near.
   - **FPS Cap**: 20, 30 or 60.
   - **FPS Counter**: on or off.
+  - **Resolution**: 640x480, 480x360 (default), 400x300 or 320x240. The game renders at this size and scales it to the
+    screen. It takes effect the next time the game starts.
 - Settings and the port's options are saved in `fnv/docs/My Games/FalloutNV/` (`Fallout.ini`, `port.ini`). Saves are
   in `Saves/` there.
 - A built-in low graphics preset (480x360 internal resolution, short draw distances) is applied unless you change a

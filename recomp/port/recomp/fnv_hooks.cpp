@@ -8,6 +8,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 
 #include <algorithm>
 #include <map>
@@ -802,6 +803,64 @@ int fnv_fps_cap()
     static const int env = getenv("FNV_FPS_CAP") ? atoi(getenv("FNV_FPS_CAP")) : getenv("FNV_BENCH") ? 0 : -1;
     return env >= 0 ? env : fpsopt::kCaps[fpsopt::cap_index()];
 }
+// "Resolution" 640x480 / 480x360 / 400x300 / 320x240 (port.ini resolution=WxH; unset: the front end's preset, 480x360
+// on Linux). The game reads iSize W/H once at start-up, so a change applies at the next start. Answered through the
+// INI layer (g_pal_ini_port_hook) ahead of what the player saved in FalloutPrefs.ini; FNV_INI/FNV_INI_EXTRA still win.
+namespace resopt {
+const int kW[] = {640, 480, 400, 320}, kH[] = {480, 360, 300, 240};
+const char* const kNames[] = {"640x480", "480x360", "400x300", "320x240"};
+std::atomic<int> g_res{-2};                    // -2: not read yet; -1: not set in port.ini
+int index()
+{
+    int r = g_res.load(std::memory_order_relaxed);
+    if (r == -2)
+    {
+        const char* d = fnv_host_docs();
+        if (!d || !*d) return -1;                  // before main set the docs folder: ask again later
+        r = -1;
+        if (const char* v = portini::get("resolution"))
+            for (int i = 0; i < 4; ++i) if (!strcmp(v, kNames[i])) r = i;
+        g_res.store(r, std::memory_order_relaxed);
+    }
+    return r;
+}
+void callback(FnvCpu& s)   // cdecl(option); value 0 = 640x480 .. 3 = 320x240
+{
+    uint32_t opt = M32(s.esp + 4);
+    if (fpsopt::in_menu_change())
+    {
+        uint32_t want = M32(opt + 0x14);
+        if (want < 4 && (int)want != index())
+        {
+            g_res.store((int)want, std::memory_order_relaxed);
+            portini::set("resolution", kNames[want]);
+            char b[96];
+            snprintf(b, sizeof b, "[settings] resolution %s (applies at the next start)\n", kNames[want]);
+            fnv_host_log(b);
+        }
+    }
+    else
+    {
+        M32(opt + 0x14) = (uint32_t)(index() < 0 ? 1 : index());
+        M32(opt + 0x18) = 1;
+    }
+    hret(s, 0, 0);
+}
+const char* ini_value(const char* app, const char* key)
+{
+    if (strcasecmp(app, "Display")) return nullptr;
+    bool w = !strcasecmp(key, "iSize W"), h = !strcasecmp(key, "iSize H");
+    if (!w && !h) return nullptr;
+    int i = index();
+    if (i < 0) return nullptr;
+    static char bw[8], bh[8];
+    snprintf(bw, sizeof bw, "%d", kW[i]);
+    snprintf(bh, sizeof bh, "%d", kH[i]);
+    return w ? bw : bh;
+}
+const bool hooked = [] { g_pal_ini_port_hook = ini_value; return true; }();
+}  // namespace resopt
+
 bool fnv_fps_counter()
 {
     static const bool env_off = getenv("FNV_FPS") && !atoi(getenv("FNV_FPS"));
@@ -849,17 +908,19 @@ void f_007cc6e0_orig(FnvCpu& s);
 void f_007cc6e0(FnvCpu& s)
 {
     f_007cc6e0_orig(s);   // pops its own return address
-    static uint32_t cb_is, cb_lt, cb_dd, cb_cap, cb_fc;
+    static uint32_t cb_is, cb_lt, cb_dd, cb_cap, cb_fc, cb_res;
     if (!cb_is) cb_is = fnv_host_register("ImageSpaceOption", imgspace::option_callback);
     if (!cb_lt) cb_lt = fnv_host_register("InteriorLightingOption", lightcap::option_callback);
     if (!cb_dd) cb_dd = fnv_host_register("DrawDistanceOption", drawdist::option_callback);
     if (!cb_cap) cb_cap = fnv_host_register("FpsCapOption", fpsopt::cap_callback);
     if (!cb_fc) cb_fc = fnv_host_register("FpsCounterOption", fpsopt::counter_callback);
+    if (!cb_res) cb_res = fnv_host_register("ResolutionOption", resopt::callback);
     add_display_option(s, "Image Space", nullptr, nullptr, cb_is);
     add_display_option(s, "Interior Lighting", "Full", "Fast", cb_lt);
     add_display_option(s, "Draw Distance", "Full", "Far", cb_dd, "Medium", "Near");
     add_display_option(s, "FPS Cap", "20", "30", cb_cap, "60");
     add_display_option(s, "FPS Counter", nullptr, nullptr, cb_fc);
+    add_display_option(s, "Resolution", "640x480", "480x360", cb_res, "400x300", "320x240");
 }
 
 // ---- render pass statistics (FNV_PASS_LOG=<frame>) -----------------------------------------------------------------

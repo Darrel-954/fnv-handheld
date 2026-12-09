@@ -174,7 +174,14 @@ struct Tex
 
 // texture packs (gfx_texpack.h): the index in memory, the data read on demand
 struct Pack { int fd = -1; std::string path; std::vector<texpack::Entry> idx; uint32_t skip = 0; };
-struct Buf { uint32_t id, size, kind; GLuint gl = 0; };
+struct Buf
+{
+    uint32_t id, size, kind;
+    GLuint gl = 0;                  // its own GL buffer, or the arena's (suballocated)
+    int arena = -1;                 // suballocated: index into Gles::arenas, data at [base, base + size)
+    uint32_t base = 0;
+    uint32_t vlo = ~0u, vhi = 0;    // suballocated: bytes written so far (a rewrite moves it to its own buffer)
+};
 struct Elem { uint32_t stream, offset, type, usage, index; };
 struct Shader { uint32_t id, stage; D3dShaderInfo info; bool ok = false; };
 static double gfx_now_ms()
@@ -269,6 +276,89 @@ struct Gles
     {
         for (auto& a : attr) if (a.buf == g) a.valid = false;
         if (cur_ebo == g) cur_ebo = ~0u;
+    }
+
+    // ---- static buffer suballocation (FNV_GFX_SUBALLOC=0 off) ------------------------------------------------------
+    // Mesa Panfrost gives every GL buffer its own kernel buffer object, and each job submission locks and fences every
+    // object its batch uses: with the game's ~2400 small mesh buffers that was ~20% of the renderer thread (wall save).
+    // Buffers made without D3DUSAGE_DYNAMIC, up to 256 KB, live in shared 2 MB GL buffers ("arenas", 16-byte aligned
+    // ranges). Their writes are unsynchronized maps: a range is either new or was freed by a buffer destroyed in a
+    // frame the GPU has finished (one fence per frame). A write over bytes already written (FaceGen rewrites a head's
+    // positions in place) first moves the buffer to its own GL buffer (GPU copy).
+    struct Arena { GLuint gl = 0; uint32_t top = 0, live = 0; std::map<uint32_t, std::pair<uint32_t, uint32_t>> holes; };
+    std::vector<Arena> arenas;                          // holes: offset -> (size, frame it was freed in)
+    const uint32_t kArena = 2u << 20, kSubMax = 256u << 10;
+    const bool suballoc = !getenv("FNV_GFX_SUBALLOC") || atoi(getenv("FNV_GFX_SUBALLOC"));
+    std::deque<std::pair<uint32_t, GLsync>> frame_fences;
+    uint32_t frames_done = 0;                           // the GPU has finished every frame before this one
+    uint32_t st_sub_moved = 0;
+    bool sub_alloc(uint32_t size, int& arena, uint32_t& base)
+    {
+        uint32_t sz = (size + 15) & ~15u;
+        for (size_t i = 0; i < arenas.size(); ++i)
+        {
+            Arena& a = arenas[i];
+            for (auto h = a.holes.begin(); h != a.holes.end(); ++h)
+            {
+                if (h->second.first < sz || h->second.second >= frames_done) continue;   // too small, or maybe in use
+                uint32_t off = h->first, hs = h->second.first, hf = h->second.second;
+                a.holes.erase(h);
+                if (hs > sz) a.holes[off + sz] = {hs - sz, hf};
+                a.live += sz; arena = (int)i; base = off;
+                return true;
+            }
+        }
+        for (size_t i = 0; i < arenas.size(); ++i)
+            if (arenas[i].top + sz <= kArena) { Arena& a = arenas[i]; base = a.top; a.top += sz; a.live += sz; arena = (int)i; return true; }
+        Arena a;
+        glGenBuffers(1, &a.gl);
+        glBindBuffer(GL_COPY_WRITE_BUFFER, a.gl);
+        glBufferData(GL_COPY_WRITE_BUFFER, kArena, nullptr, GL_STATIC_DRAW);
+        a.top = sz; a.live = sz;
+        arenas.push_back(std::move(a));
+        arena = (int)arenas.size() - 1; base = 0;
+        return true;
+    }
+    void sub_free(Buf& b)
+    {
+        Arena& a = arenas[b.arena];
+        uint32_t off = b.base, sz = (b.size + 15) & ~15u, fr = frames;
+        a.live -= sz;
+        auto next = a.holes.lower_bound(off);
+        if (next != a.holes.end() && next->first == off + sz) { sz += next->second.first; fr = std::max(fr, next->second.second); a.holes.erase(next); }
+        auto prev = a.holes.lower_bound(off);
+        if (prev != a.holes.begin())
+        {
+            --prev;
+            if (prev->first + prev->second.first == off) { off = prev->first; sz += prev->second.first; fr = std::max(fr, prev->second.second); a.holes.erase(prev); }
+        }
+        a.holes[off] = {sz, fr};
+        b.arena = -1;
+    }
+    void sub_move_out(Buf& b)                           // to its own GL buffer, contents copied on the GPU
+    {
+        GLuint g;
+        glGenBuffers(1, &g);
+        glBindBuffer(GL_COPY_WRITE_BUFFER, g);
+        glBufferData(GL_COPY_WRITE_BUFFER, b.size, nullptr, GL_DYNAMIC_DRAW);
+        glBindBuffer(GL_COPY_READ_BUFFER, arenas[b.arena].gl);
+        glCopyBufferSubData(GL_COPY_READ_BUFFER, GL_COPY_WRITE_BUFFER, b.base, 0, b.size);
+        sub_free(b);
+        b.gl = g; b.base = 0;
+        ++st_sub_moved;
+    }
+    void frame_fence()                                  // after each frame's last command (present)
+    {
+        if (arenas.empty()) return;
+        frame_fences.push_back({frames, glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0)});
+        while (!frame_fences.empty())
+        {
+            GLenum r = glClientWaitSync(frame_fences.front().second, 0, 0);
+            if (r != GL_ALREADY_SIGNALED && r != GL_CONDITION_SATISFIED) break;
+            frames_done = frame_fences.front().first + 1;
+            glDeleteSync(frame_fences.front().second);
+            frame_fences.pop_front();
+        }
     }
 
     // statistics
@@ -621,7 +711,12 @@ struct Gles
             tex.erase(t);
         }
         auto b = bufs.find(id);
-        if (b != bufs.end()) { forget_buffer(b->second->gl); glDeleteBuffers(1, &b->second->gl); bufs.erase(b); }
+        if (b != bufs.end())
+        {
+            if (b->second->arena >= 0) sub_free(*b->second);
+            else { forget_buffer(b->second->gl); glDeleteBuffers(1, &b->second->gl); }
+            bufs.erase(b);
+        }
         auto s = shaders.find(id);
         if (s != shaders.end())
         {
@@ -639,11 +734,18 @@ struct Gles
     }
 
     // ---- buffers ------------------------------------------------------------------------------------------------
-    void create_buffer(const uint32_t* w)
+    void create_buffer(const uint32_t* w, uint32_t bytes)
     {
         destroy(w[0]);
         auto b = std::make_unique<Buf>();
         b->id = w[0]; b->size = w[1]; b->kind = w[2];
+        uint32_t usage = bytes >= 16 ? w[3] : 0x200;   // 0x200 D3DUSAGE_DYNAMIC
+        if (suballoc && b->size && b->size <= kSubMax && !(usage & 0x200) && sub_alloc(b->size, b->arena, b->base))
+        {
+            b->gl = arenas[b->arena].gl;
+            bufs[b->id] = std::move(b);
+            return;
+        }
         glGenBuffers(1, &b->gl);
         glBindBuffer(GL_COPY_WRITE_BUFFER, b->gl);
         glBufferData(GL_COPY_WRITE_BUFFER, b->size ? b->size : 4, nullptr, GL_DYNAMIC_DRAW);
@@ -657,7 +759,24 @@ struct Gles
         if (off >= it->second->size) return;
         if (size > it->second->size - off) size = it->second->size - off;
         if (size + 12 > bytes) size = bytes > 12 ? bytes - 12 : 0;
-        glBindBuffer(GL_COPY_WRITE_BUFFER, it->second->gl);
+        Buf& b = *it->second;
+        if (b.arena >= 0 && size)
+        {
+            if (off < b.vhi && off + size > b.vlo) sub_move_out(b);       // rewrite: the GPU may still read the old bytes
+            else
+            {
+                glBindBuffer(GL_COPY_WRITE_BUFFER, b.gl);
+                if (void* p = glMapBufferRange(GL_COPY_WRITE_BUFFER, b.base + off, size,
+                                               GL_MAP_WRITE_BIT | GL_MAP_UNSYNCHRONIZED_BIT | GL_MAP_INVALIDATE_RANGE_BIT))
+                {
+                    memcpy(p, w + 3, size);
+                    glUnmapBuffer(GL_COPY_WRITE_BUFFER);
+                }
+                b.vlo = std::min(b.vlo, off); b.vhi = std::max(b.vhi, off + size);
+                return;
+            }
+        }
+        glBindBuffer(GL_COPY_WRITE_BUFFER, b.gl);
         glBufferSubData(GL_COPY_WRITE_BUFFER, off, size, w + 3);
     }
 
@@ -1010,6 +1129,19 @@ struct Gles
         }
         if (debug_mode & 128)                            // FNV_GFX_DEBUG 128: trivial pixel shader, all else kept
             fsrc = "#version 300 es\nprecision mediump float;\nlayout(location = 0) out vec4 frag_0;\nvoid main() { frag_0 = vec4(0.5); }\n";
+        if (debug_mode & 4096)                           // 4096: a pixel shader that only reads the same varyings
+        {
+            std::string ins, sum = "vec4(0.0)";
+            for (size_t k = 0; (k = fsrc.find("\nin vec4 ", k)) != std::string::npos; ++k)
+            {
+                size_t e = fsrc.find(';', k);
+                std::string nm = fsrc.substr(k + 9, e - k - 9);
+                ins += "in vec4 " + nm + ";\n";
+                sum += " + " + nm;
+            }
+            fsrc = "#version 300 es\nprecision mediump float;\n" + ins + "layout(location = 0) out vec4 frag_0;\nvoid main() { frag_0 = " + sum +
+                   " * 0.01; }\n";
+        }
         if (debug_mode & 1)                              // FNV_GFX_DEBUG: every pixel magenta (geometry check)
         {
             size_t a = fsrc.find("    frag_0 = oC0;");
@@ -1575,7 +1707,7 @@ struct Gles
                 if (b == bufs.end()) { ++skipped_other; return; }
                 buf = b->second->gl;
                 stride = st.stride;
-                offset = st.offset + e->offset + (indexed && !up ? base * stride : 0);
+                offset = b->second->base + st.offset + e->offset + (indexed && !up ? base * stride : 0);
             }
             uint32_t div = instanced && (streams[e->stream & 15].freq & 0x80000000u) ? 1 : 0;
             Attr& ac = attr[in.reg];
@@ -1624,9 +1756,10 @@ struct Gles
             if (cur_ebo != ib->second->gl || !attr_cache) { glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ib->second->gl); cur_ebo = ib->second->gl; }
             uint32_t isz = ib->second->kind == 2 ? 4 : 2;
             GLenum it = isz == 4 ? GL_UNSIGNED_INT : GL_UNSIGNED_SHORT;
-            if (instances > 1) glDrawElementsInstanced(mode, count, it, (const void*)(uintptr_t)(start * isz), instances);
-            else if (rmax >= rmin && rmax && use_range) glDrawRangeElements(mode, rmin, rmax, count, it, (const void*)(uintptr_t)(start * isz));
-            else glDrawElements(mode, count, it, (const void*)(uintptr_t)(start * isz));
+            const uintptr_t io = ib->second->base + start * isz;
+            if (instances > 1) glDrawElementsInstanced(mode, count, it, (const void*)io, instances);
+            else if (rmax >= rmin && rmax && use_range) glDrawRangeElements(mode, rmin, rmax, count, it, (const void*)io);
+            else glDrawElements(mode, count, it, (const void*)io);
         }
         else if (instances > 1) glDrawArraysInstanced(mode, start, count, instances);
         else glDrawArrays(mode, start, count);
@@ -1834,6 +1967,7 @@ struct Gles
             for (auto& kv : dbg_targets) glog("[gfx] frame 1000 target %u (%ux%u, fmt %u): %d draws\n", kv.first, kv.second.second / 10000,
                                               kv.second.second % 10000, tex.count(kv.first) ? tex[kv.first]->fmt : 0, kv.second.first),
                 glog("[gfx]   ... %llu vertices/indices\n", (unsigned long long)dbg_prims[kv.first]);
+        frame_fence();
         ++frames;
         snap();
         if (frames % 300 == 1)
@@ -1879,9 +2013,17 @@ struct Gles
             double b = px * bpp * (t.target == GL_TEXTURE_CUBE_MAP ? 6 : t.target == GL_TEXTURE_3D ? t.depth : 1);
             if (t.render) { rtb += b; ++nrt; } else { texb += b; ++ntex; if (t.cfmt) texc += b; }
         }
-        for (auto& kv : bufs) { bufb += kv.second->size; ++nbuf; nbig += kv.second->size >= 65536; }
+        uint32_t nsub = 0, nown = 0;
+        for (auto& kv : bufs) { bufb += kv.second->size; ++nbuf; nbig += kv.second->size >= 65536; (kv.second->arena >= 0 ? nsub : nown)++; }
         glog("[gfx] memory: textures %.0f MB (%.0f compressed, %u), render targets %.0f MB (%u), buffers %.0f MB (%u, %u >= 64 KB)\n",
              texb / 1048576, texc / 1048576, ntex, rtb / 1048576, nrt, bufb / 1048576, nbuf, nbig);
+        if (!arenas.empty())
+        {
+            double live = 0, holes = 0;
+            for (auto& a : arenas) { live += a.live; for (auto& h : a.holes) holes += h.second.first; }
+            glog("[gfx] buffers: %u in %zu arenas (%.0f MB used, %.0f MB free in holes), %u own GL buffers, %u moved out\n",
+                 nsub, arenas.size(), live / 1048576, holes / 1048576, nown, st_sub_moved);
+        }
     }
 
     // ---- text overlay (the fps counter): a 5x7 font rasterised into a small texture when the text changes, blitted
@@ -2044,7 +2186,7 @@ struct Gles
                         if (bi != bufs.end() && sm.offset + e.offset + 16 <= bi->second->size)
                         {
                             glBindBuffer(GL_ARRAY_BUFFER, bi->second->gl);
-                            if (const uint8_t* m = (const uint8_t*)glMapBufferRange(GL_ARRAY_BUFFER, sm.offset + e.offset, 16, GL_MAP_READ_BIT))
+                            if (const uint8_t* m = (const uint8_t*)glMapBufferRange(GL_ARRAY_BUFFER, bi->second->base + sm.offset + e.offset, 16, GL_MAP_READ_BIT))
                             {
                                 char hb[4];
                                 for (int k = 0; k < 16; ++k) { snprintf(hb, sizeof hb, "%02x", m[k]); bytes_s += hb; }
@@ -2101,7 +2243,7 @@ struct Gles
         case OP_CREATE_TEXTURE: create_texture(w); break;
         case OP_DESTROY: destroy(w[0]); break;
         case OP_UPLOAD_TEXTURE: upload_texture(w, bytes); break;
-        case OP_CREATE_BUFFER: create_buffer(w); break;
+        case OP_CREATE_BUFFER: create_buffer(w, bytes); break;
         case OP_UPLOAD_BUFFER: upload_buffer(w, bytes); break;
         case OP_CREATE_SHADER: create_shader(w, bytes); break;
         case OP_CREATE_DECL:
@@ -2146,7 +2288,7 @@ struct Gles
             {
                 uint32_t n = std::min(w[2], it->second->size - w[1]);
                 glBindBuffer(GL_COPY_READ_BUFFER, it->second->gl);
-                if (const void* src = glMapBufferRange(GL_COPY_READ_BUFFER, w[1], n, GL_MAP_READ_BIT))
+                if (const void* src = glMapBufferRange(GL_COPY_READ_BUFFER, it->second->base + w[1], n, GL_MAP_READ_BIT))
                 {
                     memcpy((void*)(uintptr_t)w[3], src, n);
                     glUnmapBuffer(GL_COPY_READ_BUFFER);

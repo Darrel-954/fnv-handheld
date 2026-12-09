@@ -3,6 +3,8 @@
 // native test host and for Emscripten. Struct layouts are written out (Win32 32-bit offsets).
 #include "pal.h"
 
+const char* (*g_pal_ini_port_hook)(const char* app, const char* key) = nullptr;   // pal.h
+
 #include <setjmp.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -374,6 +376,8 @@ bool ini_lookup(const char* file, const char* app, const char* key, std::vector<
     if (app && key)
     {
         if (find_override(ini_overrides(), app, key, out)) return true;
+        if (g_pal_ini_port_hook)                           // port.ini options (after explicit test overrides)
+            if (const char* v = g_pal_ini_port_hook(app, key)) { out.push_back(v); return true; }
         std::lock_guard<std::mutex> lk(g_ini_mx);
         if (find_in(load_ini(host_path(file) + ".port"), app, key, out)) return true;
         if (find_override(ini_defaults(), app, key, out)) return true;

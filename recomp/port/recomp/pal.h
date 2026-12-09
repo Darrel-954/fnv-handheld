@@ -108,3 +108,6 @@ int fnv_imagespace_mode();
 // game thread's Present paces to (0 = none) and whether the fps overlay is shown. Read per frame, any thread.
 int fnv_fps_cap();
 bool fnv_fps_counter();
+// Settings answered by the port ahead of the player's saved INI values (port.ini options that the game reads from its
+// INI, such as Resolution): returns the value, or null to fall through. Set by fnv_hooks.cpp; null in builds without it.
+extern const char* (*g_pal_ini_port_hook)(const char* app, const char* key);
