@@ -4,7 +4,7 @@
 > (largely with a coding agent). Addresses, device names and paths of the original setup are replaced by
 > placeholders (`<repo>`, `root@<device>`, `<bench-pc>`). "The user" is the original developer. The `recomp/`
 > folder was a submodule (branch `rg35xx` of fnv-web-recomp) during development; here it is a plain folder.
-> To build, follow README.md (`setup/build.sh`); the "Rebuilding from scratch" commands below are what that script runs.
+> To build, follow README.md (`build.sh`, or `build.bat` on Windows); the "Rebuilding from scratch" commands below are what that script runs.
 
 Fallout: New Vegas (the user's own Steam copy) running natively on an **Anbernic RG35XX Pro**. It uses the static
 recompilation from [SgtMetz/fnv-web-recomp](https://github.com/SgtMetz/fnv-web-recomp), which is built on

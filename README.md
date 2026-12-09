@@ -42,99 +42,94 @@ way (see Memory below).
 Other H700 devices (RG35XX Plus/H/SP/2024, RG40XX, RG CubeXX, RG34XX) should work the same, but only the Pro has been
 tested. The game folder takes about 9 GB on the games partition.
 
-## Requirements (build PC)
+## Installing: three steps
 
-- x86-64 Linux, or Windows 10/11 with WSL (see [Building on Windows](#building-on-windows)). **16 GB RAM**
-  recommended; the script runs one compile job per ~1.5 GB of RAM. ~20 GB free disk.
+The port is installed like other PortMaster-style ports, except that you build its files yourself from your own copy
+of the game. Nothing is downloaded to or installed on the device automatically.
+
+1. **Build on your PC.** Run `./build.sh` (Linux) or `build.bat` (Windows, see [WINDOWS.md](WINDOWS.md)). It asks
+   where your Steam copy of Fallout: New Vegas is installed and writes the finished files to `output/`.
+2. **Copy to the SD card yourself.** Put `output/Fallout New Vegas.sh` and `output/fnv/` into the `roms/ports` folder
+   of the device's games partition.
+3. **Play.** Start Fallout New Vegas from the Ports menu.
+
+Why the PC does the work: the game's x86 code has to be recompiled for ARM, which needs a compiler and several GB of
+RAM. The recompiled binary is a translation of Bethesda's code, so it cannot be shared: everyone builds their own.
+
+## 1. Build on your PC
+
+### Requirements
+
+- An x86-64 PC with **Linux**, or **Windows 10/11 with WSL** (all Windows steps are in [WINDOWS.md](WINDOWS.md)).
+- **16 GB RAM** recommended (8 GB works, slower: the script runs one compile job per ~1.5 GB). ~25 GB free disk.
 - Fallout: New Vegas from **Steam**, installed and unmodified (version 1.4.0.525, the only Steam version). The script
-  checks the exe's hash before doing anything.
-- Packages:
+  checks the exe's hash before doing anything. All DLC you own are included automatically.
+- Linux packages:
   - Arch: `clang lld llvm python git curl unzip xz wine zlib`
   - Debian/Ubuntu: `clang lld llvm python3 python3-venv git curl unzip xz-utils wine zlib1g-dev`
   - Fedora: `clang lld llvm python3 git curl unzip xz wine zlib-devel`
-- clang with C++17. Tested with clang 18 (Ubuntu 24.04, the WSL default) and clang 23.
-- **Wine with Wine Mono** (.NET for Steamless). A fresh Wine prefix asks to install Wine Mono the first time: accept.
-  On Arch, `wine-mono` installs it system-wide.
+- clang with C++17: tested with clang 18 (Ubuntu 24.04) and clang 23.
+- **Wine with Wine Mono**, to run Steamless (a Windows .NET tool). A fresh Wine prefix asks to install Wine Mono the
+  first time: accept. On Arch, the `wine-mono` package installs it system-wide.
 
-The script downloads the Arm GNU toolchain 15.2, [Steamless](https://github.com/atom0s/Steamless) 3.1.0.5,
-[fnv_decomp](https://github.com/momusdigital/fnv_decomp), [etcpak](https://github.com/wolfpld/etcpak), Python's
-`capstone`, and Debian's arm64 SDL2/EGL/GLES packages (for linking only; the device uses its own).
+The script downloads the rest into git-ignored folders: the Arm GNU toolchain 15.2,
+[Steamless](https://github.com/atom0s/Steamless) 3.1.0.5, [fnv_decomp](https://github.com/momusdigital/fnv_decomp),
+[etcpak](https://github.com/wolfpld/etcpak), Python's `capstone`, and Debian's arm64 SDL2/EGL/GLES packages (for
+linking only; the device uses its own). No containers or virtual machines are involved.
 
-## Build
+### Run the build
 
 ```sh
 git clone <this repository> fnv-handheld
 cd fnv-handheld
-setup/build.sh "$HOME/.local/share/Steam/steamapps/common/Fallout New Vegas"
+./build.sh
 ```
 
-Pass your own Steam library path if the game is elsewhere. The script runs these steps; a rerun skips any that are
-already done:
+It looks for the game in your Steam libraries and asks you to confirm, or to type the folder (in Steam: right-click
+the game > Manage > Browse local files). You can also pass the folder: `./build.sh "/path/to/Fallout New Vegas"`.
 
-1. Downloads the tools above into git-ignored folders (`toolchains/`, `dl/`, `venv/`, `fnv_decomp/`, `sysroot-*`).
-2. Copies `FalloutNV.exe` and removes the Steam DRM wrapper from the copy with Steamless (under Wine). Your Steam
+It takes 30-90 minutes. A rerun skips the steps that are already done. The steps:
+
+1. Downloads the tools listed above.
+2. Copies `FalloutNV.exe` into `game/` and removes the Steam DRM wrapper from the copy with Steamless. Your Steam
    install is only read, never modified.
-3. Recompiles the exe to C++ (`recomp/out/`, ~300 MB) and builds the aarch64 binary (~5-15 min).
-4. Converts every texture to ETC2, which the Mali GPU reads natively (`work/textures.etc2pack`, ~1.8 GB, 20-60 min).
-   It also writes smaller copies of the base game's texture and sound archives (`work/mobile/`).
-5. Assembles `dist/`:
-   - `dist/fnv/`: the game folder (binary, game data, texture pack, launcher script)
-   - `dist/Fallout New Vegas.sh`: the entry for the ports menu
+3. Recompiles the exe to C++ (`recomp/out/`) and compiles it for the handheld's ARM CPU.
+4. Converts every texture to ETC2, a format the handheld's GPU reads natively (`work/textures.etc2pack`, 1.8 GB). It
+   also makes smaller copies of the base game's texture and sound archives (`work/mobile/`) so the game fits in 1 GB
+   of RAM.
+5. Writes `output/`:
+   - `output/Fallout New Vegas.sh`: the entry in the Ports menu.
+   - `output/fnv/`: the game folder: the binary, your game data, the texture pack and the launcher script (8.5 GB).
 
-Options: a second argument sets the output folder (it can be the mounted SD card); `FNV_JOBS=4` limits compile jobs;
+Options: a second argument sets another output folder; `FNV_JOBS=4 ./build.sh` limits the compile jobs;
 `FNV_SKIP_DATA=1` builds only the binary.
 
-### Building on Windows
+## 2. Copy to the SD card
 
-`setup\build.bat` runs the same build in WSL (Windows Subsystem for Linux). It has not been tested on Windows yet:
-please report problems.
-
-1. Install WSL with Ubuntu once. In an administrator PowerShell, run `wsl --install -d Ubuntu`, restart Windows, then
-   open Ubuntu from the Start menu and create a user.
-2. Get this repository: `git clone <this repository>`, or download it as a ZIP and extract it.
-3. Double-click `setup\build.bat`. It finds the game in the default Steam library
-   (`C:\Program Files (x86)\Steam\steamapps\common\Fallout New Vegas`), or asks for the folder. You can also run
-   it from a command prompt: `setup\build.bat "D:\SteamLibrary\steamapps\common\Fallout New Vegas"`.
-
-The batch file installs the build packages in Ubuntu (`apt-get`; no password needed). It copies the sources to
-`~/fnv-handheld-build` inside WSL, because compiling on the Windows drive is several times slower. It runs Steamless on
-Windows itself, so Wine is not needed, and writes the result to `dist\` in the repository folder. `FNV_JOBS` and
-`FNV_SKIP_DATA` set in the command prompt (`set FNV_JOBS=2`) are passed on. WSL's virtual disk grows by about 15 GB:
-delete `~/fnv-handheld-build` in Ubuntu afterwards to free that space.
-
-WSL gets half of the PC's RAM by default, so a 16 GB PC builds with about 4 jobs. That is slower but works. To give
-WSL more, create `%UserProfile%\.wslconfig` with `[wsl2]` and `memory=12GB` on the next line, then run `wsl --shutdown`.
-
-Then copy `dist\` to the device as described in the next section (the SD card or the network share).
-
-## Install on the device
-
-Two things go into the `roms/ports` folder of the device's games partition:
+Copy the two items from `output/` into the **`roms/ports`** folder of the device's games partition, the same place as
+other ports:
 
 ```
-dist/fnv/                   ->  roms/ports/fnv/
-dist/Fallout New Vegas.sh   ->  roms/ports/Fallout New Vegas.sh
+output/Fallout New Vegas.sh   ->  roms/ports/Fallout New Vegas.sh
+output/fnv/                   ->  roms/ports/fnv/
 ```
 
-Choose one way to copy them (8.5 GB):
+The folder must be named `fnv`, next to the `.sh` file. The copy is about 9 GB, so check the free space first.
 
-- **SD card in the PC.** This works when the games partition is a second SD card formatted as exFAT, which Windows,
-  macOS and Linux can all write. ROCKNIX's own games partition on the system card is ext4: Linux can write it (as
-  root), Windows cannot.
-- **Network share (Windows).** On the device, connect to Wi-Fi and turn on Samba in Network Settings (it is off by
-  default). In Explorer, open `\\<device IP>\games-roms\ports` and sign in as `root` with the root password. That
-  password is `rocknix` unless you changed it; Network Settings shows it.
-- **rsync over SSH (Linux).** Turn on SSH in Network Settings (it is off by default), then run:
-  ```sh
-  rsync -rt --info=progress2 dist/ root@<device IP>:/storage/roms/ports/
-  ```
-  Enter the root password when asked (`rocknix` unless you changed it). Use `-rt`, not `-a`: exFAT has no owners or
-  permissions, so `-a` prints an error for every file and ends with exit code 23 (the copy itself still works).
+- **Games on a second SD card** (exFAT): put the card in your PC and copy with your file manager. This works on
+  Windows, macOS and Linux.
+- **Games on the system card** (ROCKNIX's ext4 games partition): Linux can write it directly. Windows cannot: copy
+  over Wi-Fi through the device's network share instead, see [WINDOWS.md](WINDOWS.md), "Copying to the SD card from
+  Windows".
 
-Refresh the game list (or restart EmulationStation) and start **Fallout New Vegas** from Ports. The first start takes
-about a minute to reach the main menu, and new areas are slower the first time while the shader cache fills.
+## 3. Play
 
-To keep your saves, back up `roms/ports/fnv/docs/` before you replace the folder.
+Put the card back, restart the device (or update the game lists from EmulationStation's menu) and start
+**Fallout New Vegas** from **Ports**. The first start takes about a minute to reach the main menu. New areas are slower
+the first time while the shader cache fills.
+
+To update the port later: back up `roms/ports/fnv/docs/` (your settings and saves), replace the two items, then put
+`docs/` back.
 
 ### Controls and settings
 
@@ -162,12 +157,45 @@ cleanup at 700 MB and stops EmulationStation while you play (it restarts when yo
 
 | Problem | What to do |
 | --- | --- |
-| `FalloutNV.exe is not the Steam 1.4.0.525 exe` | Verify the game files in Steam (a modded or 4GB-patched exe is not supported; patch tools such as FNV 4GB Patcher replace it). |
+| `FalloutNV.exe is not the Steam 1.4.0.525 exe` | Verify the game files in Steam. A patched exe (4GB patcher, mod tools) is not supported. |
 | Steamless produced no output | Wine Mono is missing. Run `WINEPREFIX=$PWD/wineprefix wine uninstaller` once and install Mono, or install your distro's `wine-mono`. |
-| Compiler killed / out of memory | `FNV_JOBS=2 setup/build.sh ...` (Windows: `set FNV_JOBS=2`, then `setup\build.bat ...`) |
-| Windows: "WSL is not installed" / "no Linux distribution" | `wsl --install -d Ubuntu`, restart, open Ubuntu once. |
-| Windows: Steamless produced no output | Your antivirus may have removed `Steamless.CLI.exe` from `%TEMP%\fnv-steamless`: allow it, or run Steamless yourself on a copy of `FalloutNV.exe` and put the `.unpacked.exe` in `~/fnv-handheld-build/game/FalloutNV.exe` inside WSL. Steamless needs .NET Framework 4.x, which Windows 10/11 include. |
-| Black screen, back to the menu | Read `fnv/play.log` (and `play.out`) on the device. |
+| Compiler killed / out of memory | `FNV_JOBS=2 ./build.sh` |
+| Windows problems | See [WINDOWS.md](WINDOWS.md), "Troubleshooting". |
+| Fallout New Vegas is not in Ports | Check that `Fallout New Vegas.sh` is directly in `roms/ports` (not in a subfolder) and restart the device. |
+| Black screen, back to the menu | Read `roms/ports/fnv/play.log` (and `play.out`). |
+
+## If the build breaks
+
+The script pins every download to a fixed version, so it should keep working. Things that can still break it, and
+what to change:
+
+- **A download moved** (the Arm toolchain, Steamless, a GitHub repository or the Debian packages): update the URL at
+  the top of `build.sh` or in `setup/fetch_sysroot.py` (Debian moves old releases to `archive.debian.org`; pass
+  `--mirror`).
+- **A newer clang rejects the code**: install the clang version listed above, or fix the reported line.
+- **A ROCKNIX update changes the system libraries**: the binary links against `libSDL2-2.0.so.0`, `libEGL.so.1`,
+  `libGLESv2.so.2` and glibc 2.38 or newer, and loads `libvorbisfile.so.3` and `libmpg123.so.0` at run time. If the
+  game no longer starts after an update, `play.out` names the missing library or symbol. Rebuild against matching
+  libraries (`setup/fetch_sysroot.py --suite`, or copy them from the device into `sysroot-aarch64-panfrost/lib`).
+
+`build.sh` is short and each step is a separate block, so you can also run the steps by hand:
+
+```sh
+# from the repository folder, after build.sh has downloaded the tools (step 1)
+export FNV_DECOMP=$PWD/fnv_decomp
+cd recomp
+../venv/bin/python -B tools/recomp.py --exe ../game/FalloutNV.exe --shards 64      # x86 -> C++ (out/recomp/)
+../venv/bin/python -B tools/gen_import_table.py --exe ../game/FalloutNV.exe
+cp port/pregen/*.inc out/recomp/
+FNV_TARGET=aarch64 FNV_GFX=1 FNV_VARIANT=a64gfx python3 -B tools/recomp_build_linux.py   # -> out/recomp/linux_aarch64_a64gfx/fnv_linux
+```
+
+The binary goes to `output/fnv/fnv_a64gfx` (`llvm-objcopy --strip-debug` makes it smaller). The texture and archive
+steps are in `build.sh` under "texture pack and shrunk archives".
+
+Using an AI assistant to fix a build: give it this README, `build.sh` and `AGENTS.md`. `AGENTS.md` is the project's
+development log: it explains every part of the port, the build system and the device, and records how earlier problems
+were solved.
 
 ## How it works
 
@@ -189,8 +217,8 @@ cleanup at 700 MB and stops EmulationStation while you play (it restarts when yo
 
 Fallout: New Vegas is © Bethesda Softworks / ZeniMax. This project is not affiliated with or endorsed by them.
 Nothing from the game is in this repository: no exe, no data, no recompiled code and no textures. Everything is
-generated from a copy you own, on your machine. Do not share the generated `dist/`, `game/`, `work/` or
-`recomp/out/` folders.
+generated from a copy you own, on your machine. Do not share the generated `output/`, `game/`, `work/` or
+`recomp/out/` folders: they contain the game, or code recompiled from it.
 
 The code is MIT-licensed (`LICENSE`, `recomp/LICENSE`, and `recomp/NOTICE` for its scope). fnv_decomp is CC0. etcpak
 is BSD-3. Steamless (CC BY-NC-ND 4.0) is downloaded and run by the script but not redistributed.

@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# Windows helper: setup\build.bat runs this inside WSL (Windows Subsystem for Linux). Paths may be Windows paths.
+# Windows helper: build.bat runs this inside WSL (Windows Subsystem for Linux). Paths may be Windows paths.
 #   setup/wsl.sh deps                                  (as root) installs the build packages (Debian/Ubuntu)
 #   setup/wsl.sh build <game folder> <out folder> [<Windows temp folder>]
 #       copies the sources to ~/fnv-handheld-build (Linux's own filesystem: compiling on /mnt/c is several times
-#       slower), runs setup/build.sh there, and writes the result to <out folder>
+#       slower), runs build.sh there, and writes the result to <out folder>
 # env: FNV_WSL_BUILD (build folder, default ~/fnv-handheld-build), plus build.sh's FNV_JOBS and FNV_SKIP_DATA
 set -euo pipefail
 
@@ -31,11 +31,11 @@ build)
   B=${FNV_WSL_BUILD:-$HOME/fnv-handheld-build}
   mkdir -p "$B"
   # sources only: the build's downloads and outputs stay in $B between runs
-  tar -C "$R" --exclude=./.git --exclude=./dist --exclude=./dl --exclude=./game --exclude=./work \
+  tar -C "$R" --exclude=./.git --exclude=./output --exclude=./dist --exclude=./dl --exclude=./game --exclude=./work \
       --exclude=./toolchains --exclude=./venv --exclude=./wineprefix --exclude=./fnv_decomp \
       --exclude='./sysroot-*' --exclude=./recomp/out -cf - . | tar -C "$B" -xf -
   echo "building in $B (WSL); output: $OUT"
-  exec bash "$B/setup/build.sh" "$GAME" "$OUT"
+  exec bash "$B/build.sh" "$GAME" "$OUT"
   ;;
 *)
   die "usage: setup/wsl.sh deps | build <game folder> <out folder> [<Windows temp folder>]"

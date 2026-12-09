@@ -1,8 +1,9 @@
 # Nothing derived from the game (exe, data, lifted code, textures, archives) is ever committed.
-# Everything setup/build.sh downloads or generates lands in these folders:
+# Everything build.sh downloads or generates lands in these folders:
 /game/
 /work/
 /dl/
+/output/
 /dist/
 /toolchains/
 /venv/

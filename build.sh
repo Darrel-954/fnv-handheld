@@ -1,21 +1,51 @@
 #!/usr/bin/env bash
-# Builds everything the handheld needs from YOUR Steam copy of Fallout: New Vegas, on an x86-64 Linux PC
-# (or in WSL on Windows: setup\build.bat runs this script there):
+# Turns YOUR Steam copy of Fallout: New Vegas into the files for the handheld, on an x86-64 Linux PC
+# (on Windows, build.bat runs this script in WSL). Steps:
 #   1. downloads the tools (Arm GNU toolchain, Steamless, fnv_decomp, etcpak, capstone, Debian arm64 SDL2/GLES libraries)
 #   2. removes the Steam DRM wrapper from a copy of FalloutNV.exe (Steamless, under Wine; natively on Windows/WSL)
 #   3. recompiles the exe to C++ and builds the aarch64 binary
 #   4. makes the ETC2 texture pack and the shrunk texture/sound archives
-#   5. assembles a ready-to-copy folder: <out>/fnv (goes to roms/ports/fnv) and <out>/Fallout New Vegas.sh (roms/ports)
+#   5. writes output/: "Fallout New Vegas.sh" and fnv/, which you copy to roms/ports on the SD card yourself
 #
-# usage: setup/build.sh "<path to the Fallout New Vegas folder>" [<out folder, default ./dist>]
+# usage: ./build.sh ["<Fallout New Vegas folder>"] [<out folder, default ./output>]
+#        Without a folder it looks in your Steam libraries, then asks.
 # env:   FNV_JOBS (compile jobs; default: cores, limited to one per ~1.5 GB of RAM), FNV_SKIP_DATA=1 (binary only)
 # Nothing from the game ever leaves your machine; everything generated stays in git-ignored folders.
 set -euo pipefail
 
-R=$(cd "$(dirname "$0")/.." && pwd)
-GAME=${1:?usage: setup/build.sh "<Fallout New Vegas folder>" [out folder]}
+R=$(cd "$(dirname "$0")" && pwd)
+
+find_game() {   # the game in any Steam library on this PC (native, ~/.steam or Flatpak Steam)
+  local root lib
+  for root in "$HOME/.local/share/Steam" "$HOME/.steam/steam" "$HOME/.var/app/com.valvesoftware.Steam/.local/share/Steam"; do
+    [ -f "$root/steamapps/libraryfolders.vdf" ] || continue
+    while IFS= read -r lib; do
+      if [ -f "$lib/steamapps/common/Fallout New Vegas/FalloutNV.exe" ]; then
+        echo "$lib/steamapps/common/Fallout New Vegas"; return 0
+      fi
+    done < <(echo "$root"; sed -n 's/^[[:space:]]*"path"[[:space:]]*"\(.*\)"[[:space:]]*$/\1/p' "$root/steamapps/libraryfolders.vdf")
+  done
+  return 0
+}
+
+GAME=${1:-}
+if [ -z "$GAME" ]; then
+  FOUND=$(find_game)
+  [ -t 0 ] || GAME=$FOUND
+  if [ -z "$GAME" ] && [ -t 0 ]; then
+    echo "Where is Fallout: New Vegas installed? (Steam: right-click the game > Manage > Browse local files)"
+    [ -n "$FOUND" ] && echo "Found: $FOUND  (press Enter to use it)"
+    read -r -p "Fallout New Vegas folder: " GAME || true
+    GAME=${GAME:-$FOUND}
+    GAME=${GAME%\"}; GAME=${GAME#\"}; GAME=${GAME%\'}; GAME=${GAME#\'}   # pasted with quotes
+  fi
+fi
+[ -n "$GAME" ] || { echo "usage: ./build.sh \"<Fallout New Vegas folder>\" [out folder]" >&2; exit 1; }
+[ -d "$GAME" ] || { echo "error: no such folder: $GAME" >&2; exit 1; }
 GAME=$(cd "$GAME" && pwd)
-OUT=$(mkdir -p "${2:-$R/dist}" && cd "${2:-$R/dist}" && pwd)
+OUT=$(mkdir -p "${2:-$R/output}" && cd "${2:-$R/output}" && pwd)
+echo "game:   $GAME"
+echo "output: $OUT"
 MEM_JOBS=$(awk '/^MemTotal:/ { j = int(($2 / 1024 - 2048) / 1536); print (j < 1 ? 1 : j) }' /proc/meminfo)
 JOBS=${FNV_JOBS:-$(( $(nproc) < MEM_JOBS ? $(nproc) : MEM_JOBS ))}
 IN_WSL=0
@@ -175,8 +205,13 @@ fi
 step "done"
 du -sh --apparent-size "$F" | sed 's/\t.*//; s/^/size: /'
 cat <<EOF
-Copy to the SD card (ROCKNIX, games partition):
-  $F                      ->  roms/ports/fnv
-  $OUT/Fallout New Vegas.sh  ->  roms/ports/Fallout New Vegas.sh
-then refresh the ports list (or restart EmulationStation) and start "Fallout New Vegas".
+
+Finished. Now copy these two items to the SD card yourself, into the roms/ports folder of the games partition
+(the same place as other PortMaster-style ports):
+
+  $OUT/Fallout New Vegas.sh   ->  roms/ports/Fallout New Vegas.sh
+  $OUT/fnv/                   ->  roms/ports/fnv/
+
+Then put the card back in the device, refresh the game list (or restart it) and start "Fallout New Vegas" from Ports.
+README.md, "Copy to the SD card", has the details. Do not share these files: they are made from your copy of the game.
 EOF
