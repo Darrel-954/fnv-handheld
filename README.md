@@ -31,16 +31,17 @@ build time), but at roughly half the frame rate:
 | Prospector Saloon (interior) | 9.3 fps | 24.4 fps |
 | Open Mojave | 16.6 fps | 26.3 fps |
 
-The H700's Mali-G31 has no AFBC, which the blob assumes is there, so the blob does not work on these devices without
-fixes. **[Knifethrower/h700-mali-wayland](https://github.com/Knifethrower/h700-mali-wayland)** provides them:
-- two `mali_kbase` kernel patches;
-- a small library that keeps the blob off AFBC;
-- the CMA heap setting for window buffers.
+ROCKNIX already ships the blob for other devices with the same GPU, but on the H700 it does not work out of the box:
+the kernel driver never takes the GPU out of reset, the blob uses AFBC framebuffer compression that the H700's
+Mali-G31 lacks, and the display can only show window buffers in contiguous memory.
+**[rocknix-h700-mali](<rocknix-h700-mali repository>)** fixes all three. It builds a complete ROCKNIX image for H700
+devices with:
+- the Mali blob as the default GPU driver, with OpenGL ES 3.2 and Vulkan;
+- Panfrost still available through the GPU driver option in ROCKNIX's settings (and a reboot).
 
-To use the blob, **build your own ROCKNIX image for your device with those fixes**, following "Importing it into a
-ROCKNIX build" in that project's README. Its `tools/device/route_r.sh` can also switch a running device to the blob
-for a test without building an image. This port was developed on such a custom image. Keep zram swap enabled either
-way (see Memory below).
+To use the blob, **build that image and flash it**, following its README. Its `build.sh` compiles all of ROCKNIX from
+source: plan for several hours and about 80 GB of disk space. Then install this port as described below. This port
+was developed and measured on such an image. Keep zram swap enabled with either driver (see Memory below).
 
 Other H700 devices (RG35XX Plus/H/SP/2024, RG40XX, RG CubeXX, RG34XX) should work the same, but only the Pro has been
 tested. The game folder takes about 9 GB on the games partition.
