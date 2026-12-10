@@ -113,13 +113,15 @@ else:
 # merge); FNV_PGO=use[=/path/merged.profdata] consumes it. Re-extract the overlay after a clang upgrade.
 PGO = os.environ.get('FNV_PGO', '')
 if PGO:
-    RTDIR = {'aarch64': ROOT.parent / 'toolchains/aarch64-clang-rt',
-             'armhf': ROOT.parent / 'toolchains/armhf-clang-rt'}.get(FNV_TARGET)
-    if RTDIR is None or not (RTDIR / 'lib').is_dir():
-        raise SystemExit('FNV_PGO: no profiling-runtime overlay for target %r (expected %s; see toolchains/aarch64-clang-rt)'
-                         % (FNV_TARGET, RTDIR))
-    CFLAGS += ['-resource-dir', str(RTDIR)]
-    LDFLAGS += ['-resource-dir', str(RTDIR)]
+    # only instrumenting needs the profiling runtime; using a profile needs nothing but clang
+    if PGO == 'generate':
+        RTDIR = {'aarch64': ROOT.parent / 'toolchains/aarch64-clang-rt',
+                 'armhf': ROOT.parent / 'toolchains/armhf-clang-rt'}.get(FNV_TARGET)
+        if RTDIR is None or not (RTDIR / 'lib').is_dir():
+            raise SystemExit('FNV_PGO: no profiling-runtime overlay for target %r (expected %s; see toolchains/aarch64-clang-rt)'
+                             % (FNV_TARGET, RTDIR))
+        CFLAGS += ['-resource-dir', str(RTDIR)]
+        LDFLAGS += ['-resource-dir', str(RTDIR)]
     if PGO == 'generate':
         CFLAGS += ['-fprofile-generate']
         LDFLAGS += ['-fprofile-generate']

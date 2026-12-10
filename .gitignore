@@ -1,4 +1,5 @@
-# Nothing derived from the game (exe, data, lifted code, textures, archives) is ever committed.
+# Nothing derived from the game (exe, data, lifted code, textures, archives) is ever committed. (profiles/a64gfx.proftext
+# is only execution counts per function, recorded on the device: no game code or data.)
 # Everything build.sh downloads or generates lands in these folders:
 /game/
 /work/
@@ -10,7 +11,6 @@
 /wineprefix/
 /fnv_decomp/
 /sysroot-*/
-/profiles/*.profdata
 *.exe
 *.dll
 *.bsa

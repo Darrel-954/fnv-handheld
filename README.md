@@ -120,6 +120,12 @@ It takes 30-90 minutes. A rerun skips the steps that are already done. The steps
 Options: a second argument sets another output folder; `FNV_JOBS=4 ./build.sh` limits the compile jobs;
 `FNV_SKIP_DATA=1` builds only the binary.
 
+The binary is built with profile-guided optimisation from `profiles/a64gfx.proftext`: how often each function and
+branch ran while playing on an RG35XX Pro (the Strip, a casino, Goodsprings, a teleport route and a few minutes of
+combat). It holds only function names and execution counts, no game code or data. It makes the game a few percent
+faster on any aarch64 handheld. If your `llvm-profdata` or clang cannot use it, the build says so and continues
+without it; `FNV_NO_PGO=1` turns it off.
+
 ## 2. Copy to the SD card
 
 Copy the two items from `output/` into the **`roms/ports`** folder of the device's games partition, the same place as

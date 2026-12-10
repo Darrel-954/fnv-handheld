@@ -1192,3 +1192,59 @@ void f_004e4c80(FnvCpu& s)
     }
     f_004e4c80_orig(s);
 }
+
+// Skinned-geometry vertex packing statistics (FNV_HOOK_STATS=1; diagnosis of the casino profile: 13% of the game thread
+// in PackingRenderer::UpdatePackingPacket -> NiDX9ShaderDeclaration::PackUntransformedVB). Every 300 frames: packet
+// updates, how many asked for a full repack (force), the dirty-flag values seen (NiGeometryData +0xE), and the packs.
+extern uint64_t g_pal_vb_creates;
+namespace packstats {
+uint64_t vb0;
+uint64_t updates, forced, packs;
+std::map<uint32_t, uint64_t> dirty, packs_by;
+uint32_t last_frame;
+void report()
+{
+    uint32_t f = g_present_count;
+    if (f - last_frame < 300) return;
+    char b[512];
+    int n = snprintf(b, sizeof b, "[pack] %u frames: %llu packet updates (%llu forced), %llu vertex packs, %llu vertex buffers created; dirty:",
+                     f - last_frame, (unsigned long long)updates, (unsigned long long)forced, (unsigned long long)packs, (unsigned long long)(g_pal_vb_creates - vb0));
+    for (auto& kv : dirty)
+        if (n < (int)sizeof b - 48)
+            n += snprintf(b + n, sizeof b - n, " %04x x%llu (packs %llu)", kv.first, (unsigned long long)kv.second,
+                          (unsigned long long)packs_by[kv.first]);
+    snprintf(b + n, sizeof b - n, "\n");
+    fnv_host_log(b);
+    updates = forced = packs = 0;
+    dirty.clear();
+    packs_by.clear();
+    vb0 = g_pal_vb_creates;
+    last_frame = f;
+}
+}  // namespace packstats
+void f_00e6d780_orig(FnvCpu& s);
+void f_00e6d780(FnvCpu& s)
+{
+    static const bool stats = getenv("FNV_HOOK_STATS") != nullptr;
+    if (stats)
+    {
+        const uint32_t model = M32(s.esp + 8), force = M8(s.esp + 24);
+        ++packstats::updates;
+        packstats::forced += force != 0;
+        const uint32_t d = model ? M16(model + 0xe) : 0xffffu;
+        ++packstats::dirty[d];
+        packstats::report();
+        const uint64_t p0 = packstats::packs;
+        f_00e6d780_orig(s);
+        packstats::packs_by[d] += packstats::packs - p0;   // packs this update caused, by its dirty flags
+        return;
+    }
+    f_00e6d780_orig(s);
+}
+void f_00e76770_orig(FnvCpu& s);
+void f_00e76770(FnvCpu& s)
+{
+    static const bool stats = getenv("FNV_HOOK_STATS") != nullptr;
+    if (stats) ++packstats::packs;
+    f_00e76770_orig(s);
+}

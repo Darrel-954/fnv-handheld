@@ -9,7 +9,7 @@
 #
 # usage: ./build.sh ["<Fallout New Vegas folder>"] [<out folder, default ./output>]
 #        Without a folder it looks in your Steam libraries, then asks.
-# env:   FNV_JOBS (compile jobs; default: cores, limited to one per ~1.5 GB of RAM), FNV_SKIP_DATA=1 (binary only)
+# env:   FNV_JOBS (compile jobs; default: cores, limited to one per ~1.5 GB of RAM), FNV_SKIP_DATA=1 (binary only), FNV_NO_PGO=1 (ignore profiles/a64gfx.proftext)
 # Nothing from the game ever leaves your machine; everything generated stays in git-ignored folders.
 set -euo pipefail
 
@@ -155,9 +155,23 @@ fi
 cp -f port/pregen/com_tables.inc port/pregen/d3d9_caps.inc out/recomp/
 
 step "building the aarch64 binary ($JOBS jobs)"
+# PGO: profiles/a64gfx.proftext holds execution counts from device play (Strip, casino, porch, a teleport route,
+# combat): +2-4% on the Strip and casino over the older porch-only profile, which gave ~8% over no PGO. It is LLVM's
+# text format, so any clang/llvm-profdata reads it; file-local functions are keyed by source path, written as @ROOT@.
+# If the conversion or clang's check fails, the build goes on without PGO (FNV_NO_PGO=1 forces that).
 PGO_ENV=
-if [ -f "$R/profiles/a64gfx.profdata" ] && [ -d "$R/toolchains/aarch64-clang-rt/lib" ]; then
-  PGO_ENV="FNV_PGO=use=$R/profiles/a64gfx.profdata"
+if [ "${FNV_NO_PGO:-0}" != 1 ] && [ -f "$R/profiles/a64gfx.proftext" ]; then
+  PROF="$R/work/a64gfx.profdata"
+  mkdir -p "$R/work"
+  if sed "s|^@ROOT@/|$(cd "$R" && pwd -P)/|" "$R/profiles/a64gfx.proftext" > "$PROF.txt" &&
+     llvm-profdata merge -o "$PROF" "$PROF.txt" &&
+     echo 'int main(void){return 0;}' | clang -x c - -c -o /dev/null -fprofile-use="$PROF" 2>/dev/null; then
+    PGO_ENV="FNV_PGO=use=$PROF"
+    echo "PGO: using profiles/a64gfx.proftext"
+  else
+    echo "note: could not convert profiles/a64gfx.proftext with this llvm-profdata/clang; building without PGO" >&2
+  fi
+  rm -f "$PROF.txt"
 fi
 # -O3: +3.7% in a busy interior, same elsewhere (device A/B, 2026-12-10)
 env FNV_JOBS=$JOBS FNV_OPT=-O3 FNV_TARGET=aarch64 FNV_GFX=1 FNV_VARIANT=a64gfx $PGO_ENV python3 -B tools/recomp_build_linux.py

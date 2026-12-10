@@ -24,6 +24,7 @@ uint32_t g_device_obj;          // the game's device (one per game)
 // of that spent waiting for the renderer (at Present, and on a full command ring). Frame time minus wait is the game thread's own work per frame.
 volatile uint64_t g_present_stats[3];
 volatile uint32_t g_present_count;
+uint64_t g_pal_vb_creates;           // CreateVertexBuffer calls (FNV_HOOK_STATS diagnosis)
 volatile uint32_t g_draw_stats[2];  // draw calls and primitives (DrawPrimitive/DrawIndexedPrimitive), for host logs  // every Present, renderer or not (host_linux.cpp's benchmark reads it)
 int fnv_fps_cap();                          // fnv_hooks.cpp: Settings > Display > FPS Cap (0 = none)
 extern "C" uint64_t* fnv_present_stats() { return (uint64_t*)g_present_stats; }
@@ -775,7 +776,7 @@ uint32_t new_buffer(Device* d, uint32_t size, uint32_t kind, uint32_t usage, uin
     emit(OP_CREATE_BUFFER, {b->id, size, kind, usage});        // usage: D3DUSAGE_* (the renderer suballocates static buffers)
     return b->obj;
 }
-void dv_CreateVertexBuffer(FnvCpu& s) { M32(A(5)) = new_buffer(D(s), A(1), 0, A(2), A(3), 100, A(4)); RET(0, 7); }
+void dv_CreateVertexBuffer(FnvCpu& s) { ++g_pal_vb_creates; M32(A(5)) = new_buffer(D(s), A(1), 0, A(2), A(3), 100, A(4)); RET(0, 7); }
 void dv_CreateIndexBuffer(FnvCpu& s)
 {
     uint32_t fmt = A(3);

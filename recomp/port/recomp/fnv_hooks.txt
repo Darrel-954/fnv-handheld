@@ -12,3 +12,5 @@
 00878110   # MemoryManager::GetMainThreadMemoryProblemPassSignal: port raises the signal so the game runs its own reclaim GC
 00e8bff0   # NiDX9VertexBufferManager::LockVB: write into the lock pointer directly (no staging copy in and out)
 004e4c80   # TESWaterSystem::AddLODWater: "No LOD Water" flag on the walled Strip/Freeside worldspaces (Aqua Performa)
+00e6d780   # PackingRenderer::UpdatePackingPacket: FNV_HOOK_STATS packing statistics (skinned geometry)
+00e76770   # NiDX9ShaderDeclaration::PackUntransformedVB: FNV_HOOK_STATS pack count
