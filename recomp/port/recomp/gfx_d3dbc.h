@@ -42,3 +42,5 @@ struct D3dShaderInfo
 bool d3dbc_translate(const uint32_t* tokens, size_t count, D3dShaderInfo& out);
 // The vertex shader's source for linking with `ps`: declares and zeroes the varyings `ps` reads that `vs` lacks.
 std::string d3dbc_link_vs(const D3dShaderInfo& vs, const D3dShaderInfo& ps);
+// Pixel shader: output alpha 1 (before the alpha test), for drawing the water surface opaque.
+void d3dbc_force_opaque(D3dShaderInfo& ps);

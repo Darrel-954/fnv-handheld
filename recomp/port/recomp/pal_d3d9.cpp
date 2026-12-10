@@ -1,5 +1,9 @@
 // PAL Direct3D 9 (pal_d3d9.h): the device, its resources and the command ring.
 #include "pal_d3d9.h"
+#include "pal_fs.h"
+#include <strings.h>
+#include <array>
+#include <set>
 
 #include <math.h>
 #include <stdlib.h>
@@ -1120,6 +1124,15 @@ void sha1(const uint8_t* p, uint32_t n, uint32_t out[5])
     }
     memcpy(out, h, 20);
 }
+// Water surface pixel shaders (WATER*.pso in Data/Shaders/shaderpackage0NN.sdp, read when the game opens the package):
+// their SHA-1s, so the renderer can draw the water opaque (OP_CREATE_SHADER stage bit 0x100; FNV_WATER_OPAQUE).
+std::mutex g_water_mx;
+std::set<std::array<uint32_t, 5>> g_water_ps;
+bool is_water_ps(const uint32_t h[5])
+{
+    std::lock_guard<std::mutex> lk(g_water_mx);
+    return g_water_ps.count({h[0], h[1], h[2], h[3], h[4]}) != 0;
+}
 uint32_t new_shader(Device* d, uint32_t stage, uint32_t tokens)
 {
     static ComClass* cv = com_class("IDirect3DVertexShader9", {{"Release", sh_Release}, {"GetDevice", any_GetDevice}, {"GetFunction", sh_GetFunction}});
@@ -1132,7 +1145,8 @@ uint32_t new_shader(Device* d, uint32_t stage, uint32_t tokens)
     uint32_t h[5];
     sha1((const uint8_t*)gbuf(tokens), n * 4, h);
     sh->obj = com_new(stage ? cp : cv, sh);
-    emit(OP_CREATE_SHADER, {sh->id, stage, h[0], h[1], h[2], h[3], h[4], n * 4}, gbuf(tokens), n * 4);
+    const uint32_t flags = stage == 1 && is_water_ps(h) ? 0x100u : 0u;   // water surface pixel shader
+    emit(OP_CREATE_SHADER, {sh->id, stage | flags, h[0], h[1], h[2], h[3], h[4], n * 4}, gbuf(tokens), n * 4);
     return sh->obj;
 }
 void dv_CreateVertexShader(FnvCpu& s) { M32(A(2)) = new_shader(D(s), 0, A(1)); RET(0, 3); }
@@ -1454,3 +1468,37 @@ void pal_d3d_fill_level(uint32_t texture, uint32_t face, uint32_t level, const u
 // buffer read-back state (pal_d3d9.h), outside the file's namespace
 std::atomic<bool> g_pal_buf_readback{false};
 std::atomic<uint32_t> g_pal_readback_done{0};
+
+// A shader package (shaderpackage0NN.sdp: u32 version 100, count, data bytes; then per shader a 256-byte name, u32 size,
+// bytecode): remember the SHA-1 of every water surface pixel shader (WATER000.pso ..). Called by CreateFileA.
+void pal_d3d9_shader_package(const char* path)
+{
+    PalFile* f = pal_fs_open(path, "rb");
+    if (!f) return;
+    std::vector<uint8_t> d;
+    uint8_t buf[65536];
+    for (size_t n; (n = pal_fs_read(buf, sizeof buf, f)) > 0;) d.insert(d.end(), buf, buf + n);
+    pal_fs_close(f);
+    uint32_t found = 0;
+    for (size_t o = 12; o + 0x104 <= d.size();)
+    {
+        char name[0x101];
+        memcpy(name, d.data() + o, 0x100);
+        name[0x100] = 0;
+        uint32_t sz;
+        memcpy(&sz, d.data() + o + 0x100, 4);
+        if (o + 0x104 + sz > d.size()) break;
+        const size_t len = strlen(name);
+        if (!strncasecmp(name, "WATER", 5) && len > 4 && !strcasecmp(name + len - 4, ".pso"))
+        {
+            uint32_t h[5];
+            sha1(d.data() + o + 0x104, sz, h);
+            std::lock_guard<std::mutex> lk(g_water_mx);
+            if (g_water_ps.insert({h[0], h[1], h[2], h[3], h[4]}).second) ++found;
+        }
+        o += 0x104 + sz;
+    }
+    char b[300];
+    snprintf(b, sizeof b, "[d3d9] shader package %s: %u water pixel shaders\n", path, found);
+    fnv_host_log(b);
+}

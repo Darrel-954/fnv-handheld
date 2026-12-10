@@ -10,6 +10,7 @@ const char* (*g_pal_ini_port_hook)(const char* app, const char* key) = nullptr; 
 #include <stdlib.h>
 
 #include "pal_fs.h"
+#include "pal_d3d9.h"
 
 #include <algorithm>
 #include <atomic>
@@ -1141,6 +1142,8 @@ void k_CreateFileA(FnvCpu& s)
     PalFile* f = pal_fs_open(p.c_str(), mode);
     if (!f) { set_err(exists ? 32 : 3); RET(0xffffffffu, 7); }
     if (p.size() > 4 && !strcasecmp_portable(p.c_str() + p.size() - 4, ".mp3")) t_last_media = pal_fs_resolve(p.c_str());
+    if (p.size() > 4 && !strcasecmp_portable(p.c_str() + p.size() - 4, ".sdp") && !(access & 0x40000000u))
+        pal_d3d9_shader_package(p.c_str());               // shader package: which pixel shaders draw water
     Obj* o = new Obj;
     o->type = OBJ_FILE;
     o->f = f;

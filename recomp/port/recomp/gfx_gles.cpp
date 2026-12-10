@@ -783,7 +783,8 @@ struct Gles
     // ---- shaders ------------------------------------------------------------------------------------------------
     void create_shader(const uint32_t* w, uint32_t bytes)
     {
-        uint32_t id = w[0], stage = w[1], n = w[7];
+        uint32_t id = w[0], stage = w[1] & 0xff, n = w[7];
+        const bool water = (w[1] & 0x100) != 0;          // a water surface pixel shader (pal_d3d9_shader_package)
         char sha[48];
         snprintf(sha, sizeof sha, "%08x%08x%08x%08x%08x", w[2], w[3], w[4], w[5], w[6]);
         destroy(id);
@@ -793,6 +794,10 @@ struct Gles
         s->id = id; s->stage = stage;
         if (n + 32 > bytes) n = bytes > 32 ? bytes - 32 : 0;
         s->ok = d3dbc_translate(w + 8, n / 4, s->info);
+        // FNV_WATER_OPAQUE (default on): the water surface hides what is under it (with refractions off, the low
+        // preset's, the see-through water showed distant LOD and streaks beneath it). =0: the game's transparency.
+        static const bool opaque = !getenv("FNV_WATER_OPAQUE") || atoi(getenv("FNV_WATER_OPAQUE"));
+        if (s->ok && water && opaque) d3dbc_force_opaque(s->info);
         if (!s->ok) glog("[gfx] shader %s (%s) not translated: %s\n", sha, stage ? "ps" : "vs", s->info.error.c_str());
         by_sha[sha] = s;
         shaders[id] = s;

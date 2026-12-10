@@ -778,3 +778,10 @@ std::string d3dbc_link_vs(const D3dShaderInfo& vs, const D3dShaderInfo& ps)
     if (b != std::string::npos) s.replace(b, sizeof kAssign - 1, assign);
     return s;
 }
+
+void d3dbc_force_opaque(D3dShaderInfo& ps)
+{
+    const std::string at = "    float at = oC0.a;\n";
+    size_t a = ps.glsl.find(at);
+    if (ps.stage == 1 && a != std::string::npos) ps.glsl.insert(a, "    oC0.a = 1.0;\n");
+}

@@ -15,7 +15,7 @@ enum D3dOp : uint32_t
     OP_UPLOAD_TEXTURE = 3,      // id, face, level, x, y, w, h (pixels), bytes per row, row count, data
     OP_CREATE_BUFFER = 4,       // id, size, kind (0 vertex, 1 index16, 2 index32), usage (D3DUSAGE_*)
     OP_UPLOAD_BUFFER = 5,       // id, offset, size, data
-    OP_CREATE_SHADER = 6,       // id, stage (0 vs, 1 ps), sha1[5], token bytes, tokens
+    OP_CREATE_SHADER = 6,       // id, stage (0 vs, 1 ps; | 0x100 water surface pixel shader), sha1[5], token bytes, tokens
     OP_CREATE_DECL = 7,         // id, count, D3DVERTEXELEMENT9[count]
     OP_RENDER_STATE = 8,        // state, value
     OP_SAMPLER_STATE = 9,       // sampler, type, value
@@ -72,3 +72,6 @@ uint32_t pal_d3d_create_texture(uint32_t device, uint32_t kind, uint32_t w, uint
                                 uint32_t levels, uint32_t usage, uint32_t fmt, uint32_t pool);
 void pal_d3d_fill_level(uint32_t texture, uint32_t face, uint32_t level, const uint8_t* data, uint32_t bytes);
 uint32_t pal_d3d_format_bytes(uint32_t fmt, uint32_t w, uint32_t h, uint32_t* row_pitch, uint32_t* rows);
+
+// The game opened a shader package: note its water surface pixel shaders (OP_CREATE_SHADER flag 0x100).
+void pal_d3d9_shader_package(const char* path);
