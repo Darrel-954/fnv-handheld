@@ -26,6 +26,7 @@ volatile uint64_t g_present_stats[3];
 volatile uint32_t g_present_count;
 uint64_t g_pal_vb_creates;           // CreateVertexBuffer calls (FNV_HOOK_STATS diagnosis)
 volatile uint32_t g_draw_stats[2];  // draw calls and primitives (DrawPrimitive/DrawIndexedPrimitive), for host logs  // every Present, renderer or not (host_linux.cpp's benchmark reads it)
+void waitstats_frame(uint64_t frames, uint64_t frame_us, uint64_t render_wait_us);   // pal_kernel.cpp
 int fnv_fps_cap();                          // fnv_hooks.cpp: Settings > Display > FPS Cap (0 = none)
 extern "C" uint64_t* fnv_present_stats() { return (uint64_t*)g_present_stats; }
 
@@ -717,6 +718,7 @@ void dv_Present(FnvCpu& s)
         { std::lock_guard<RingLock> lk(g_ring_mx); ring_wait = g_ring_wait_us; g_ring_wait_us = 0; }
         g_present_stats[2] += (uint64_t)std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count() + ring_wait;
         last = t1;
+        waitstats_frame(g_present_stats[0], g_present_stats[1], g_present_stats[2]);   // FNV_WAIT_STATS (pal_kernel)
     }
     __atomic_add_fetch(&g_present_count, 1u, __ATOMIC_RELAXED);
     if (d->frame == 1 || d->frame % 600 == 0)

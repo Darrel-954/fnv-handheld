@@ -447,11 +447,14 @@ bool fnv_linux_frontend_enabled() { return !getenv("FNV_HEADLESS"); }
 // the porch (11.3 -> 21.5 fps with mediump, measured 2026-12-08): no image-space/HDR, refraction, blur, water
 // reflections or actor/canopy shadows, 3x3 loaded cells, sparse grass, shorter LOD fades, 480x360 scaled to the screen.
 // Used when FNV_INI is not set; FNV_GFX_PRESET=none turns it off. (Headless runs keep the INI as it is.)
+// Water reflection maps 256x256 (the "!" makes it win over the stock 512 the game saves in FalloutPrefs.ini; no menu
+// sets it): at Lake Mead 24.87 -> 29.45 fps, GPU 40.2 -> 33.7 ms, screenshots alike (2026-12-10).
 const char kLowPreset[] =
     "bImageSpaceEffects:Display=1;bUseRefractionShader:Display=0;bUseWaterRefractions:Water=0;bUseBlurShader:BlurShader=0;"
     "uGridsToLoad:General=3;bUseWaterReflections:Water=0;bDoActorShadows:Display=0;bDoCanopyShadowPass:Display=0;"
     "bDoTallGrassEffect:Display=0;iMinGrassSize:Grass=400;fLODFadeOutMultObjects:LOD=2;fLODFadeOutMultItems:LOD=1;"
-    "fLODFadeOutMultActors:LOD=3;iSize W:Display=480;iSize H:Display=360;bUse Joystick:Controls=1";
+    "fLODFadeOutMultActors:LOD=3;iSize W:Display=480;iSize H:Display=360;bUse Joystick:Controls=1;"
+    "!iWaterReflectWidth:Water=256;!iWaterReflectHeight:Water=256";
 
 void fnv_linux_frontend_start()
 {

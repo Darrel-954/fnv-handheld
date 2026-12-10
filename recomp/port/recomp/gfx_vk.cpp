@@ -89,7 +89,8 @@ void vlog(const char* fmt, ...)
     X(vkCmdBindDescriptorSets) X(vkCmdBindVertexBuffers) X(vkCmdBindIndexBuffer) X(vkCmdDraw) X(vkCmdDrawIndexed)     \
     X(vkCmdSetViewport) X(vkCmdSetScissor) X(vkCmdSetDepthBias) X(vkCmdSetBlendConstants)                            \
     X(vkCmdSetStencilCompareMask) X(vkCmdSetStencilWriteMask) X(vkCmdSetStencilReference) X(vkCmdPushConstants)       \
-    X(vkCmdClearAttachments) X(vkCreateComputePipelines) X(vkCmdDispatch)
+    X(vkCmdClearAttachments) X(vkCreateComputePipelines) X(vkCmdDispatch)                                            \
+    X(vkCreateQueryPool) X(vkCmdResetQueryPool) X(vkCmdWriteTimestamp) X(vkGetQueryPoolResults)
 #define VK_DECL(f) PFN_##f f;
 VK_FUNCS(VK_DECL)
 PFN_vkGetInstanceProcAddr gipa;
@@ -441,6 +442,7 @@ struct Vk
     std::unordered_map<uint64_t, VkShaderModule> modules;
     std::string cache_dir;
     bool mediump_ps = !getenv("FNV_GFX_MEDIUMP") || atoi(getenv("FNV_GFX_MEDIUMP"));
+    uint32_t highp_ps = 0;                                       // pixel shaders kept highp (D3dShaderInfo::needs_highp)
     uint32_t vs = 0, ps = 0;
     uint64_t sh_compiled = 0, sh_cached = 0, sh_failed = 0, prog_ok = 0, prog_bad = 0;
     double sh_ms = 0;
@@ -457,6 +459,77 @@ struct Vk
     }
     Frame& cur() { return fr[serial % kFrames]; }
     VkCommandBuffer main_cb() { return cur().main; }
+
+    // FNV_VK_TIMING=1: GPU time per render pass (and occlusion compute, blits, the final present blit). A bottom-of-pipe
+    // timestamp after each item; item time = its stamp minus the previous one (stamp 0 at the frame's start). Read when
+    // the frame's fence is waited on, so nothing stalls; every 300 frames "[vkt]" logs ms/frame per item, largest first.
+    // Items are keyed by their order in the frame and their attachments (size, colour count, depth, clears).
+    static const uint32_t kTimeQueries = 256;
+    bool vkt = getenv("FNV_VK_TIMING") && atoi(getenv("FNV_VK_TIMING"));
+    VkQueryPool tq[kFrames] = {};
+    uint32_t tqn[kFrames] = {};
+    std::vector<std::string> tlab[kFrames];
+    std::map<std::string, std::pair<double, uint64_t>> tagg;   // label -> GPU ms total, occurrences
+    double tframe_ms = 0;
+    uint64_t tframes = 0;
+    uint32_t tpass_in_frame = 0;
+    uint64_t tdraws_pass = 0;
+    std::string tcur;                                          // label of the open pass
+    uint64_t tverts_pass = 0, tbig = 0;
+    uint32_t tbig_vs = 0, tbig_ps = 0;
+    std::map<std::string, uint64_t> tverts;                    // label -> vertices (index count x instances)
+    std::map<std::string, std::string> tbigs;                  // label -> its largest draw's shaders
+    std::map<std::string, std::pair<uint32_t, uint32_t>> tbig_ids;   // label -> (vs, ps) of its largest draw
+    void tdump(uint32_t id, const char* kind)                  // the translated GLSL, for reading what a pass does
+    {
+        auto it = shaders.find(id);
+        if (it == shaders.end() || !it->second) return;
+        std::string path = cache_dir + "/vkt_" + kind + "_" + std::to_string(id) + ".glsl";
+        if (FILE* f = fopen(path.c_str(), "wb")) { fputs(it->second->info.glsl.c_str(), f); fclose(f); }
+    }
+    std::map<std::string, uint64_t> tdraws;                    // label -> draws in it (total)
+    void tstamp(VkCommandBuffer cb, const std::string& label)
+    {
+        uint32_t i = serial % kFrames;
+        if (!vkt || !tq[i] || tqn[i] >= kTimeQueries) return;
+        vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, tq[i], tqn[i]++);
+        tlab[i].push_back(label);
+    }
+    void tcollect(uint32_t i)                                  // frame slot i finished on the GPU
+    {
+        if (!vkt || !tq[i] || tqn[i] < 2) { tqn[i] = 0; tlab[i].clear(); return; }
+        std::vector<uint64_t> ts(tqn[i]);
+        if (vkGetQueryPoolResults(dev, tq[i], 0, tqn[i], ts.size() * 8, ts.data(), 8, VK_QUERY_RESULT_64_BIT) == VK_SUCCESS)
+        {
+            double ns = props.limits.timestampPeriod;
+            for (uint32_t k = 1; k < tqn[i]; ++k)
+            {
+                auto& a = tagg[tlab[i][k]];
+                a.first += (double)(ts[k] - ts[k - 1]) * ns / 1e6;
+                ++a.second;
+            }
+            tframe_ms += (double)(ts[tqn[i] - 1] - ts[0]) * ns / 1e6;
+            if (++tframes % 300 == 0)
+            {
+                std::vector<std::pair<std::string, std::pair<double, uint64_t>>> v(tagg.begin(), tagg.end());
+                std::sort(v.begin(), v.end(), [](const auto& a, const auto& b) { return a.second.first > b.second.first; });
+                vlog("[vkt] GPU %.2f ms/frame over %llu frames (main command buffer, start to present blit)\n",
+                     tframe_ms / 300, (unsigned long long)tframes);
+                for (size_t k = 0; k < v.size() && k < 4; ++k)
+                    if (tbig_ids.count(v[k].first)) { tdump(tbig_ids[v[k].first].first, "vs"); tdump(tbig_ids[v[k].first].second, "ps"); }
+                for (size_t k = 0; k < v.size() && k < 14; ++k)
+                    vlog("[vkt]   %6.2f ms/frame  %5.2f x/frame  %6.0f draws %8.0f verts/frame  %s  (%s)\n", v[k].second.first / 300,
+                         v[k].second.second / 300.0, tdraws[v[k].first] / 300.0, tverts[v[k].first] / 300.0, v[k].first.c_str(),
+                         tbigs[v[k].first].c_str());
+                tagg.clear();
+                tdraws.clear();
+                tverts.clear();
+                tframe_ms = 0;
+            }
+        }
+        tqn[i] = 0;
+        tlab[i].clear();
+    }
     VkCommandBuffer upload_cb()
     {
         Frame& f = cur();
@@ -689,6 +762,7 @@ struct Vk
         {
             vkWaitForFences(dev, 1, &f.fence, VK_TRUE, UINT64_MAX);   // frame serial - kFrames
             f.submitted = false;
+            tcollect(serial % kFrames);
             frames_done = std::max(frames_done, serial - kFrames + 1);
         }
         for (int i = 1; i < kFrames; ++i)                   // a later frame may be done too
@@ -708,6 +782,14 @@ struct Vk
         VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
         vkBeginCommandBuffer(f.main, &bi);
         f.upload_open = false;
+        if (vkt && tq[serial % kFrames])
+        {
+            vkCmdResetQueryPool(f.main, tq[serial % kFrames], 0, kTimeQueries);
+            tqn[serial % kFrames] = 0;
+            tlab[serial % kFrames].clear();
+            tstamp(f.main, "start");
+            tpass_in_frame = 0;
+        }
     }
 
     void barrier(VkCommandBuffer cb, Tex* t, VkImageLayout to, VkAccessFlags dst_access, VkPipelineStageFlags dst_stage)
@@ -1141,7 +1223,13 @@ struct Vk
         if (!psh->fs_tried)
         {
             psh->fs_tried = true;
-            psh->fs = module(1, vk_glsl(psh->info, psh->info.glsl, psh->info.ins, mediump_ps));
+            if (mediump_ps && psh->info.needs_highp && ++highp_ps <= 64)
+            {
+                char b[96];
+                snprintf(b, sizeof b, "[vk] pixel shader %u kept highp (position distance), %u so far\n", psh->id, highp_ps);
+                fnv_host_log(b);
+            }
+            psh->fs = module(1, vk_glsl(psh->info, psh->info.glsl, psh->info.ins, mediump_ps && !psh->info.needs_highp));
         }
         pr.fs = psh->fs;
         pr.vs = module(0, vk_glsl(vsh->info, d3dbc_link_vs(vsh->info, psh->info), psh->info.ins, mediump_ps));
@@ -1253,6 +1341,7 @@ struct Vk
         VkBufferMemoryBarrier mb{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER, nullptr, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT,
                                  VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, vkbuf(slot->out), slot->out.off, (VkDeviceSize)W * H * 4};
         vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 0, nullptr, 1, &mb, 0, nullptr);
+        tstamp(cb, "occlusion depth reduce (compute)");
         // the compute bind points are separate from the graphics ones: the draw caches stay right
         slot->serial = serial; slot->w = W; slot->h = H; slot->pending = true;
     }
@@ -1448,6 +1537,17 @@ struct Vk
                              0, 1, &mb, 0, nullptr, 0, nullptr);
         prp_compat = render_pass(patt, pncolor, 0);
         VkRenderPass rp = pclear ? render_pass(patt, pncolor, pclear) : prp_compat;
+        if (vkt)
+        {
+            char lb[96];
+            snprintf(lb, sizeof lb, "pass %s%u %ux%u %dc%s%s clear %c%c%c", tpass_in_frame >= 12 ? ">=" : "#",
+                     std::min(tpass_in_frame, 12u), pw, ph, pncolor, patt[4] ? "+d" : "",
+                     pncolor && patt[0] && patt[0]->id == 1 ? " back" : "", pclear & 15 ? 'C' : '-', pclear & 16 ? 'D' : '-',
+                     pclear & 32 ? 'S' : '-');
+            tcur = std::string(lb) + " rt" + std::to_string(patt[0] ? patt[0]->id : 0);
+            ++tpass_in_frame;
+            tdraws_pass = 0; tverts_pass = 0; tbig = 0;
+        }
         // framebuffer: [compatible pass, views..., w, h]
         std::vector<uint64_t> fk = {(uint64_t)prp_compat};
         VkImageView views[5];
@@ -1477,7 +1577,19 @@ struct Vk
     void close_pass()
     {
         if (pstate == P_PENDING && pclear) begin_pass();       // clears with nothing drawn after them
-        if (pstate == P_OPEN) vkCmdEndRenderPass(main_cb());
+        if (pstate == P_OPEN)
+        {
+            vkCmdEndRenderPass(main_cb());
+            if (vkt)
+            {
+                tstamp(main_cb(), tcur);
+                tdraws[tcur] += tdraws_pass;
+                tverts[tcur] += tverts_pass;
+                if (tbig) tbig_ids[tcur] = {tbig_vs, tbig_ps};
+                if (tbig) tbigs[tcur] = "largest draw " + std::to_string(tbig) + " verts, vs " + std::to_string(tbig_vs) +
+                                        " ps " + std::to_string(tbig_ps);
+            }
+        }
         pstate = P_NONE;
     }
 
@@ -1948,6 +2060,13 @@ struct Vk
         }
         else vkCmdDraw(cb, count, instances, start, 0);
         ++drawn;
+        ++tdraws_pass;
+        if (vkt)
+        {
+            uint64_t nv = (uint64_t)count * std::max(instances, 1u);
+            tverts_pass += nv;
+            if (nv > tbig) { tbig = nv; tbig_vs = vs; tbig_ps = ps; }
+        }
         if (g_pal_occlusion && ds) ++ds_draws[ds];
     }
 
@@ -2087,6 +2206,13 @@ struct Vk
         b.dstOffsets[0] = {dr[0], dr[1], 0}; b.dstOffsets[1] = {dr[2], dr[3], 1};
         vkCmdBlitImage(cb, st->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dt->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &b,
                        st->f.depth || w[14] == 1 ? VK_FILTER_NEAREST : VK_FILTER_LINEAR);
+        if (vkt)
+        {
+            char lb[64];
+            snprintf(lb, sizeof lb, "stretch blit %dx%d -> %dx%d%s", sr[2] - sr[0], sr[3] - sr[1], dr[2] - dr[0], dr[3] - dr[1],
+                     st->f.depth ? " (depth)" : "");
+            tstamp(cb, lb);
+        }
     }
     void resize(uint32_t w, uint32_t h)
     {
@@ -2263,6 +2389,7 @@ void Vk::present()
         b.dstAccessMask = 0;
         vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
     }
+    tstamp(cb, "present: blit to swapchain + overlay");
     vkEndCommandBuffer(cb);
     VkCommandBuffer cbs[2];
     uint32_t ncb = 0;
@@ -2351,6 +2478,17 @@ Vk* vk_create(SDL_Window* win, int window_w, int window_h)
     dci.pEnabledFeatures = &want;
     if (!ok(vkCreateDevice(v->pd, &dci, nullptr, &v->dev), "vkCreateDevice")) return nullptr;
     vkGetDeviceQueue(v->dev, v->family, 0, &v->queue);
+    if (v->vkt)
+    {
+        if (qf[v->family].timestampValidBits && v->props.limits.timestampPeriod > 0)
+        {
+            VkQueryPoolCreateInfo qp{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, nullptr, 0, VK_QUERY_TYPE_TIMESTAMP, Vk::kTimeQueries};
+            for (auto& q : v->tq) vkCreateQueryPool(v->dev, &qp, nullptr, &q);
+            vlog("[vkt] GPU timing on: timestamps %u bits, %.1f ns per tick\n", qf[v->family].timestampValidBits,
+                 v->props.limits.timestampPeriod);
+        }
+        else vlog("[vkt] FNV_VK_TIMING: this queue has no timestamps\n");
+    }
     for (VkFormat d : {VK_FORMAT_D24_UNORM_S8_UINT, VK_FORMAT_D32_SFLOAT_S8_UINT, VK_FORMAT_D32_SFLOAT})
         if (v->supports(d, VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT)) { v->depth_fmt = d; break; }
     if (!v->make_swapchain()) return nullptr;

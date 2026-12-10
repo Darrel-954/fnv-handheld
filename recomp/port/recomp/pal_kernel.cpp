@@ -95,6 +95,63 @@ uint32_t cur_tid()
     return t_tid;
 }
 
+// FNV_WAIT_STATS=1: where the game's main thread (guest tid 0x100) blocks. Times object waits (by guest caller),
+// contended critical sections (by caller) and Sleep/yield; pal_d3d9's Present adds the renderer hand-off and calls
+// waitstats_frame(), which logs per-frame averages every 300 frames as "[wait]".
+namespace waitstats {
+static const bool on = getenv("FNV_WAIT_STATS") && atoi(getenv("FNV_WAIT_STATS"));
+enum { kObj, kCs, kSleep, kKinds };
+static uint64_t us[kKinds];                          // main thread only: no atomics needed
+struct Site { uint64_t us; uint32_t n; };
+static std::map<uint64_t, Site> sites;               // (kind << 32 | guest caller) -> time, count
+inline bool mine() { return on && t_tid == 0x100; }
+inline uint64_t now_us()
+{
+    return (uint64_t)std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+inline void add(int kind, uint32_t caller, uint64_t t0)
+{
+    uint64_t d = now_us() - t0;
+    us[kind] += d;
+    Site& st = sites[(uint64_t)kind << 32 | caller];
+    st.us += d;
+    ++st.n;
+}
+} // namespace waitstats
+
+} // namespace (anonymous): waitstats_frame is called from pal_d3d9.cpp
+// Present (main thread) reports its frame: frames since the last call, microseconds between Presents and blocked on the
+// renderer. Every 300 frames logs per-frame milliseconds and the top wait sites.
+void waitstats_frame(uint64_t frames, uint64_t frame_us, uint64_t render_wait_us)
+{
+    using namespace waitstats;
+    if (!on) return;
+    static uint64_t f0, fu0, rw0;
+    if (frames - f0 < 300) return;
+    double n = (double)(frames - f0);
+    char buf[512];
+    snprintf(buf, sizeof buf,
+             "[wait] main thread per frame: %.1f ms frame, blocked %.2f renderer + %.2f object waits + %.2f locks + "
+             "%.2f sleep/yield\n",
+             (frame_us - fu0) / n / 1000.0, (render_wait_us - rw0) / n / 1000.0, us[kObj] / n / 1000.0,
+             us[kCs] / n / 1000.0, us[kSleep] / n / 1000.0);
+    fnv_host_log(buf);
+    std::vector<std::pair<uint64_t, Site>> v(sites.begin(), sites.end());
+    std::sort(v.begin(), v.end(), [](const auto& a, const auto& b) { return a.second.us > b.second.us; });
+    static const char* kinds[] = {"wait", "lock", "sleep"};
+    for (size_t i = 0; i < v.size() && i < 6; ++i)
+    {
+        snprintf(buf, sizeof buf, "[wait]   %-5s from %08x: %.2f ms/frame, %.1f calls/frame\n", kinds[v[i].first >> 32],
+                 (uint32_t)v[i].first, v[i].second.us / n / 1000.0, v[i].second.n / n);
+        fnv_host_log(buf);
+    }
+    f0 = frames; fu0 = frame_us; rw0 = render_wait_us;
+    for (uint64_t& u : us) u = 0;
+    sites.clear();
+}
+namespace {
+
 // ---- waits ------------------------------------------------------------------------------------------------------
 bool ready(Obj* o, uint32_t tid)
 {
@@ -313,7 +370,9 @@ uint32_t ini_copy(char* out, uint32_t size, const std::vector<std::string>& item
 //   2. what the player saved through the game (WritePrivateProfileString), kept in "<file>.port" next to the file;
 //   3. FNV_INI_PRESET: a front end's defaults (the Linux graphics build's low preset);
 //   4. the file itself.
-// So the preset only fills in what the player has not chosen, and a menu change survives the next start.
+// So the preset only fills in what the player has not chosen, and a menu change survives the next start. Except: a
+// preset key written "!key:section=value" is answered before step 2. For settings no game menu offers (the game
+// rewrites all of FalloutPrefs.ini on any settings change, so the saved copy holds the stock value, not a choice).
 struct IniOverride { std::string key, section, value; };
 std::vector<IniOverride> parse_overrides(std::string text)
 {
@@ -344,6 +403,16 @@ const std::vector<IniOverride>& ini_overrides()
 const std::vector<IniOverride>& ini_defaults()
 {
     static const std::vector<IniOverride> v = parse_overrides(getenv("FNV_INI_PRESET") ? getenv("FNV_INI_PRESET") : "");
+    return v;
+}
+const std::vector<IniOverride>& ini_forced()             // the preset's "!key" entries, without the '!'
+{
+    static const std::vector<IniOverride> v = [] {
+        std::vector<IniOverride> f;
+        for (IniOverride o : parse_overrides(getenv("FNV_INI_PRESET") ? getenv("FNV_INI_PRESET") : ""))
+            if (!o.key.empty() && o.key[0] == '!') { o.key.erase(0, 1); f.push_back(o); }
+        return f;
+    }();
     return v;
 }
 bool find_override(const std::vector<IniOverride>& list, const char* app, const char* key, std::vector<std::string>& out)
@@ -378,6 +447,7 @@ bool ini_lookup(const char* file, const char* app, const char* key, std::vector<
         if (find_override(ini_overrides(), app, key, out)) return true;
         if (g_pal_ini_port_hook)                           // port.ini options (after explicit test overrides)
             if (const char* v = g_pal_ini_port_hook(app, key)) { out.push_back(v); return true; }
+        if (find_override(ini_forced(), app, key, out)) return true;
         std::lock_guard<std::mutex> lk(g_ini_mx);
         if (find_in(load_ini(host_path(file) + ".port"), app, key, out)) return true;
         if (find_override(ini_defaults(), app, key, out)) return true;
@@ -602,7 +672,14 @@ void k_InitializeCriticalSectionAndSpinCount(FnvCpu& s) { cs_init(A(0)); RET(1, 
 void k_EnterCriticalSection(FnvCpu& s)
 {
     uint32_t cs = A(0);
-    cs_of(cs)->lock();
+    if (waitstats::mine() && !cs_of(cs)->try_lock())
+    {
+        uint64_t t0 = waitstats::now_us();
+        cs_of(cs)->lock();
+        waitstats::add(waitstats::kCs, M32(s.esp), t0);
+    }
+    else if (!waitstats::mine())
+        cs_of(cs)->lock();
     M32(cs + 12) = cur_tid();
     ++M32(cs + 8);                                    // RecursionCount (the game never reads it, the CRT might)
     RET(0, 1);
@@ -779,14 +856,31 @@ void k_WaitForSingleObject(FnvCpu& s)
         }
         if (r >= 0) RET((uint32_t)r, 2);
     }
+    if (waitstats::mine())
+    {
+        uint64_t t0 = waitstats::now_us();
+        uint32_t r = wait_many(1, &h, false, A(1));
+        waitstats::add(waitstats::kObj, M32(s.esp), t0);
+        RET(r, 2);
+    }
     RET(wait_many(1, &h, false, A(1)), 2);
 }
-void k_WaitForSingleObjectEx(FnvCpu& s) { uint32_t h = A(0); RET(wait_many(1, &h, false, A(1)), 3); }
+void k_WaitForSingleObjectEx(FnvCpu& s)
+{
+    uint32_t h = A(0);
+    uint64_t t0 = waitstats::mine() ? waitstats::now_us() : 0;
+    uint32_t r = wait_many(1, &h, false, A(1));
+    if (t0) waitstats::add(waitstats::kObj, M32(s.esp), t0);
+    RET(r, 3);
+}
 void k_WaitForMultipleObjects(FnvCpu& s)
 {
     std::vector<uint32_t> hs(A(0));
     for (uint32_t i = 0; i < A(0); ++i) hs[i] = M32(A(1) + 4 * i);
-    RET(wait_many(A(0), hs.data(), A(2) != 0, A(3)), 4);
+    uint64_t t0 = waitstats::mine() ? waitstats::now_us() : 0;
+    uint32_t r = wait_many(A(0), hs.data(), A(2) != 0, A(3));
+    if (t0) waitstats::add(waitstats::kObj, M32(s.esp), t0);
+    RET(r, 4);
 }
 void k_CloseHandle(FnvCpu& s)
 {
@@ -808,6 +902,20 @@ void k_CloseHandle(FnvCpu& s)
 void k_CreateThread(FnvCpu& s)
 {
     uint32_t fn = A(2), arg = A(3), flags = A(4), ptid = A(5);
+    // FNV_TASKLETS=<n>: cap BSWin32TaskletManager's worker pool (thread proc 0x00b023f0), which the engine sizes to a
+    // hardcoded 6 (0x00b00a42 push 6, from the Xbox 360). Its constructor (0x00b01d50) stops at the first failed
+    // CreateThread and keeps the count it got in [this+0x1c], so failing the rest is a clean cap.
+    if (fn == 0x00b023f0u)
+    {
+        static const int cap = getenv("FNV_TASKLETS") ? atoi(getenv("FNV_TASKLETS")) : 0;
+        static std::atomic<int> made{0};
+        if (cap > 0 && made.fetch_add(1) >= cap)
+        {
+            static bool logged;
+            if (!logged) { logged = true; fnv_host_log("[thread] tasklet pool capped by FNV_TASKLETS\n"); }
+            RET(0, 6);
+        }
+    }
     Obj* o = new Obj;
     o->type = OBJ_THREAD;
     o->suspend = (flags & 4) ? 1 : 0;              // CREATE_SUSPENDED
@@ -907,15 +1015,29 @@ void sleep_on_time(uint32_t ms)
 }
 void k_Sleep(FnvCpu& s)
 {
+    uint64_t t0 = waitstats::mine() ? waitstats::now_us() : 0;
     if (A(0) == 0) std::this_thread::yield();
 #ifdef __EMSCRIPTEN__
     else if (A(0) <= 50 && fnv_host_is_main_thread()) sleep_on_time(A(0));
 #endif
     else std::this_thread::sleep_for(std::chrono::milliseconds(A(0)));
+    if (t0) waitstats::add(waitstats::kSleep, M32(s.esp), t0);
     RET(0, 1);
 }
-void k_SleepEx(FnvCpu& s) { std::this_thread::sleep_for(std::chrono::milliseconds(A(0))); RET(0, 2); }
-void k_SwitchToThread(FnvCpu& s) { std::this_thread::yield(); RET(1, 0); }
+void k_SleepEx(FnvCpu& s)
+{
+    uint64_t t0 = waitstats::mine() ? waitstats::now_us() : 0;
+    std::this_thread::sleep_for(std::chrono::milliseconds(A(0)));
+    if (t0) waitstats::add(waitstats::kSleep, M32(s.esp), t0);
+    RET(0, 2);
+}
+void k_SwitchToThread(FnvCpu& s)
+{
+    uint64_t t0 = waitstats::mine() ? waitstats::now_us() : 0;
+    std::this_thread::yield();
+    if (t0) waitstats::add(waitstats::kSleep, M32(s.esp), t0);
+    RET(1, 0);
+}
 
 // ---- time -----------------------------------------------------------------------------------------------------------
 void k_GetTickCount(FnvCpu& s) { RET(ticks(), 0); }

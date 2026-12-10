@@ -34,6 +34,8 @@ struct D3dShaderInfo
     std::vector<Sampler> samplers;
     int const_count = 0;            // float constant registers the uniform array holds
     bool uses_int = false, uses_bool = false;
+    bool needs_highp = false;       // PS: takes the length of (interpolated position - constant), e.g. water's eye
+                                    // distance; fp16 (mediump) overflows past ~256 units, so keep it highp
     std::string error;              // empty when the translation worked
 };
 

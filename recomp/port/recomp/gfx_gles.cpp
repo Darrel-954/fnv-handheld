@@ -1115,7 +1115,7 @@ struct Gles
             }
         }
         std::string fsrc = pr->ps->info.glsl;
-        if (mediump_ps)                                  // FNV_GFX_MEDIUMP: fp16 pixel arithmetic (Mali: twice the rate)
+        if (mediump_ps && !pr->ps->info.needs_highp)     // FNV_GFX_MEDIUMP: fp16 pixel arithmetic (Mali: twice the rate)
         {
             size_t a = fsrc.find("precision highp float;");
             if (a != std::string::npos) fsrc.replace(a, 22, "precision mediump float;");

@@ -186,6 +186,7 @@ void f_00c44c40(FnvCpu& s)
 // (left, right, top, bottom, near, far); the main camera: *(*0x011deb7c SceneGraph + 0xac).
 #include "pal_occlusion.h"
 #include <math.h>
+#include <pthread.h>
 #include <string.h>
 #include <vector>
 PalHiZ g_pal_hiz;
@@ -232,6 +233,7 @@ uint32_t proc = 0, last_main = ~0u;           // the main pass's culling process
 uint32_t root = 0;                            // its scene root: never culled
 uint32_t dump_proc = 0, dump_frame = 0;       // FNV_OBJ_DUMP
 float last_dn = 0; char last_why[96];
+pthread_t main_tid{};                         // the thread of the main culling pass (owns the map state below)
     uint32_t tested = 0, culled = 0, culled_tiny = 0, frames = 0, used = 0;
 inline float F(uint32_t a) { uint32_t v = M32(a); float f; memcpy(&f, &v, 4); return f; }
 bool load_map()
@@ -393,6 +395,7 @@ void f_00c4f070(FnvCpu& s)
             c.n = occ::F(camera + 0xdc + 16); c.f = occ::F(camera + 0xdc + 20);
             bool ok = occ::load_map() && occ::cams[occ::map_frame & 15].frame == occ::map_frame && frame - occ::map_frame <= 8 &&
                       c.n > 0.f && c.f > c.n;
+            occ::main_tid = pthread_self();
             if (ok) { occ::cam = &occ::cams[occ::map_frame & 15]; occ::proc = s.ecx; occ::root = scene; ++occ::used; }
             static const bool log = getenv("FNV_OCC_LOG") != nullptr;
             static int zlog;
@@ -1154,6 +1157,100 @@ void f_00e8bff0(FnvCpu& s)
     hret(s, out, 4);
 }
 
+// TESWaterSystem::IsWaterNodeVisible(apWaterRef, apCamera) (thiscall, ret 8): the water system's only visibility test
+// (reflection setup, LOD/placeable water updates, depth/stencil passes) is the view frustum, so water under the
+// terrain is "visible": WastelandNV's LOD water (Lake Mead's plane, under most of the map) made Goodsprings render
+// the 512x512 world and sky reflection maps every frame with no water on screen. With the occlusion map
+// (pal_occlusion.h) a visible answer is checked against the water's plane (z = the reference's height): every 4x4
+// block's farthest point is reconstructed in world space; when none lies below the water (sky blocks: the far
+// plane along the ray), terrain covers the water everywhere on screen and the answer becomes "not visible".
+// Conservative: the plane is treated as unbounded, the camera under the water or no recent map keeps the answer.
+// FNV_WATER_OCC=0 turns it off.
+namespace waterocc
+{
+uint32_t frame = ~0u, tests = 0, hidden = 0, logged = 0;
+float last_h = 0; bool last_vis = true;
+char why[128];                                // FNV_WATER_LOG: what made the last test "visible"
+bool plane_visible(float h)
+{
+    strcpy(why, "no map");
+    if (!occ::load_map()) return true;
+    const occ::Cam& k = occ::cams[occ::map_frame & 15];
+    if (k.frame != occ::map_frame || g_present_count - occ::map_frame > 8 || !(k.n > 0.f) || !(k.f > k.n)) return true;
+    const float* m = k.m;
+    // world point p with row0.p + m3 = X W, row1.p + m7 = Y W, row3.p + m15 = W: A p = rhs, A = rows 0, 1, 3 (xyz)
+    const float a00 = m[0], a01 = m[1], a02 = m[2], a10 = m[4], a11 = m[5], a12 = m[6], a20 = m[12], a21 = m[13], a22 = m[14];
+    const float c00 = a11 * a22 - a12 * a21, c01 = a02 * a21 - a01 * a22, c02 = a01 * a12 - a02 * a11;
+    const float c10 = a12 * a20 - a10 * a22, c11 = a00 * a22 - a02 * a20, c12 = a02 * a10 - a00 * a12;
+    const float c20 = a10 * a21 - a11 * a20, c21 = a01 * a20 - a00 * a21, c22 = a00 * a11 - a01 * a10;
+    const float det = a00 * c00 + a01 * c10 + a02 * c20;
+    if (!(fabsf(det) > 1e-20f)) return true;
+    const float id = 1.f / det;
+    // only the height (z) is needed: z = row 2 of the inverse . rhs
+    const float i20 = c20 * id, i21 = c21 * id, i22 = c22 * id;
+    const float camz = i20 * -m[3] + i21 * -m[7] + i22 * -m[15];
+    if (camz < h + 16.f) { snprintf(why, sizeof why, "camera %.0f under the water", camz); return true; }   // leave it to the game
+    // a coarse level of the max pyramid (farthest depth per block: conservative), about 40x30
+    uint32_t L = 0;
+    while (L + 1 < occ::nlv && occ::lw[L] > 40) ++L;
+    const uint32_t W0 = occ::lw[L], H0 = occ::lh[L];
+    const float* z = occ::lv[L].data();
+    for (uint32_t y = 0; y < H0; ++y)
+        for (uint32_t x = 0; x < W0; ++x)
+        {
+            const float zd = z[y * W0 + x];
+            const float Wd = zd >= 0.99999f ? k.f : k.n * k.f / (k.f - zd * (k.f - k.n));   // view depth
+            // the block's whole extent: its lower corners in NDC (y up) at its farthest depth, so a terrain block is
+            // never too optimistic. A block with sky (farthest = the far plane) mixes sky and the terrain's edge: the
+            // sky is in its upper part, so its top corners are tested (the lower ones, carried 354k units out along a
+            // slightly downward ray, would put every horizon "below" any water)
+            const bool sky = zd >= 0.99999f;
+            for (int c = 0; c < 2; ++c)
+            {
+                const float X = ((float)(x + c) / (float)W0) * 2.f - 1.f, Y = 1.f - ((float)(y + (sky ? 0 : 1)) / (float)H0) * 2.f;
+                const float pz = i20 * (X * Wd - m[3]) + i21 * (Y * Wd - m[7]) + i22 * (Wd - m[15]);
+                if (pz < h + 64.f)
+                {
+                    snprintf(why, sizeof why, "block %u,%u of %ux%u%s depth %.0f height %.0f, camera %.0f", x, y, W0, H0,
+                             sky ? " (sky)" : "", Wd, pz, camz);
+                    return true;
+                }
+            }
+        }
+    return false;
+}
+}  // namespace waterocc
+void f_004e62e0_orig(FnvCpu& s);
+void f_004e62e0(FnvCpu& s)
+{
+    static const bool on = !getenv("FNV_WATER_OCC") || atoi(getenv("FNV_WATER_OCC"));
+    const uint32_t ref = M32(s.esp + 4);
+    f_004e62e0_orig(s);
+    if (!on || !g_pal_occlusion || !(s.eax & 0xffu) || !ref) return;
+    if (!pthread_equal(pthread_self(), occ::main_tid)) return;     // the map state is the main pass thread's
+    const float h = occ::F(ref + 0x38);                           // TESObjectREFR position z: the water's height
+    const uint32_t fr = g_present_count;
+    bool vis;
+    if (fr == waterocc::frame && h == waterocc::last_h) vis = waterocc::last_vis;   // several calls a frame
+    else
+    {
+        vis = waterocc::plane_visible(h);
+        waterocc::frame = fr; waterocc::last_h = h; waterocc::last_vis = vis;
+        ++waterocc::tests;
+        if (!vis) ++waterocc::hidden;
+        static const bool log = getenv("FNV_WATER_LOG") != nullptr;
+        if (log && (waterocc::logged < 8 || waterocc::tests % 300 == 0))
+        {
+            ++waterocc::logged;
+            char b2[300];
+            snprintf(b2, sizeof b2, "[water] occlusion: ref %08x height %.0f -> %s%s%s; %u of %u tests hidden\n", ref, h,
+                     vis ? "visible (" : "hidden", vis ? waterocc::why : "", vis ? ")" : "", waterocc::hidden, waterocc::tests);
+            fnv_host_log(b2);
+        }
+    }
+    if (!vis) s.eax &= ~0xffu;
+}
+
 // TESWaterSystem::AddLODWater(apLODWater, apWorldSpace, apWaterLODRoot, apBound, abLODWaterHeight) (thiscall): adds the
 // distant (LOD) water of a worldspace unless the worldspace has the "No LOD Water" flag (TESWorldSpace +0x4c bit 0x10,
 // checked here for the current and the given worldspace). The walled Strip and Freeside worldspaces inherit
@@ -1165,6 +1262,8 @@ void f_004e4c80_orig(FnvCpu& s);
 void f_004e4c80(FnvCpu& s)
 {
     static const bool keep = getenv("FNV_LOD_WATER") && atoi(getenv("FNV_LOD_WATER"));
+    // FNV_LOD_WATER=0 (test): no LOD water in any worldspace (is it what draws the reflections away from water?)
+    static const bool none = getenv("FNV_LOD_WATER") && !strcmp(getenv("FNV_LOD_WATER"), "0");
     // the given worldspace may be the LOD parent (WastelandNV): check the current one ([TES + 0x88]) too
     const uint32_t tes = M32(0x011dea10u), worlds[2] = {M32(s.esp + 8), tes ? M32(tes + 0x88) : 0u};
     static const uint32_t kWalled[] = {0x0013b308u /* TheStripWorldNew */, 0x0010beeau /* FreesideWorld */,
@@ -1174,7 +1273,7 @@ void f_004e4c80(FnvCpu& s)
         if (keep || !w) continue;
         const uint32_t id = M32(w + 0xc);
         for (uint32_t k : kWalled)
-            if (id == k && !(M8(w + 0x4c) & 0x10))
+            if ((id == k || none) && !(M8(w + 0x4c) & 0x10))
             {
                 M8(w + 0x4c) |= 0x10;
                 char b[96];

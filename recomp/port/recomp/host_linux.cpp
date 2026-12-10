@@ -8,8 +8,10 @@
 //
 // usage: fnv_linux --exe <FalloutNV.exe> [--docs <folder>] [--log <file>]
 #include <malloc.h>
+#include <dirent.h>
 #include <errno.h>
 #include <pthread.h>
+#include <sched.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -638,11 +640,53 @@ uintptr_t fnv_host_spawn(void (*fn)(void*), void* arg)
     return (uintptr_t)th;
 }
 void fnv_host_set_priority(uintptr_t, int) {}
+
+// FNV_PIN_MAIN=<core>: the game's main thread gets that core to itself; every other thread of the process is kept off
+// it. The engine's tasklet pool is hardcoded to 6 threads (an Xbox 360 leftover), so on the H700's 4 cores the main
+// thread was preempted ~800 times a second by its own workers, the renderer, audio and the driver.
+// The main thread is pinned when the guest names the process's initial thread "Main"; threads are re-swept from the
+// stats thread every 2 s (pin_sweep), which also catches driver, SDL and audio threads that inherit the main mask.
+static int g_pin_core = -1;
+static std::atomic<pid_t> g_main_tid{0};
+static bool pin_mask(cpu_set_t* set, bool main)
+{
+    long n = sysconf(_SC_NPROCESSORS_ONLN);
+    if (g_pin_core < 0 || g_pin_core >= n || n < 2) return false;
+    CPU_ZERO(set);
+    for (int c = 0; c < n; ++c)
+        if ((c == g_pin_core) == main) CPU_SET(c, set);
+    return true;
+}
+static void pin_sweep()
+{
+    pid_t main_tid = g_main_tid.load();
+    cpu_set_t others;
+    if (!main_tid || !pin_mask(&others, false)) return;
+    char path[64];
+    snprintf(path, sizeof path, "/proc/%d/task", (int)getpid());
+    if (DIR* d = opendir(path))
+    {
+        while (dirent* e = readdir(d))
+        {
+            pid_t tid = (pid_t)atoi(e->d_name);
+            if (tid > 0 && tid != main_tid) sched_setaffinity(tid, sizeof others, &others);
+        }
+        closedir(d);
+    }
+}
 void fnv_host_set_thread_name(uintptr_t token, const char* name)
 {
     char n[16];
     snprintf(n, sizeof n, "%s", name);              // the kernel keeps 15 characters
     pthread_setname_np(token ? (pthread_t)token : pthread_self(), n);
+    cpu_set_t mine;
+    if (!token && !g_main_tid.load() && !strcmp(name, "Main") && gettid() == getpid() && pin_mask(&mine, true))
+    {
+        g_main_tid = gettid();
+        sched_setaffinity(0, sizeof mine, &mine);
+        pin_sweep();
+        logf("[linux] main thread pinned to core %d, other threads kept off it (FNV_PIN_MAIN)\n", g_pin_core);
+    }
 }
 int64_t fnv_host_wait_foreign(uint32_t, uint32_t) { return -1; }
 bool fnv_host_close_foreign(uint32_t) { return false; }
@@ -913,6 +957,7 @@ int main(int argc, char** argv)
     int w = getenv("FNV_WIDTH") ? atoi(getenv("FNV_WIDTH")) : 640, h = getenv("FNV_HEIGHT") ? atoi(getenv("FNV_HEIGHT")) : 480;
     seed_ini();
     seed_prefs(w, h);
+    if (const char* pc = getenv("FNV_PIN_MAIN")) if (*pc) g_pin_core = atoi(pc);
     // boot stages and memory, every second (and on every stage change)
     // FNV_BENCH=<seconds>: 10 s after reaching the porch (FNV_START=quick), measure that long, log "[bench]", exit
     fnv_host_spawn([](void*) {
@@ -922,6 +967,7 @@ int main(int argc, char** argv)
         uint64_t last_frames = 0, bench_f0 = 0;
         for (int tick = 0;; ++tick)
         {
+            if (tick % 8 == 0) pin_sweep();             // FNV_PIN_MAIN: keep new threads off the main thread's core
             usleep(250000);
             uint32_t stage = g_pal_boot.stage;
             double now = elapsed();
