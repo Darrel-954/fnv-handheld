@@ -62,6 +62,8 @@ DECOMP_REV=2b07cb3
 ETCPAK_URL=https://github.com/wolfpld/etcpak
 ETCPAK_REV=3d716e1550023dc5ff8b602636af8b76584e0b66
 CAPSTONE=capstone==5.0.9
+VKHEADERS_URL=https://github.com/KhronosGroup/Vulkan-Headers
+VKHEADERS_REV=v1.3.276
 
 step() { printf '\n==> %s\n' "$*"; }
 die() { printf 'error: %s\n' "$*" >&2; exit 1; }
@@ -100,6 +102,10 @@ fi
 [ -x venv/bin/python ] || python3 -m venv venv
 venv/bin/python -c 'import capstone' 2>/dev/null || venv/bin/pip install -q "$CAPSTONE"
 [ -f sysroot-aarch64-panfrost/lib/libSDL2-2.0.so.0 ] || python3 -I setup/fetch_sysroot.py sysroot-aarch64-panfrost
+# Vulkan renderer: Khronos headers, and glslang + SPIRV-Tools (static, Debian arm64) for its run-time shader compiler
+if [ ! -d dl/Vulkan-Headers/.git ]; then git clone -q "$VKHEADERS_URL" dl/Vulkan-Headers; fi
+git -C dl/Vulkan-Headers checkout -q "$VKHEADERS_REV"
+[ -f sysroot-aarch64-vk/lib/libglslang.a ] || python3 -I recomp/tools/fetch_vk_sysroot.py sysroot-aarch64-vk
 
 # ---- 2. the exe without the Steam wrapper ---------------------------------------------------------------------------
 step "FalloutNV.exe"
@@ -142,7 +148,7 @@ mkdir -p out/recomp
 # lift again when the exe, the lifter or its hook/fix-up lists changed (a new hook renames the lifted body: stale
 # sources then fail to link with a duplicate symbol)
 if [ ! -f out/recomp/recomp_63.cpp ] || [ out/recomp/recomp_63.cpp -ot "$R/game/FalloutNV.exe" ] ||
-   [ -n "$(find tools/recomp.py port/recomp -maxdepth 1 -name '*.py' -o -maxdepth 1 -name '*.txt' 2>/dev/null | while read f; do [ "$f" -nt out/recomp/recomp_63.cpp ] && echo "$f"; done)" ]; then
+   [ -n "$(find tools/recomp.py tools/lift_stubs.py port/recomp -maxdepth 1 -name '*.py' -o -maxdepth 1 -name '*.txt' 2>/dev/null | while read f; do [ "$f" -nt out/recomp/recomp_63.cpp ] && echo "$f"; done)" ]; then
   "$R/venv/bin/python" -B tools/recomp.py --exe "$R/game/FalloutNV.exe" --shards 64
 fi
 "$R/venv/bin/python" -B tools/gen_import_table.py --exe "$R/game/FalloutNV.exe"

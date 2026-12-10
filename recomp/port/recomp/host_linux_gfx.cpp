@@ -8,6 +8,7 @@
 //
 // FNV_HEADLESS=1 turns the front end off (draws dropped as in the headless build). FNV_GFX_LOG=1 logs unhandled ops.
 #include <SDL.h>
+#include <SDL_vulkan.h>
 #include <GLES3/gl3.h>
 
 #include <math.h>
@@ -25,6 +26,7 @@ bool fnv_fps_counter();   // fnv_hooks.cpp: Settings > Display > FPS Counter
 
 #include "pal_d3d9.h"
 #include "gfx_gles.h"
+#include "gfx_vk.h"
 #include "pal_sound.h"
 void pal_dshow_enable_sink();
 void pal_vorbis_enable_decoder();
@@ -33,6 +35,15 @@ namespace {
 SDL_Window* g_win;
 SDL_GLContext g_ctx;
 int g_win_w = 640, g_win_h = 480;
+// the renderer: FNV_GFX_API=vulkan (gfx_vk.cpp) or gles (gfx_gles.cpp); by default Vulkan when the Mali blob's Vulkan
+// driver is installed (the one it was tested on), else GLES. A Vulkan window or device that cannot be made falls back
+// to GLES.
+bool g_vulkan = [] {
+    const char* a = getenv("FNV_GFX_API");
+    if (a && !strcmp(a, "vulkan")) return true;
+    if (a && !strcmp(a, "gles")) return false;
+    return access("/usr/share/vulkan/icd.d/mali.json", R_OK) == 0;
+}();
 
 void glog(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
 void glog(const char* fmt, ...)
@@ -107,6 +118,7 @@ void open_audio()
     SDL_PauseAudioDevice(g_audio_dev, 0);
 }
 
+bool open_gfx_window();
 bool open_window()
 {
     if (!getenv("SDL_VIDEODRIVER") && getenv("WAYLAND_DISPLAY")) setenv("SDL_VIDEODRIVER", "wayland", 0);
@@ -116,6 +128,32 @@ bool open_window()
         return false;
     }
     open_audio();
+    return open_gfx_window();
+}
+
+bool open_gfx_window()
+{
+    if (g_vulkan)
+    {
+        // the Mali blob's ICD (the loader would also find PanVK's); its Wayland surfaces come from the WSI layer
+        if (!getenv("VK_ICD_FILENAMES") && access("/usr/share/vulkan/icd.d/mali.json", R_OK) == 0)
+            setenv("VK_ICD_FILENAMES", "/usr/share/vulkan/icd.d/mali.json", 1);
+        if (const char* w = getenv("FNV_WIDTH")) g_win_w = atoi(w);
+        if (const char* h = getenv("FNV_HEIGHT")) g_win_h = atoi(h);
+        g_win = SDL_CreateWindow("Fallout: New Vegas", SDL_WINDOWPOS_UNDEFINED, SDL_WINDOWPOS_UNDEFINED, g_win_w, g_win_h,
+                                 SDL_WINDOW_VULKAN | SDL_WINDOW_FULLSCREEN_DESKTOP);
+        if (!g_win)
+        {
+            glog("[gfx] SDL_CreateWindow (Vulkan) failed: %s; falling back to GLES\n", SDL_GetError());
+            g_vulkan = false;
+            return open_gfx_window();
+        }
+        SDL_Vulkan_GetDrawableSize(g_win, &g_win_w, &g_win_h);
+        SDL_ShowCursor(SDL_DISABLE);
+        open_pad();
+        glog("[gfx] Vulkan window %dx%d (video driver %s)\n", g_win_w, g_win_h, SDL_GetCurrentVideoDriver());
+        return true;
+    }
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_ES);
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 0);
@@ -284,14 +322,15 @@ double gpu_util()
     return u;
 }
 
-void update_overlay(Gles* gl)
+void update_overlay(Gles* gl, Vk* vk)
 {
+    auto set = [&](const char* t) { if (vk) vk_overlay(vk, t); else gles_overlay(gl, t); };
     static double last_t;
     static uint64_t last[3];
     static bool shown;
     if (!fnv_fps_counter())                    // Settings > Display > FPS Counter (FNV_FPS=0 also hides it)
     {
-        if (shown) { gles_overlay(gl, ""); shown = false; last_t = 0; }
+        if (shown) { set(""); shown = false; last_t = 0; }
         return;
     }
     shown = true;
@@ -307,7 +346,7 @@ void update_overlay(Gles* gl)
         double g = gpu_util();
         if (g >= 0) snprintf(b, sizeof b, "%.1f FPS  CPU %.1f  GPU %.0f%%", fps, cpu > 999 ? 999.0 : cpu, g);
         else snprintf(b, sizeof b, "%.1f FPS  CPU %.1f", fps, cpu > 999 ? 999.0 : cpu);
-        gles_overlay(gl, b);
+        set(b);
     }
     last_t = t;
     memcpy(last, cur, sizeof last);
@@ -321,7 +360,22 @@ void renderer_thread(void*)
         gfx_drain_forever();
         return;
     }
-    Gles* gl = gles_create(g_win_w, g_win_h);
+    Gles* gl = nullptr;
+    Vk* vk = nullptr;
+    if (g_vulkan && !(vk = vk_create(g_win, g_win_w, g_win_h)))
+    {
+        glog("[gfx] Vulkan renderer unavailable: falling back to GLES\n");
+        SDL_DestroyWindow(g_win);
+        g_win = nullptr;
+        g_vulkan = false;
+        if (!open_gfx_window())
+        {
+            glog("[gfx] no window: dropping draws\n");
+            gfx_drain_forever();
+            return;
+        }
+    }
+    if (!vk) gl = gles_create(g_win_w, g_win_h);
     D3dRing* r = pal_d3d_ring();
     pthread_setname_np(pthread_self(), "gfx");
     // where the renderer thread's time goes, logged every 300 frames: waiting for packets, the Present blit + swap,
@@ -345,13 +399,18 @@ void renderer_thread(void*)
             continue;
         }
         const uint32_t* p = (const uint32_t*)(uintptr_t)(r->data + rd + 8);
-        gles_packet(gl, op, p, len);
+        if (vk) vk_packet(vk, op, p, len);
+        else gles_packet(gl, op, p, len);
         if (op == OP_PRESENT)
         {
             double t0 = now_s();
-            update_overlay(gl);
-            gles_present(gl);
-            SDL_GL_SwapWindow(g_win);
+            if (vk) { update_overlay(gl, vk); vk_present(vk); }
+            else
+            {
+                update_overlay(gl, vk);
+                gles_present(gl);
+                SDL_GL_SwapWindow(g_win);
+            }
             pump_events();
             t_swap += now_s() - t0;
             if (++nframes == 300)

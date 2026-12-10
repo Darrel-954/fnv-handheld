@@ -4,6 +4,11 @@
 # usage: devgfx.sh <tag> <binary> "<seconds ...>" [ENV=value ...]; screenshots: /tmp/shot_<tag>_<s>.png, log /tmp/fnv_<tag>.log
 TAG=$1; B=$2; SHOTS=$3; shift; shift; shift
 [ -z "$DEVBENCH_LOCKED" ] && exec env DEVBENCH_LOCKED=1 flock /tmp/devbench.lock sh "$0" "$TAG" "$B" "$SHOTS" "$@"
+# never next to another game (the user's, started from EmulationStation, logs to play.log): refuse instead
+if pgrep -f "fnv_[a-z0-9_.]* --exe" >/dev/null; then
+  echo "devgfx: a game is already running (pid $(pgrep -f 'fnv_[a-z0-9_.]* --exe' | tr '\n' ' ')): not starting" >&2
+  exit 2
+fi
 cd /storage/roms/ports/fnv
 systemctl stop essway.service
 # Mali blob page pools: the device pool kept 64 MB of free pages and each GL context up to 64 MB more (RAM the game then

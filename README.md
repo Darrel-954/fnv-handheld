@@ -89,8 +89,9 @@ RAM. The recompiled binary is a translation of Bethesda's code, so it cannot be 
 
 The script downloads the rest into git-ignored folders: the Arm GNU toolchain 15.2,
 [Steamless](https://github.com/atom0s/Steamless) 3.1.0.5, [fnv_decomp](https://github.com/momusdigital/fnv_decomp),
-[etcpak](https://github.com/wolfpld/etcpak), Python's `capstone`, and Debian's arm64 SDL2/EGL/GLES packages (for
-linking only; the device uses its own). No containers or virtual machines are involved.
+[etcpak](https://github.com/wolfpld/etcpak), Python's `capstone`, Debian's arm64 SDL2/EGL/GLES packages (for
+linking only; the device uses its own), the Khronos Vulkan headers, and Debian's arm64 glslang and SPIRV-Tools
+static libraries (the Vulkan renderer's shader compiler, linked into the binary). No containers or virtual machines are involved.
 
 ### Run the build
 
@@ -222,6 +223,9 @@ were solved.
   - `recomp/port/recomp/`: the runtime and platform layer.
     - `host_linux*.cpp`: process, window, input
     - `gfx_gles.cpp` and `gfx_d3dbc.cpp`: D3D9 → GLES 3, with a shader translator
+    - `gfx_vk.cpp` and `gfx_vk_glsl.cpp`: D3D9 → Vulkan, reusing the translator's output. It is the default when the
+      Mali blob's Vulkan driver is installed; otherwise GLES is used. `FNV_GFX_API=gles` or `vulkan` picks one. The
+      first visit to an area stutters while shaders and pipelines compile; they are cached in `vkshaders/`.
     - `pal_*.cpp`: Win32, DirectSound, DirectShow and XInput emulation
     - `fnv_hooks.cpp`: game-specific fixes and the added menu options
   - `recomp/tools/recomp_build_linux.py`: the build (armhf, aarch64 and i686 targets; PGO and LTO options).
@@ -238,4 +242,5 @@ generated from a copy you own, on your machine. Do not share the generated `outp
 `recomp/out/` folders: they contain the game, or code recompiled from it.
 
 The code is MIT-licensed (`LICENSE`, `recomp/LICENSE`, and `recomp/NOTICE` for its scope). fnv_decomp is CC0. etcpak
-is BSD-3. Steamless (CC BY-NC-ND 4.0) is downloaded and run by the script but not redistributed.
+is BSD-3. The Vulkan headers and SPIRV-Tools are Apache-2.0; glslang is BSD-3 (with parts under other permissive
+licences). Steamless (CC BY-NC-ND 4.0) is downloaded and run by the script but not redistributed.

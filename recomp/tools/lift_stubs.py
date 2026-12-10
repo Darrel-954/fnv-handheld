@@ -444,6 +444,14 @@ class Lifter:
         if mnem == 'lea':
             return self.write(P[0], P[1][2])
         if mnem == 'xchg':
+            # xchg with a memory operand is atomic on x86 even without a lock prefix (the CRT's _ValidateEH3RN uses it
+            # as a try-lock): an atomic exchange, not a load then a store another thread could interleave with
+            mi = 0 if P[0][0] == 'mem' else 1 if P[1][0] == 'mem' else -1
+            if mi >= 0:
+                m, r = P[mi], P[1 - mi]
+                t = {8: 'uint8_t', 16: 'uint16_t', 32: 'uint32_t'}[m[1]]
+                return '{ uint32_t t_ = (uint32_t)__atomic_exchange_n((%s*)(uintptr_t)(uint32_t)(%s), (%s)(%s), __ATOMIC_SEQ_CST); %s }' % (
+                    t, m[2], t, self.read(r, m[1]), self.write(r, 't_'))
             return '{ uint32_t t_ = %s; %s %s }' % (self.read(P[0]), self.write(P[0], self.read(P[1])), self.write(P[1], 't_'))
         if mnem == 'push':
             return 'PUSH(%s);' % self.read(P[0], 32)

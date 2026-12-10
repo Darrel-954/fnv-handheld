@@ -45,9 +45,10 @@ PORT = ['fnv_recomp_rt.cpp', 'fnv_intrinsics.cpp', 'pal_kernel.cpp', 'pal_fs_std
         'pal_input.cpp', 'pal_start.cpp', 'pal_dsound.cpp', 'pal_d3d9.cpp', 'pal_d3dx.cpp', 'pal_dshow.cpp', 'host_linux.cpp',
         'fnv_hooks.cpp']
 if GFX:
-    PORT += ['host_linux_gfx.cpp', 'gfx_gles.cpp', 'gfx_d3dbc.cpp']
+    PORT += ['host_linux_gfx.cpp', 'gfx_gles.cpp', 'gfx_d3dbc.cpp', 'gfx_vk.cpp', 'gfx_vk_glsl.cpp']
 # the ETC2 encoder for textures missing from the pack (gfx_texpack.h): etcpak (BSD-3) in dl/etcpak, if present
 ETCPAK = ROOT.parent / 'dl/etcpak'
+FILE_CFLAGS = {}        # source name -> extra flags for it alone
 EXTRA_SRCS = [ETCPAK / f for f in ('ProcessRGB.cpp', 'Tables.cpp', 'Dither.cpp')] if GFX and (ETCPAK / 'ProcessRGB.cpp').exists() else []
 # i686: the same program as a 32-bit x86 Linux process on the build machine, for debugging (fast, local data).
 # aarch64: the device's 64-bit userland. Linked low (LDFLAGS --image-base=0x20000000) so host statics and the glibc
@@ -75,6 +76,15 @@ CFLAGS = TARGET + [os.environ.get('FNV_OPT', '-O2'), '-fno-strict-aliasing', '-f
 CFLAGS += os.environ.get('FNV_CFLAGS', '').split()       # experiments, e.g. FNV_CFLAGS=-mthumb FNV_VARIANT=thumb
 if GFX:
     CFLAGS += ['-DFNV_GFX=1', '-isystem', str(GFX_SYSROOT / 'include'), '-isystem', str(GFX_SYSROOT / 'include/SDL2')]
+    # Vulkan renderer (gfx_vk.cpp): Khronos headers only; libvulkan.so.1 is loaded at run time through SDL
+    VK_HEADERS = Path(os.environ.get('FNV_VULKAN_HEADERS', ROOT.parent / 'dl/Vulkan-Headers/include'))
+    CFLAGS += ['-isystem', str(VK_HEADERS)]
+    # its run-time GLSL -> SPIR-V compiler: glslang + SPIRV-Tools, static, from sysroot-aarch64-vk
+    # (tools/fetch_vk_sysroot.py); without it the renderer only uses SPIR-V already in its disk cache
+    VK_SYSROOT = Path(os.environ.get('FNV_VK_SYSROOT', ROOT.parent / 'sysroot-aarch64-vk'))
+    VK_GLSLANG = AARCH64 and (VK_SYSROOT / 'lib/libglslang.a').exists()
+    if VK_GLSLANG:     # per-file flags: the other objects' keys stay as they were
+        FILE_CFLAGS['gfx_vk.cpp'] = ['-DFNV_VK_GLSLANG=1', '-isystem', str(VK_SYSROOT / 'include')]
     if EXTRA_SRCS:
         CFLAGS += ['-DFNV_ETCPAK=1', '-isystem', str(ETCPAK)]
 LTO = os.environ.get('FNV_LTO') == '1'
@@ -125,15 +135,19 @@ if GFX:
     # symbols are defined in libmali only, and lld does not search a library's own dependencies
     if (GFX_SYSROOT / 'lib/libmali.so').exists():
         LDFLAGS += ['-lmali']
+    if VK_GLSLANG:
+        LDFLAGS += ['-L' + str(VK_SYSROOT / 'lib'), '-lglslang', '-lSPIRV', '-lMachineIndependent', '-lGenericCodeGen',
+                    '-lOSDependent', '-lOGLCompiler', '-lglslang-default-resource-limits', '-lSPIRV-Tools-opt', '-lSPIRV-Tools']
 
 
 def compile_one(args):
     src, obj, key = args
+    extra = FILE_CFLAGS.get(src.name, [])
     stamp = Path(str(obj) + '.key')
     if obj.exists() and stamp.exists() and stamp.read_text() == key:
         return src, True, '', 0.0
     t = time.time()
-    r = subprocess.run([CXX] + CFLAGS + [str(src), '-o', str(obj)], capture_output=True, text=True, errors='replace')
+    r = subprocess.run([CXX] + CFLAGS + extra + [str(src), '-o', str(obj)], capture_output=True, text=True, errors='replace')
     if r.returncode:
         return src, False, (r.stdout + r.stderr)[-4000:], 0.0
     stamp.write_text(key)
@@ -154,7 +168,8 @@ def main():
         srcs += sorted(OUT.glob('recomp_*.cpp'))
     objdir = a.out / ('obj_lto' if LTO else 'obj')
     objdir.mkdir(parents=True, exist_ok=True)
-    jobs = [(s, objdir / (s.stem + '.o'), hashlib.sha1(s.read_bytes()).hexdigest() + hdr) for s in srcs]
+    jobs = [(s, objdir / (s.stem + '.o'), hashlib.sha1(s.read_bytes()).hexdigest() + hdr + ' '.join(FILE_CFLAGS.get(s.name, [])))
+            for s in srcs]
     # biggest first, so the long shards do not start last
     jobs.sort(key=lambda j: -j[0].stat().st_size)
     failed, slow = [], []

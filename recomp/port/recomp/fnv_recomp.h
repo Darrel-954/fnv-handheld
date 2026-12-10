@@ -65,6 +65,49 @@ typedef float __attribute__((aligned(1), may_alias)) fnv_f32b;
 typedef double __attribute__((aligned(1), may_alias)) fnv_f64b;
 #define MFU(a) (*(fnv_f32b*)(uintptr_t)(uint32_t)(a))       // byte-safe (tools/recomp.py unaligned_fp)
 #define MDU(a) (*(fnv_f64b*)(uintptr_t)(uint32_t)(a))
+#elif defined(FNV_MEM_ACQREL)
+// x86 ordering for every guest access (build with FNV_CFLAGS=-DFNV_MEM_ACQREL, aarch64): loads are load-acquire
+// (LDAR), stores store-release (STLR), which gives x86's load-load, load-store and store-store order (TSO minus the
+// store-load case). The default "weak" mode only makes lock-release stores of zero ordered (MREL); data another
+// thread publishes without a lock (Havok's island lists, say) can be seen half written on ARM. A misaligned access
+// (no LDAR/STLR form) is a plain access with a fence. Stack pushes/pops stay plain (each thread's own stack).
+#include <string.h>
+template <typename T> struct FnvAR
+{
+    uintptr_t p;
+    __attribute__((always_inline)) operator T() const
+    {
+        T v;
+        if (__builtin_expect((p & (sizeof(T) - 1)) == 0, 1)) __atomic_load((T*)p, &v, __ATOMIC_ACQUIRE);
+        else { memcpy(&v, (const void*)p, sizeof v); __atomic_thread_fence(__ATOMIC_ACQUIRE); }
+        return v;
+    }
+    __attribute__((always_inline)) const FnvAR& operator=(T v) const
+    {
+        if (__builtin_expect((p & (sizeof(T) - 1)) == 0, 1)) __atomic_store((T*)p, &v, __ATOMIC_RELEASE);
+        else { __atomic_thread_fence(__ATOMIC_RELEASE); memcpy((void*)p, &v, sizeof v); }
+        return *this;
+    }
+    const FnvAR& operator=(const FnvAR& o) const { return *this = (T)o; }
+    const FnvAR& operator+=(T v) const { return *this = (T)(T(*this) + v); }
+    const FnvAR& operator-=(T v) const { return *this = (T)(T(*this) - v); }
+    const FnvAR& operator|=(T v) const { return *this = (T)(T(*this) | v); }
+    const FnvAR& operator&=(T v) const { return *this = (T)(T(*this) & v); }
+    const FnvAR& operator^=(T v) const { return *this = (T)(T(*this) ^ v); }
+    const FnvAR& operator++() const { return *this = (T)(T(*this) + 1); }
+    const FnvAR& operator--() const { return *this = (T)(T(*this) - 1); }
+    T operator++(int) const { T o = *this; *this = (T)(o + 1); return o; }
+    T operator--(int) const { T o = *this; *this = (T)(o - 1); return o; }
+};
+#define M8(a) (FnvAR<uint8_t>{(uintptr_t)(uint32_t)(a)})
+#define M16(a) (FnvAR<uint16_t>{(uintptr_t)(uint32_t)(a)})
+#define M32(a) (FnvAR<uint32_t>{(uintptr_t)(uint32_t)(a)})
+#define M64(a) (FnvAR<uint64_t>{(uintptr_t)(uint32_t)(a)})
+#define MF(a) (FnvAR<float>{(uintptr_t)(uint32_t)(a)})
+#define MD(a) (FnvAR<double>{(uintptr_t)(uint32_t)(a)})
+#define MFU(a) MF(a)
+#define MDU(a) MD(a)
+#define FNV_STACK32(a) (*(uint32_t*)(uintptr_t)(uint32_t)(a))
 #else
 #define MFU(a) MF(a)
 #define MDU(a) MD(a)
@@ -74,6 +117,9 @@ typedef double __attribute__((aligned(1), may_alias)) fnv_f64b;
 #define M64(a) (*(uint64_t*)(uintptr_t)(uint32_t)(a))
 #define MF(a) (*(float*)(uintptr_t)(uint32_t)(a))
 #define MD(a) (*(double*)(uintptr_t)(uint32_t)(a))
+#endif
+#ifndef FNV_STACK32
+#define FNV_STACK32(a) M32(a)
 #endif
 // Promoted stack slots (tools/stack_slots.py): frame bytes only the function itself touches live in a local byte array
 // `fr_` at constant offsets, so the compiler keeps them in registers. FRn(off, guest address): the guest address is
@@ -149,8 +195,8 @@ inline void fnv_store_release0(uint32_t a)
 }
 #define MREL(a, v) do { uint32_t a__ = (uint32_t)(a), v__ = (uint32_t)(v); \
     if (__builtin_expect(v__ == 0u && fnv_weak_memory, 0)) fnv_store_release0(a__); else M32(a__) = v__; } while (0)
-#define PUSH(v) do { uint32_t v__ = (uint32_t)(v); s.esp -= 4; M32(s.esp) = v__; } while (0)
-#define POP() (s.esp += 4, M32(s.esp - 4))
+#define PUSH(v) do { uint32_t v__ = (uint32_t)(v); s.esp -= 4; FNV_STACK32(s.esp) = v__; } while (0)
+#define POP() (s.esp += 4, FNV_STACK32(s.esp - 4))
 #define ST(i) (s.st[s.depth - 1 - (i)])
 #define FPUSH(v) do { double v__ = (v); s.st[s.depth++] = v__; } while (0)
 #define FPOP() (s.depth--)
