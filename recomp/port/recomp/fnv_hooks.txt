@@ -15,3 +15,5 @@
 004e4c80   # TESWaterSystem::AddLODWater: "No LOD Water" flag on the walled Strip/Freeside worldspaces (Aqua Performa)
 00e6d780   # PackingRenderer::UpdatePackingPacket: FNV_HOOK_STATS packing statistics (skinned geometry)
 00e76770   # NiDX9ShaderDeclaration::PackUntransformedVB: FNV_HOOK_STATS pack count
+00453860   # TES::LockHavokUpdateMT: FNV_HAVOK_SERIALISE replaces the MT no-op with a real mutex (cell-change vs Havok race)
+00cb55d0   # hkpWorldOperationUtil::cleanupDirtyIslands: FNV_HAVOK_STRIP drops corrupt islands from the dirty list before the sort (Havok cell-change null crash)

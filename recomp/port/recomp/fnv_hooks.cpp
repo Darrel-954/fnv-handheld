@@ -9,6 +9,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <mutex>
 
 #include <algorithm>
 #include <map>
@@ -336,6 +337,109 @@ bool tiny(uint32_t b)
 
 static bool obj_dump_frame(uint32_t frame);
 void f_00c4f070_orig(FnvCpu& s);
+// ---- parallel culling (FNV_PAR_CULL=<threads>, default 0 = off) ----------------------------------------------------
+// The main culling pass is a serial DFS (NiCullingProcess::Process 0x00c4f070 -> scene->Cull -> BSCullingProcess::Process
+// per object) and is ~23% of the game thread on the Strip. With FNV_PAR_CULL=n the scene root's children are split into
+// n contiguous chunks; the calling thread culls chunk 0 and n-1 worker threads cull the rest. Each runs the engine's own
+// recursion (f_00c4f070_orig, one call per child) on a CLONED culler -- BSCullingProcess is 0x160 bytes, and the clone's
+// visible set at +0x08 points at a per-thread NiVisibleArray { NiGeometry** data; uint count; } -- so no appends and no
+// culler state is shared. Chunks are contiguous, so merging the per-thread lists in chunk order reproduces the serial
+// DFS order exactly. Only the main pass, and only when the culler appends straight to the visible set (m_bUseVirtualAppend
+// at +0x04 clear; with a virtual append the accumulator is shared and we stay serial). The port's occlusion /
+// draw-distance / screen-cull hooks apply to the clones too (parcul::is_clone).
+#include "pal.h"
+namespace parcul
+{
+int nthreads = [] { const char* e = getenv("FNV_PAR_CULL"); return e ? atoi(e) : 0; }();
+uint32_t last = ~0u;
+struct W { uint32_t clone = 0, set = 0, stack = 0, data = 0; uint32_t first = 0, lastk = 0; };
+W wk[8];
+int nwk = 0;
+uint32_t g_camera = 0, g_kids = 0, g_n = 0;
+bool is_clone(uint32_t ecx)
+{
+    for (int i = 0; i < nwk; ++i) if (wk[i].clone == ecx) return true;
+    return false;
+}
+struct WArg { int i; };
+void* wfn(void* p)
+{
+    W& w = wk[((WArg*)p)->i];
+    FnvCpu s = {};
+    s.ecx = w.clone;
+    s.esp = w.stack + 0x20000 - 64;
+    for (uint32_t k = w.first; k < w.lastk && k < g_n; ++k)
+    {
+        uint32_t child = M32(g_kids + 4 * k);
+        if (!child) continue;
+        M32(s.esp) = 0;
+        M32(s.esp + 4) = g_camera;
+        M32(s.esp + 8) = child;
+        M32(s.esp + 12) = w.set;
+        f_00c4f070_orig(s);
+    }
+    return 0;
+}
+bool run(uint32_t culler, uint32_t camera, uint32_t scene, uint32_t realSet)
+{
+    if (nthreads < 2 || M8(culler + 0x04)) return false;
+    uint32_t kids = M32(scene + 0xa0), n = M16(scene + 0xa6);
+    if (!kids || n < 2 || !realSet) return false;
+    int N = nthreads < 8 ? nthreads : 8;
+    if (N > (int)n) N = (int)n;
+    uint32_t chunk = (n + N - 1) / N;
+    g_camera = camera; g_kids = kids; g_n = n;
+    nwk = N;
+    pthread_t tids[8]; WArg args[8]; int spawned = 0;
+    for (int i = 0; i < N; ++i)
+    {
+        W& w = wk[i];
+        w.first = (uint32_t)i * chunk; w.lastk = w.first + chunk; if (w.lastk > n) w.lastk = n;
+        if (!w.clone)
+        {
+            w.clone = (uint32_t)(uintptr_t)low_alloc(0x200); w.stack = (uint32_t)(uintptr_t)low_alloc(0x20000);
+            w.data = (uint32_t)(uintptr_t)low_alloc(16384 * 4); w.set = (uint32_t)(uintptr_t)low_calloc(64, 1);
+            if (!w.clone || !w.stack || !w.data || !w.set) { nwk = 0; return false; }
+        }
+        memcpy((void*)(uintptr_t)w.clone, (void*)(uintptr_t)culler, 0x160);
+        M32(w.clone + 0x08) = w.set;
+        M32(w.set) = w.data; M32(w.set + 4) = 0;
+        if (i == 0) continue;
+        args[spawned].i = i;
+        if (pthread_create(&tids[spawned], 0, wfn, &args[spawned]) != 0) { nwk = 0; return false; }
+        ++spawned;
+    }
+    {   // the calling thread culls chunk 0 on its own guest stack
+        W& w = wk[0];
+        if (!w.stack) { w.stack = (uint32_t)(uintptr_t)low_alloc(0x20000); if (!w.stack) { nwk = 0; return false; } }
+        FnvCpu s = {};
+        s.ecx = culler;
+        s.esp = w.stack + 0x20000 - 64;
+        for (uint32_t k = 0; k < w.lastk && k < g_n; ++k)
+        {
+            uint32_t child = M32(g_kids + 4 * k);
+            if (!child) continue;
+            M32(s.esp) = 0;
+            M32(s.esp + 4) = g_camera;
+            M32(s.esp + 8) = child;
+            M32(s.esp + 12) = w.set;
+            f_00c4f070_orig(s);
+        }
+    }
+    for (int j = 0; j < spawned; ++j) pthread_join(tids[j], 0);
+    uint32_t dst = M32(realSet), off = 0;      // merge in chunk order = serial DFS order
+    for (int i = 0; i < N; ++i)
+    {
+        uint32_t cnt = M32(wk[i].set + 4);
+        if (off + cnt > 65535) cnt = 65535 - off;
+        uint32_t src = M32(wk[i].set);
+        for (uint32_t j = 0; j < cnt; ++j) M32(dst + 4 * (off + j)) = M32(src + 4 * j);
+        off += cnt;
+    }
+    M32(realSet + 4) = off;
+    return true;
+}
+}  // namespace parcul
 void f_00c4f070(FnvCpu& s)
 {
     static const bool gclog = getenv("FNV_TEMPFX_LOG") != nullptr;
@@ -430,7 +534,11 @@ void f_00c4f070(FnvCpu& s)
         if (camera && camera == mcam && !occ::dump_proc && obj_dump_frame(g_present_count)) { occ::dump_proc = s.ecx; occ::dump_frame = g_present_count; }
     }
     uint32_t dumping = occ::dump_proc == s.ecx ? s.ecx : 0;
-    f_00c4f070_orig(s);
+    uint32_t camera0 = M32(s.esp + 4), sg0 = M32(0x011deb7cu), mcam0 = sg0 ? M32(sg0 + 0xac) : 0;
+    bool par = camera0 && camera0 == mcam0 && parcul::last != g_present_count &&
+               parcul::run(s.ecx, camera0, M32(s.esp + 8), M32(s.esp + 12));
+    if (par) parcul::last = g_present_count;
+    if (!par) f_00c4f070_orig(s);
     if (dmain) drawdist::proc = 0;
     if (main) occ::proc = 0;
     if (dumping) occ::dump_proc = 0;
@@ -485,7 +593,7 @@ void f_00c4ee90(FnvCpu& s)
             }
         }
     }
-    if (drawdist::proc && s.ecx == drawdist::proc)
+    if (drawdist::proc && (s.ecx == drawdist::proc || parcul::is_clone(s.ecx)))
     {
         uint32_t o = M32(s.esp + 4), b = o && o != drawdist::root && M32(o) != 0x010adcf8u ? M32(o + 0x20) : 0;   // not ShadowSceneNode
         if (b)
@@ -502,7 +610,7 @@ void f_00c4ee90(FnvCpu& s)
             }
         }
     }
-    if (occ::proc && s.ecx == occ::proc)
+    if (occ::proc && (s.ecx == occ::proc || parcul::is_clone(s.ecx)))
     {
         uint32_t o = M32(s.esp + 4), b = o && o != occ::root && M32(o) != 0x010adcf8u ? M32(o + 0x20) : 0;   // not ShadowSceneNode
         ++occ::tested;
@@ -1346,4 +1454,129 @@ void f_00e76770(FnvCpu& s)
     static const bool stats = getenv("FNV_HOOK_STATS") != nullptr;
     if (stats) ++packstats::packs;
     f_00e76770_orig(s);
+}
+
+// ---- TES::LockHavokUpdateMT (0x00453860): serialise the Havok update against cell changes ---------------------------
+// The engine serialises the Havok world update (TES::UpdateCellAnimations -> UpdateManagedNodes -> bhkWorld::Update ->
+// cleanupDirtyIslands) against cell attach/detach (TESObjectREFR::Unload3D / DetachHavok) with this lock. In
+// multi-threaded mode its body is a RecursiveLock Enter/Leave on the ActorTaskManager that does not actually exclude
+// the actor/scene-graph tasklet threads, so a cell change can empty a Havok island while a worker is sorting it -- the
+// cleanupDirtyIslands null crash, culprited on bTaskletActorSceneGraphUpdates. FNV_HAVOK_SERIALISE replaces the
+// thread-count-gated body with a real host mutex so the detach and the managed-nodes/Havok step cannot overlap. Off by
+// default (the shipping build keeps the engine behaviour). thiscall: [esp+4] = lock (1 acquire, 0 release).
+void f_00453860_orig(FnvCpu& s);
+void f_00453860(FnvCpu& s)
+{
+    static const bool ser = getenv("FNV_HAVOK_SERIALISE") != nullptr;
+    if (!ser)
+    {
+        f_00453860_orig(s);
+        return;
+    }
+    static std::mutex havok;
+    if (M32(s.esp + 4))
+        havok.lock();
+    else
+        havok.unlock();
+}
+
+// ---- hkpWorldOperationUtil::cleanupDirtyIslands (0x00cb55d0): drop corrupt islands from the dirty list ----------------
+// A cell change (TESObjectREFR::Unload3D / DetachHavok) frees an actor's Havok entity; the island that held it can be
+// left in the world's dirty-island list (hkpWorld m_40, hkArrayBase { m_data @+0x40, m_iElementCount @+0x44 }) with a
+// dangling entity pointer (entities.data[0], data @+0x48) or emptied. cleanupDirtyIslands sorts that list with
+// worldOperationUtil_less_hkSimulationIslandPtr (0x00cb3f90), which derefs entities.data[0]->m_uid, and the merge loop
+// derefs it->entities.data[0] (hkpworldoperationutil.cpp ~5155) -- both fault on the dangling/empty island. That is the
+// intermittent Havok null crash on cell changes (0x00cb3f90 / 0x00cb55fa), culprited on bTaskletActorSceneGraphUpdates:
+// TES_LockHavokUpdateMT does not exclude the actor/scene-graph tasklet threads, and skipping the AI physics step during
+// the change did not help (the corrupt island persists to the next world step). So the fix is here: before the sort, drop
+// any island whose pointer, entity array, count, or first entity is not a plausible guest-heap address, and reset its
+// dirtyIndex (@+0x22) to 0xffff so a reused island re-marks itself. A dropped island has nothing valid to simulate, so
+// skipping it is inert. FNV_HAVOK_STRIP=0 disables (A/B). cdecl: [esp+4] = owner (hkpWorld*).
+void f_00cb55d0_orig(FnvCpu& s);
+void f_00cb55d0(FnvCpu& s)
+{
+    static const int mode = getenv("FNV_HAVOK_STRIP") && getenv("FNV_HAVOK_STRIP")[0] == '0' ? 0 : 1;
+    static const bool log = getenv("FNV_HOOK_LOG") != nullptr;
+    if (mode)
+    {
+        uint32_t owner = M32(s.esp + 4);
+        uint32_t list = owner ? M32(owner + 0x40) : 0;   // m_40.m_data
+        uint32_t count = owner ? M32(owner + 0x44) : 0;  // m_40.m_iElementCount
+        if (log)
+        {
+            static bool once = false;
+            if (!once)
+            {
+                once = true;
+                char b[128];
+                snprintf(b, sizeof b, "[hook] cleanupDirtyIslands validity filter active: owner %08x count %u\n", owner, count);
+                fnv_host_log(b);
+            }
+        }
+        if (owner && list && count > 0 && (int)count < (1 << 20))
+        {
+            uint32_t w = 0, dropped = 0;
+            char reasons[8][24];
+            int nreason = 0;
+            for (uint32_t i = 0; i < count; ++i)
+            {
+                uint32_t isl = M32(list + 4 * i);
+                // A cell change can free an actor's Havok entity while its island still references it, leaving a
+                // dangling entity pointer (data[0]) or an empty island in the dirty list; the comparator derefs
+                // data[0]->m_uid and faults. Drop any island whose pointer, entity array, count, or first entity
+                // is not a plausible guest-heap address (arena [0x40000000,0xa7000000) / BMEM reserve to 0xf7000000).
+                const char* reason = nullptr;
+                uint32_t data = 0, cnt = 0, e0 = 0;
+                if (isl == 0)
+                    reason = nullptr;   // NULL hole in the list: the comparator/cleanup already skip these
+                else if (isl < 0x40000000u || isl >= 0xf7000000u)
+                    reason = "isl";
+                else
+                {
+                    data = M32(isl + 0x48);  // entities.data
+                    cnt = M32(isl + 0x4c);   // entities.count
+                    if (data < 0x40000000u || data >= 0xf7000000u)
+                        reason = "data";
+                    else if (cnt == 0)
+                        reason = "cnt0";
+                    else if (cnt > 1000000u)
+                        reason = "ctnhuge";
+                    else
+                    {
+                        e0 = M32(data);   // entities.data[0] (safe: data is in the arena)
+                        if (e0 < 0x40000000u || e0 >= 0xf7000000u)
+                            reason = "e0";
+                    }
+                }
+                if (reason)
+                {
+                    if (nreason < 8)
+                        snprintf(reasons[nreason++], 24, "%s isl=%08x d=%08x c=%u e0=%08x", reason, isl, data, cnt, e0);
+                    if (isl >= 0x40000000u && isl < 0xf7000000u)
+                        M16(isl + 0x22) = 0xffff;   // dirtyIndex: clean (no longer in the dirty list)
+                    ++dropped;
+                    continue;
+                }
+                if (w != i)
+                    M32(list + 4 * w) = isl;
+                ++w;
+            }
+            if (dropped)
+            {
+                M32(owner + 0x44) = w;
+                if (log)
+                {
+                    char b[512];
+                    int n = snprintf(b, sizeof b, "[hook] CDI owner %08x: dropped %u bad of %u (now %u):", owner, dropped,
+                                     count, w);
+                    for (int r = 0; r < nreason && n < 480; ++r)
+                        n += snprintf(b + n, sizeof b - n, " [%s]", reasons[r]);
+                    if (n < (int)sizeof b)
+                        b[n++] = '\n';
+                    fnv_host_log(b);
+                }
+            }
+        }
+    }
+    f_00cb55d0_orig(s);
 }

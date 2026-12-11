@@ -1007,8 +1007,9 @@ Estimates are rough; "measured" means a number exists in this file.
 - Intermittent null-pointer crash in Havok `hkpWorldOperationUtil` (0x00cb3f90 / 0x00cb55fa / 0x00cf8e85) on an AI or
   worker thread during cell changes: seen at a Strip start and in three route runs. **Root cause** (memory-growth
   notes): the island-sort comparator of `cleanupDirtyIslands` dereferences islands that a cell change emptied; a
-  comparator guard only moves the fault (tried, reverted). Fix = serialise cell attach/detach against physics
-  stepping. Less frequent with lower memory pressure.
+  comparator guard only moves the fault (tried, reverted). **Fixed (2026-12-11, `FNV_HAVOK_STRIP`, default on):** a
+  validity filter on `cleanupDirtyIslands` (0x00cb55d0) drops corrupt islands (dangling `entities.data`/`data[0]`) from
+  the dirty list before the sort - 0 crashes / 8 runs with the scene-graph tasklet on, vs 3/4 with the filter off.
 - Inert engine features worth reviving: `Lighting30ShaderProperty` single-pass lighting (see "Dormant-optimization
   scan"); the same lever as the single-pass lighting hook above.
 - **Crash root-caused (2026-12-09):** the fault is `worldOperationUtil_less_hkSimulationIslandPtr` (0x00cb3f90), the
@@ -1018,8 +1019,11 @@ Estimates are rough; "measured" means a number exists in this file.
   fix it:** guarding the comparator (skip / return a consistent order for empty islands) only moves the fault into the
   quicksort (`hkAlgorithm_quickSortRecursive`, 0x00dd7d00) or the cleanup loop, which deref the same island elsewhere -
   the freed/empty island is touched in several places. Tried and reverted (two builds crashed at load/teleport with the
-  guard in). The real fix is serialising cell attach/detach against physics stepping (a bigger change); for now it is
-  an intermittent upstream race, less frequent since ring 32 lowered memory pressure (the r32 route ran 12/12 clean).
+  guard in). **Fixed (2026-12-11):** a validity filter on `cleanupDirtyIslands` (`FNV_HAVOK_STRIP`, default on)
+  validates each dirty island (pointer, `entities.data`, count, `data[0]` must be plausible guest-heap addresses) and
+  drops corrupt ones before the sort, neutralising the comparator/quicksort/merge derefs at once. A serialising mutex on
+  `TES_LockHavokUpdateMT` (`FNV_HAVOK_SERIALISE`) reduced but did not eliminate the crash (scene-graph tasklet workers
+  bypass that lock); the filter is the fix. With it, `bTaskletActorSceneGraphUpdates` can be re-enabled safely.
 
 ## Memory census and asset residency (2026-12-09)
 
