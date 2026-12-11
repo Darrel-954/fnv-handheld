@@ -8,6 +8,7 @@
 #include <unistd.h>
 #endif
 #include <stdlib.h>
+#include <unistd.h>
 #ifndef __EMSCRIPTEN__
 #include <dlfcn.h>
 #endif
