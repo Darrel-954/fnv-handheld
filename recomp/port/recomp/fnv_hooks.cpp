@@ -339,107 +339,171 @@ static bool obj_dump_frame(uint32_t frame);
 void f_00c4f070_orig(FnvCpu& s);
 // ---- parallel culling (FNV_PAR_CULL=<threads>, default 0 = off) ----------------------------------------------------
 // The main culling pass is a serial DFS (NiCullingProcess::Process 0x00c4f070 -> scene->Cull -> BSCullingProcess::Process
-// per object) and is ~23% of the game thread on the Strip. With FNV_PAR_CULL=n the scene root's children are split into
-// n contiguous chunks; the calling thread culls chunk 0 and n-1 worker threads cull the rest. Each runs the engine's own
-// recursion (f_00c4f070_orig, one call per child) on a CLONED culler -- BSCullingProcess is 0x160 bytes, and the clone's
-// visible set at +0x08 points at a per-thread NiVisibleArray { NiGeometry** data; uint count; } -- so no appends and no
-// culler state is shared. Chunks are contiguous, so merging the per-thread lists in chunk order reproduces the serial
-// DFS order exactly. Only the main pass, and only when the culler appends straight to the visible set (m_bUseVirtualAppend
-// at +0x04 clear; with a virtual append the accumulator is shared and we stay serial). The port's occlusion /
-// draw-distance / screen-cull hooks apply to the clones too (parcul::is_clone).
+// per object) and is ~23% of the game thread on the Strip. With FNV_PAR_CULL=n a persistent pool of n-1 worker threads
+// plus the calling thread cull the scene root's children by dynamic work-stealing (one shared atomic child counter),
+// each running the engine's own recursion (f_00c4f070_orig, one call per child) on a CLONED culler -- BSCullingProcess
+// is 0x160 bytes, and the clone's visible set at +0x08 points at a per-thread NiVisibleArray { NiGeometry** data; uint
+// count; } -- so no appends and no culler state is shared. Every processed child records its visible segment (worker id,
+// start, count); the merge copies the segments in child-index order, reproducing the serial DFS order exactly (draw
+// order and therefore rendering unchanged). The workers are created once and reused across frames (a generation counter
+// + condvar wakes them), so there is no per-frame thread spawn/join, and stealing balances uneven subtrees that
+// contiguous chunks leave lopsided. Only the main pass, and only when the culler appends straight to the visible set
+// (m_bUseVirtualAppend at +0x04 clear; with a virtual append the accumulator is shared and we stay serial). The port's
+// occlusion / draw-distance / screen-cull hooks apply to the clones too (parcul::is_clone).
 #include "pal.h"
 namespace parcul
 {
 int nthreads = [] { const char* e = getenv("FNV_PAR_CULL"); return e ? atoi(e) : 0; }();
 uint32_t last = ~0u;
-struct W { uint32_t clone = 0, set = 0, stack = 0, data = 0; uint32_t first = 0, lastk = 0; };
+struct W { uint32_t clone = 0, set = 0, stack = 0, data = 0; FnvCpu s = {}; };
 W wk[8];
-int nwk = 0;
+int nwk = 0;                        // worker threads created (ids 1..nwk); id 0 is the calling thread
 uint32_t g_camera = 0, g_kids = 0, g_n = 0;
+std::atomic<uint32_t> next_child{ 0 };
+std::vector<uint64_t> child_seg;    // [c] = wid | start<<8 | count<<24; written by the thread that steals child c
+pthread_mutex_t mx = PTHREAD_MUTEX_INITIALIZER;
+pthread_cond_t cv = PTHREAD_COND_INITIALIZER, done_cv = PTHREAD_COND_INITIALIZER;
+int done_count = 0;                 // workers that finished this frame (guarded by mx)
+uint32_t generation = 0;            // bumped per frame to wake the pool (guarded by mx)
 bool is_clone(uint32_t ecx)
 {
-    for (int i = 0; i < nwk; ++i) if (wk[i].clone == ecx) return true;
+    for (int i = 1; i <= nwk; ++i) if (wk[i].clone == ecx) return true;
     return false;
 }
-struct WArg { int i; };
-void* wfn(void* p)
+void process_child(int wid, uint32_t c)
 {
-    W& w = wk[((WArg*)p)->i];
-    FnvCpu s = {};
-    s.ecx = w.clone;
-    s.esp = w.stack + 0x20000 - 64;
-    for (uint32_t k = w.first; k < w.lastk && k < g_n; ++k)
+    W& w = wk[wid];
+    uint32_t child = M32(g_kids + 4 * c), before = M32(w.set + 4);
+    if (child)
     {
-        uint32_t child = M32(g_kids + 4 * k);
-        if (!child) continue;
+        FnvCpu& s = w.s;
         M32(s.esp) = 0;
         M32(s.esp + 4) = g_camera;
         M32(s.esp + 8) = child;
         M32(s.esp + 12) = w.set;
         f_00c4f070_orig(s);
     }
-    return 0;
+    uint32_t after = M32(w.set + 4);
+    child_seg[c] = (uint64_t)(uint8_t)wid | ((uint64_t)before << 8) | ((uint64_t)(after - before) << 24);
+}
+struct WArg { int i; };
+WArg wargs[8];
+void* wfn(void* p)
+{
+    int id = ((WArg*)p)->i;
+    uint32_t mygen = 0;
+    for (;;)
+    {
+        pthread_mutex_lock(&mx);
+        while (generation == mygen) pthread_cond_wait(&cv, &mx);
+        pthread_mutex_unlock(&mx);
+        for (;;)
+        {
+            uint32_t c = next_child.fetch_add(1, std::memory_order_relaxed);
+            if (c >= g_n) break;
+            process_child(id, c);
+        }
+        pthread_mutex_lock(&mx);
+        if (++done_count >= nwk) pthread_cond_signal(&done_cv);
+        pthread_mutex_unlock(&mx);
+    }
+}
+bool ensure_pool()
+{
+    static bool done = false;          // only the calling (culling) thread runs this; attempt once, never re-allocate
+    if (done) return nwk > 0;
+    done = true;
+    int goal = nthreads < 8 ? nthreads - 1 : 7;
+    for (int i = 0; i <= goal; ++i)
+    {
+        W& w = wk[i];
+        w.stack = (uint32_t)(uintptr_t)low_alloc(0x20000);
+        w.data = (uint32_t)(uintptr_t)low_alloc(65536 * 4);
+        w.set = (uint32_t)(uintptr_t)low_calloc(64, 1);
+        if (i) w.clone = (uint32_t)(uintptr_t)low_alloc(0x200);
+        if (!w.stack || !w.data || !w.set || (i && !w.clone)) { nwk = 0; return false; }
+    }
+    int created = 0;
+    for (int i = 1; i <= goal; ++i)
+    {
+        wargs[i].i = i;
+        pthread_t t;
+        if (pthread_create(&t, 0, wfn, &wargs[i]) != 0) break;
+        ++created;
+    }
+    nwk = created;
+    return true;
 }
 bool run(uint32_t culler, uint32_t camera, uint32_t scene, uint32_t realSet)
 {
     if (nthreads < 2 || M8(culler + 0x04)) return false;
     uint32_t kids = M32(scene + 0xa0), n = M16(scene + 0xa6);
     if (!kids || n < 2 || !realSet) return false;
-    int N = nthreads < 8 ? nthreads : 8;
-    if (N > (int)n) N = (int)n;
-    uint32_t chunk = (n + N - 1) / N;
+    if (!ensure_pool()) return false;
     g_camera = camera; g_kids = kids; g_n = n;
-    nwk = N;
-    pthread_t tids[8]; WArg args[8]; int spawned = 0;
-    for (int i = 0; i < N; ++i)
+    child_seg.assign(n, 0);
+    for (int i = 1; i <= nwk; ++i)   // clone the culler, reset its visible set, fresh FnvCpu on a scratch stack
     {
         W& w = wk[i];
-        w.first = (uint32_t)i * chunk; w.lastk = w.first + chunk; if (w.lastk > n) w.lastk = n;
-        if (!w.clone)
-        {
-            w.clone = (uint32_t)(uintptr_t)low_alloc(0x200); w.stack = (uint32_t)(uintptr_t)low_alloc(0x20000);
-            w.data = (uint32_t)(uintptr_t)low_alloc(16384 * 4); w.set = (uint32_t)(uintptr_t)low_calloc(64, 1);
-            if (!w.clone || !w.stack || !w.data || !w.set) { nwk = 0; return false; }
-        }
         memcpy((void*)(uintptr_t)w.clone, (void*)(uintptr_t)culler, 0x160);
         M32(w.clone + 0x08) = w.set;
         M32(w.set) = w.data; M32(w.set + 4) = 0;
-        if (i == 0) continue;
-        args[spawned].i = i;
-        if (pthread_create(&tids[spawned], 0, wfn, &args[spawned]) != 0) { nwk = 0; return false; }
-        ++spawned;
+        w.s = FnvCpu{};
+        w.s.ecx = w.clone; w.s.esp = w.stack + 0x20000 - 64;
     }
-    {   // the calling thread culls chunk 0 on its own guest stack
-        W& w = wk[0];
-        if (!w.stack) { w.stack = (uint32_t)(uintptr_t)low_alloc(0x20000); if (!w.stack) { nwk = 0; return false; } }
-        FnvCpu s = {};
-        s.ecx = culler;
-        s.esp = w.stack + 0x20000 - 64;
-        for (uint32_t k = 0; k < w.lastk && k < g_n; ++k)
-        {
-            uint32_t child = M32(g_kids + 4 * k);
-            if (!child) continue;
-            M32(s.esp) = 0;
-            M32(s.esp + 4) = g_camera;
-            M32(s.esp + 8) = child;
-            M32(s.esp + 12) = w.set;
-            f_00c4f070_orig(s);
-        }
-    }
-    for (int j = 0; j < spawned; ++j) pthread_join(tids[j], 0);
-    uint32_t dst = M32(realSet), off = 0;      // merge in chunk order = serial DFS order
-    for (int i = 0; i < N; ++i)
     {
-        uint32_t cnt = M32(wk[i].set + 4);
+        W& w = wk[0];                // the calling thread culls on the original culler and its own scratch stack
+        M32(w.set) = w.data; M32(w.set + 4) = 0;
+        w.s = FnvCpu{};
+        w.s.ecx = culler; w.s.esp = w.stack + 0x20000 - 64;
+    }
+    next_child.store(0, std::memory_order_relaxed);
+    pthread_mutex_lock(&mx);
+    done_count = 0;
+    ++generation;
+    pthread_cond_broadcast(&cv);
+    pthread_mutex_unlock(&mx);
+    for (;;)                         // the calling thread steals too
+    {
+        uint32_t c = next_child.fetch_add(1, std::memory_order_relaxed);
+        if (c >= n) break;
+        process_child(0, c);
+    }
+    pthread_mutex_lock(&mx);
+    while (done_count < nwk) pthread_cond_wait(&done_cv, &mx);
+    pthread_mutex_unlock(&mx);
+    uint32_t dst = M32(realSet), off = 0;   // merge in child-index order = serial DFS order
+    for (uint32_t c = 0; c < n && off < 65535; ++c)
+    {
+        uint64_t seg = child_seg[c];
+        int wid = (int)(seg & 0xff);
+        uint32_t start = (uint32_t)((seg >> 8) & 0xffff), cnt = (uint32_t)((seg >> 24) & 0xffff);
+        uint32_t src = wk[wid].data;
         if (off + cnt > 65535) cnt = 65535 - off;
-        uint32_t src = M32(wk[i].set);
-        for (uint32_t j = 0; j < cnt; ++j) M32(dst + 4 * (off + j)) = M32(src + 4 * j);
+        for (uint32_t j = 0; j < cnt; ++j) M32(dst + 4 * (off + j)) = M32(src + 4 * (start + j));
         off += cnt;
     }
     M32(realSet + 4) = off;
     return true;
 }
 }  // namespace parcul
+
+// ---- scene-graph sizing diagnostic (FNV_SCENE_STATS=1): objects per top-level scene-root child on the main pass ----
+// Precombine sizing for per-cell static merging: how many objects each scene-root child (subcell) contributes to the
+// culling pass -- the per-object cost (culling + batching + draws) that merging a subcell's static meshes removes.
+static bool g_sc_on = getenv("FNV_SCENE_STATS") != nullptr;
+static uint32_t g_sc_cur = ~0u;
+static uint64_t g_sc_per[256];
+static uint32_t g_sc_nkids = 0;
+static void g_sc_reset(uint32_t n) { g_sc_nkids = n < 256 ? n : 256; memset(g_sc_per, 0, sizeof g_sc_per); }
+static void g_sc_dump(uint32_t frame)
+{
+    char b[600];
+    int k = snprintf(b, sizeof b, "[scene] frame %u: %u root children, objects per child:", frame, g_sc_nkids);
+    for (uint32_t i = 0; i < g_sc_nkids && k < (int)sizeof b - 24; ++i) k += snprintf(b + k, sizeof b - k, " %llu", (unsigned long long)g_sc_per[i]);
+    fnv_host_log(b);
+}
+
 void f_00c4f070(FnvCpu& s)
 {
     static const bool gclog = getenv("FNV_TEMPFX_LOG") != nullptr;
@@ -538,7 +602,27 @@ void f_00c4f070(FnvCpu& s)
     bool par = camera0 && camera0 == mcam0 && parcul::last != g_present_count &&
                parcul::run(s.ecx, camera0, M32(s.esp + 8), M32(s.esp + 12));
     if (par) parcul::last = g_present_count;
-    if (!par) f_00c4f070_orig(s);
+    if (!par)
+    {
+        if (g_sc_on && camera0 && camera0 == mcam0)
+        {   // sizing diagnostic: cull each root child in order (same visible order as serial), tagging objects to it
+            uint32_t scene = M32(s.esp + 8), kids = M32(scene + 0xa0), n = M16(scene + 0xa6);
+            g_sc_reset(n);
+            g_sc_cur = ~0u;
+            for (uint32_t i = 0; i < n; ++i)
+            {
+                uint32_t child = M32(kids + 4 * i);
+                if (!child) continue;
+                g_sc_cur = i;
+                M32(s.esp + 8) = child;
+                f_00c4f070_orig(s);
+                g_sc_cur = ~0u;
+            }
+            M32(s.esp + 8) = scene;
+            if (g_present_count % 300 == 0) g_sc_dump(g_present_count);
+        }
+        else f_00c4f070_orig(s);
+    }
     if (dmain) drawdist::proc = 0;
     if (main) occ::proc = 0;
     if (dumping) occ::dump_proc = 0;
@@ -559,6 +643,7 @@ static bool obj_dump_frame(uint32_t frame)
 void f_00c4ee90_orig(FnvCpu& s);
 void f_00c4ee90(FnvCpu& s)
 {
+    if (g_sc_on && g_sc_cur != ~0u && g_sc_cur < 256) ++g_sc_per[g_sc_cur];
     if (s.ecx == occ::dump_proc)
     {
         uint32_t o = M32(s.esp + 4);
