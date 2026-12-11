@@ -219,6 +219,7 @@ void open_pad()
             "back:b8,guide:b10,start:b9,dpleft:b15,dpdown:b14,dpright:b16,dpup:b13,leftshoulder:b4,lefttrigger:b6,"
             "rightshoulder:b5,righttrigger:b7,leftstick:b11,rightstick:b12,leftx:a0,lefty:a1,rightx:a2,righty:a3,");
     }
+    struct ProbeDone { ~ProbeDone() { g_pad_probe = 2; } } probe_done;
     if (g_pad || (getenv("FNV_PAD") && !atoi(getenv("FNV_PAD")))) return;   // FNV_PAD=0: no controller
     for (int i = 0; i < SDL_NumJoysticks(); ++i)
         if (SDL_IsGameController(i) && (g_pad = SDL_GameControllerOpen(i)))
@@ -227,6 +228,9 @@ void open_pad()
             SDL_GameControllerRumble(g_pad, 0, 0, 0);
             g_pal_gamepad_rumble = rumble ? pad_rumble : nullptr;   // null: XInputSetState reports no vibration support
             glog("[pad] %s (joystick %d), rumble %s\n", SDL_GameControllerName(g_pad), i, rumble ? "on" : "off");
+            fnv_gamepad(1, 0, 0, 0);   // report it now, not at the first present: the game decides at start-up whether a
+                                       // pad exists (the Pip-Boy's X Drop / Y Repair prompts need it), like a PC pad
+                                       // switched on after launch
             return;
         }
 }
@@ -354,6 +358,7 @@ void update_overlay(Gles* gl, Vk* vk)
 
 void renderer_thread(void*)
 {
+    if (!(getenv("FNV_PAD") && !atoi(getenv("FNV_PAD")))) g_pad_probe = 1;   // XInputGetState waits for open_pad
     if (!open_window())
     {
         glog("[gfx] no window: dropping draws\n");

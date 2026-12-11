@@ -479,7 +479,19 @@ void x_XInputGetState(FnvCpu& s)
 {
     if (A(0) == 0)
     {
+        static bool logged;
+        if (!logged)
+        {
+            // the game decides at start-up whether a pad exists: give the host's probe (renderer thread) time to finish
+            for (int i = 0; i < 300 && g_pad_probe.load() == 1; ++i) usleep(10000);
+        }
         std::lock_guard<std::mutex> lock(g_gamepad_mutex);
+        if (!logged)
+        {
+            logged = true;
+            fnv_host_log(g_gamepad_connected ? "[pad] first XInputGetState: connected\n"
+                                             : "[pad] first XInputGetState: not connected yet\n");
+        }
         if (g_gamepad_connected)
         {
             const uint32_t state = A(1);
@@ -807,6 +819,7 @@ const PalEntry kUser[] = {
 } // namespace
 
 void (*g_pal_gamepad_rumble)(uint32_t left, uint32_t right);
+std::atomic<int> g_pad_probe;
 std::atomic<uint32_t> g_pad_script_buttons;
 #ifdef __EMSCRIPTEN__
 extern "C" EMSCRIPTEN_KEEPALIVE
