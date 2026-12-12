@@ -1,4 +1,4 @@
-# Fallout: New Vegas on the RG35XX Pro (and other H700 handhelds)
+# Fallout: New Vegas on ARM Linux handhelds (RG35XX Pro / H700 and R36S clones)
 
 **This port was vibecoded: it was written with AI assistance, mainly by Claude (Anthropic), with some secondary work
 by Qwen 4 A3B.**
@@ -18,6 +18,9 @@ into a folder you copy to the SD card. Everything it generates stays on your mac
 | Frame rate (Mali blob) | 20-30 fps outdoors at 640x480 with the built-in low preset, ~24 in busy interiors, ~29 on the Strip |
 | Content | Base game and all DLC (Dead Money, Honest Hearts, Old World Blues, Lonesome Road, Gun Runners' Arsenal, Courier's Stash), sound, voices, music, radio, controller with rumble |
 | Missing | Video playback (Bink intro videos are skipped). Mods are untested (plugins only, no script extenders). |
+
+**R36S clones** (Rockchip RK3326, ArkOS) are also supported; their install path is separate — see the **R36S clones**
+section below.
 
 ## Use the Mali blob driver for playable frame rates
 
@@ -161,7 +164,8 @@ To update the port later: back up `roms/ports/fnv/docs/` (your settings and save
 - **Settings > Display** has options added by the port:
   - **Image Space**: post-processing; "menus only" by default.
   - **Interior Lighting**: Fast or Full. Fast caps the lights per object and gives +40% in lit interiors.
-  - **Draw Distance**: Full, Far, Medium or Near.
+  - **Draw Distance**: Full, Far, Medium, Near or Very Near. Very Near (5000 units) culls the most geometry and is the
+    biggest frame-rate win on the weakest GPUs.
   - **FPS Cap**: 20, 30 or 60.
   - **FPS Counter**: on or off.
   - **Resolution**: 640x480, 480x360 (default), 400x300 or 320x240. The game renders at this size and scales it to the
@@ -176,6 +180,51 @@ To update the port later: back up `roms/ports/fnv/docs/` (your settings and save
 
 The game is tight on a 1 GB device: ROCKNIX's zram swap must stay enabled. The port starts the game's own memory
 cleanup at 700 MB and stops EmulationStation while you play (it restarts when you quit).
+
+## R36S clones (RK3326 / ArkOS)
+
+The port also runs on **R36S-style clones**: Rockchip **RK3326** (4x Cortex-A53), **Mali-G31 MP2** on the same Arm blob
+driver as the RG35XX Pro, 1 GB RAM, running **ArkOS** (or a derivative) with EmulationStation on a DRM/KMS console —
+there is no X or Wayland server. This install path is separate from the ROCKNIX flow above and never touches it.
+
+Two things make the clone different:
+
+- **glibc.** ArkOS ships glibc 2.30, but the port's binary is built against the Arm toolchain's glibc 2.42. These
+  clones carry a compatible runtime under `/opt/glibc-2.42/64`, so the installer builds a variant linked against it and
+  launches with its libraries first — the whole glibc family (libc, libm, libpthread, ...) must stay 2.42-consistent.
+- **Display and front end.** The console display means SDL uses the `kmsdrm` video driver, and EmulationStation
+  (`emulationstation.service`) holds the DRM master, so it is stopped around the run and the game runs in its own
+  systemd user unit.
+
+### Installing on a clone
+
+1. **Build as usual** with `./build.sh`. This lifts the game and assembles `output/fnv/`; the clone reuses that game
+   data (it is device-independent) but gets its own binary.
+2. **Run the clone installer.** It builds the glibc-2.42 variant, stages the folder, writes the ArkOS launcher and
+   deploys over ssh:
+
+   ```sh
+   scripts/install-r36s.sh -d ark@<clone-ip>
+   ```
+
+   It auto-detects where to install (`/roms2/ports/fnv` if a second card is present, else `/roms/ports/fnv`). Useful
+   options: `--no-deploy` (stage into `output-r36s/` only), `--src <folder>` (game data to reuse), `--binary <file>`
+   (use a prebuilt binary), `-h` for the full list. The clone's ssh user is typically `ark` and has passwordless sudo.
+
+### What the generated launcher handles
+
+The installer writes `fnv/play.sh` and the ports entry, which set up what the clone needs:
+
+- `SDL_VIDEODRIVER=kmsdrm` — DRM/KMS console video (no Wayland on ArkOS).
+- `LD_LIBRARY_PATH=/opt/glibc-2.42/64/lib` — run the whole glibc family from the device's 2.42 runtime.
+- `SDL_GAMECONTROLLERCONFIG_FILE` — points at ArkOS's PortMaster game-controller database so the "GO-Super Gamepad"
+  maps correctly (A/B and Start/Select). Without it the pad comes up with swapped buttons.
+- The ports entry runs the game with `systemd-run --user` in its own unit, because EmulationStation is stopped around
+  the run and would otherwise take a plain child process down with it.
+- Graphics default to **GLES** here: the blob's Vulkan ICD is not reachable under the `/opt` glibc loader unless you
+  add the system multiarch directories to `LD_LIBRARY_PATH`. Set `FNV_GFX_API=vulkan` if you do.
+
+Quit from the game menu, or hold the guide/menu button for 2 seconds. EmulationStation restarts when the game exits.
 
 ## Troubleshooting
 

@@ -6,7 +6,8 @@
 > folder was a submodule (branch `rg35xx` of fnv-web-recomp) during development; here it is a plain folder.
 > To build, follow README.md (`build.sh`, or `build.bat` on Windows); the "Rebuilding from scratch" commands below are what that script runs.
 
-Fallout: New Vegas (the user's own Steam copy) running natively on an **Anbernic RG35XX Pro**. It uses the static
+Fallout: New Vegas (the user's own Steam copy) running natively on an **Anbernic RG35XX Pro** and on R36S-style
+clones. It uses the static
 recompilation from [SgtMetz/fnv-web-recomp](https://github.com/SgtMetz/fnv-web-recomp), which is built on
 [momusdigital/fnv_decomp](https://github.com/momusdigital/fnv_decomp). The goal is to see how far it can be pushed;
 "potato" quality is expected.
@@ -24,6 +25,81 @@ zram. Now the port triggers the game's own dormant memory-reclaim GC (`FNV_MEM_G
 command ring: swap held at <=112 MB on the travel route (was 200+). Open stability issue: an intermittent Havok
 island-sort race on cell changes ("Stability items"). Remaining options: "Optimization options
 left" below. History reads top to bottom; later sections supersede earlier numbers.
+
+## R36S clone (RK3326 / ArkOS) support and 2026-12-12 work
+
+The port now also runs on an **R36S clone**: ArkOS (Ubuntu 19.10 base, kernel 5.10-arkos4clone), Rockchip **RK3326**
+(4x Cortex-A53), **Mali-G31 MP2** on the same blob driver as the RG35XX Pro (`libmali-bifrost-g31-rxp0-gbm`, release
+`g29p1-12eac0 / rk_so_ver 5`), 977 MB RAM + 1 GB zram, a **DRM/KMS console** display (EmulationStation runs on tty1 via
+`/usr/bin/emulationstation/emulationstation.sh`; there is no X or Wayland server). Two card slots: `/roms` (mmcblk0,
+system + roms) and an optional faster `/roms2` (mmcblk1, 239 GB exFAT) -- the game was installed under
+`/roms2/ports/fnv`. ssh is `ark@<device>`; **`ark` has passwordless sudo** and is in the `video`/`input` groups (can open
+`/dev/dri/card0`, but *not* `renderD128` -- it is not in the `render` group). The RG35XX Pro/H700 ssh is a **root login
+with no `sudo` installed** -- never use `sudo` there.
+
+**The glibc blocker and its fix (the big one).** The clone's system glibc is **2.30**, but the binary is built against
+the Arm toolchain's glibc **2.42** and carries `GLIBC_2.32`-`2.38` version requirements, so it would not load. The
+device already ships a complete **`/opt/glibc-2.42/64`** runtime (loader, libc, libm, libpthread, libdl, librt,
+libresolv, libstdc++). Fix: build a separate variant linked against it --
+`FNV_LDFLAGS="-Wl,--dynamic-linker=/opt/glibc-2.42/64/lib/ld-linux-aarch64.so.1 -Wl,-rpath,/opt/glibc-2.42/64/lib"`
+(variant `a64r36s`; the H700 variant `a64h700` is the same objects relinked with the normal system-glibc linker). Then
+launch with **`LD_LIBRARY_PATH=/opt/glibc-2.42/64/lib`** so the whole glibc *family* (libc/libm/libpthread/...) stays
+2.42-consistent -- `RUNPATH` alone only covers the binary's direct libc/libm, and a system lib's transitive
+`libpthread` would otherwise pull the 2.30 copy and fault (`__libc_pthread_init@GLIBC_PRIVATE`). **Order matters:** put
+`/opt/glibc-2.42/64/lib` *first*, then the multiarch dirs, or the binary grabs the system 2.30 libc and fails.
+
+**Device-specific launch quirks on the clone (all of these bit us):**
+- **Video driver:** DRM/KMS console, so `SDL_VIDEODRIVER=kmsdrm` (the front end only forces `wayland` when
+  `WAYLAND_DISPLAY` is set -- host_linux_gfx.cpp:124 -- so on ArkOS SDL auto-detects the console driver, same stack
+  EmulationStation uses). No Wayland.
+- **EmulationStation holds the DRM master:** ES (on tty1) owns `/dev/dri/card0`, and `emulationstation.service` has
+  `KillMode=control-group`, so stopping it kills its whole cgroup. The game must therefore run in a *separate* unit to
+  survive ES being stopped: the ports entry uses **`systemd-run --user --unit=fnv-play`** (a user unit, no root), *not*
+  `systemd-run --unit=` (a system transient unit), which fails for `ark` with "Interactive authentication required".
+  A plain `setsid` child would also be killed with ES's cgroup. Stop ES around the run (`sudo systemctl stop
+  emulationstation.service`), restart it after.
+- **Controller mapping:** the pad is a **"GO-Super Gamepad"** (odroidgo3 joypad, usb `484b:1100`, `/dev/input/js0`). Its
+  mapping lives in ArkOS's PortMaster database (`/opt/system/Tools/PortMaster/gamecontrollerdb.txt`, plus `knulli/` and
+  `batocera/` variants), *not* in the binary's built-in H700 fallback. Set **`SDL_GAMECONTROLLERCONFIG_FILE`** to that
+  file (the front end's `open_pad()` already honours it) or A/B come up swapped and Start/Select are dead. The clone's
+  `docs/` is a fresh assembly with no saved display prefs, so graphics fall back to the low preset; the H700's `docs/`
+  carries the user's saved prefs (notably higher `fLODFadeOutMult*`), which is why an unmatched A/B confounded draws.
+- **Vulkan ICD path:** the `/opt` glibc-2.42 loader does **not** search the multiarch dir, so it cannot find
+  `libMaliVulkan.so.1` (in `/usr/lib/aarch64-linux-gnu`) and Vulkan init fails -> the port falls back to GLES. Adding the
+  multiarch dirs to `LD_LIBRARY_PATH` (after `/opt`) makes the ICD reachable and Vulkan works; `FNV_GFX_API=gles` forces
+  GLES. PPSSPP (system glibc + system loader) confirmed the blob's Vulkan is healthy on this GPU ("Found working Vulkan
+  API!", Mali-G31, api 1.3.303).
+- **Installer:** `scripts/install-r36s.sh` builds `a64r36s`, stages data from a `build.sh` output (`--src`), writes the
+  ArkOS launcher, and deploys over ssh; it auto-detects `/roms2` vs `/roms`. It is fully separate from the RG35XX flow
+  (`build.sh` + `scripts/device/play.sh`) and never touches it.
+
+**ASTC / AFBC (checked on both devices via a headless Vulkan probe, `dlopen`s libvulkan + queries physical-device
+features):** both Mali-G31 blobs report **`textureCompressionASTC_LDR = YES`** (and the GLES extensions
+`GL_KHR_texture_compression_astc_ldr/hdr/sliced_3d`) and `textureCompressionETC2 = YES`, `textureCompressionBC = no`.
+So ASTC is available on *both* devices, but the port uses the **ETC2** pack (`textures.etc2pack`) and does not use ASTC
+-- re-encoding as ASTC + adding ASTC upload formats is a possible future quality/size win, not done. **AFBC** is the
+real differentiator: GPU reg `AFBC_FEATURES` (0x04C) reads **H700 = 0x00010001 (no AFBC hardware)** vs **RK3326/clone =
+0x00000000 (AFBC present)**; that is why the blob is binary-patched to disable AFBC on the H700. kbase does not expose
+that reg to userspace.
+
+**Performance (clone, Vulkan, diagnosed live):** at the porch and on the Strip the bottleneck is the **main game thread
+(CPU-side frame production)**, not the GPU or memory -- the renderer sits ~60-90% idle "waiting for the game", GPU
+utilization is ~69-79% (headroom), `vmstat` si/so ~ 0 (no zram thrash), and per-thread CPU shows `Main` pegged at about
+one core with `gfx` (renderer) second. `perf` is not installed on the clone, so no function-level profile there.
+
+**Very Near draw distance + fair A/B (2026-12-12):** added a 5th Display value, **Very Near = 5000 units** (half of
+Near), extending `add_display_option` past its 4-value limit (`v4`/`l4`/`args[12]`/`n=5`; the game's variadic option
+ctor 0x007d6350 accepts five -- it registered cleanly on both, no crash). Fair A/B at the porch (headless `FNV_BENCH=20`,
+both devices at matched minimum settings via `FNV_INI_EXTRA` forcing kLowPreset + iSize 320x240, ES stopped on both):
+Very Near culls ~**3.2x** more objects (545 -> ~1727 of ~3030-3240 tested) and cuts draws/prims hard; fps rises on both
+-- **clone 21.14 -> 24.33 (+15%)**, **H700 34.18 -> 40.21 (+18%)**. At matched settings the scene loads are comparable,
+and the **H700 is ~62-65% faster than the clone** at the porch (Near 34.18 vs 21.14; Very Near 40.21 vs 24.33).
+
+**Deployment (2026-12-12):** the Very Near binaries are deployed as `fnv_a64gfx` on both devices (clone `/roms2/ports/fnv`,
+H700 `/storage/roms/ports/fnv`), each previous binary backed up as `fnv_a64gfx.pre-vn`. The H700's `.pre-vn` is the BOLT
++ PGO shipping build; the deployed H700 Very Near binary is plain `-O3`, so it gains the option but loses ~3-6%
+(BOLT/PGO) versus that backup -- PGO/BOLT can be redone for parity. Both deployed binaries were smoke-tested headless:
+the 5-value Draw Distance option registers and frames present, no crash.
 
 ## Rules
 
@@ -53,6 +129,7 @@ left" below. History reads top to bottom; later sections supersede earlier numbe
 | --- | --- | --- |
 | Build PC | local | Arch, 16 threads, clang 23, mingw-w64, Wine. |
 | Device | `root@<device>` | RG35XX Pro: Allwinner H700, 4x Cortex-A53 at 1.42 GHz max, 975 MB RAM + 1 GB zram swap, Mali-G31 (blob driver, GLES 3.2; Vulkan blob 64-bit only), 640x480. ROCKNIX (64-bit kernel 7.2, 64-bit userland plus 32-bit libraries in `/usr/lib32`), Sway + EmulationStation. `perf` with A53 counters is available. The port is in `/storage/roms/ports/fnv` (exFAT: case-insensitive, about 46 GB free). |
+| Device (R36S clone) | `ark@<device>` | R36S-style clone: Rockchip RK3326, 4x Cortex-A53, Mali-G31 MP2 (blob), 977 MB RAM + 1 GB zram, DRM/KMS console (EmulationStation on tty1, no X/Wayland). ArkOS (Ubuntu 19.10 base); `ark` has passwordless sudo, is in video/input (not render). System glibc 2.30 vs the binary's 2.42 -> run against `/opt/glibc-2.42/64`. Game in `/roms2/ports/fnv` (or `/roms/ports/fnv`). See "R36S clone" above. |
 | Bench PC | `<user>@<bench-pc>` | Ryzen 5 1600X, Ubuntu 26.04, no sudo, no 32-bit userland (so i686 builds link `-static`). Holds the device's data set in `~/fnv-bench`. Slower than the build PC, so CPU wins show more clearly. |
 
 ## Layout (`<repo>`)
