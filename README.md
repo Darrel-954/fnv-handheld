@@ -231,8 +231,9 @@ The launcher (`fnv/play.sh` and the ports entry) reads the ArkOS profile (`fnv/t
   maps correctly (A/B and Start/Select). Without it the pad comes up with swapped buttons.
 - The ports entry runs the game with `systemd-run --user` in its own unit, because EmulationStation is stopped around
   the run and would otherwise take a plain child process down with it.
-- Graphics default to **GLES**. For Vulkan, set `FNV_GFX_API=vulkan`: the launcher then also adds the system's
-  multiarch folders (where the blob's Vulkan driver is) after the `/opt` glibc.
+- Graphics default to **Vulkan** here, with the system's multiarch folders (where the blob's Vulkan driver is) added
+  after the `/opt` glibc. On the clone it is 3-32% faster than GLES (the RK3326's CPU pays more per GLES draw). Set
+  `FNV_GFX_API=gles` to use GLES.
 
 Quit from the game menu, or hold the guide/menu button for 2 seconds. EmulationStation restarts when the game exits.
 
