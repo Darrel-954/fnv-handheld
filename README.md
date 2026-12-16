@@ -19,8 +19,8 @@ into a folder you copy to the SD card. Everything it generates stays on your mac
 | Content | Base game and all DLC (Dead Money, Honest Hearts, Old World Blues, Lonesome Road, Gun Runners' Arsenal, Courier's Stash), sound, voices, music, radio, controller with rumble |
 | Missing | Video playback (Bink intro videos are skipped). Mods are untested (plugins only, no script extenders). |
 
-**R36S clones** (Rockchip RK3326, ArkOS) are also supported; their install path is separate — see the **R36S clones**
-section below.
+**R36S clones** (Rockchip RK3326, ArkOS) are also supported, with the same build script: it asks which device and
+distribution you have (see **R36S clones** below).
 
 ## Use the Mali blob driver for playable frame rates
 
@@ -66,9 +66,10 @@ The port is installed like other PortMaster-style ports, except that you build i
 of the game. Nothing is downloaded to or installed on the device automatically.
 
 1. **Build on your PC.** Run `./build.sh` (Linux) or `build.bat` (Windows, see [WINDOWS.md](WINDOWS.md)). It asks
-   where your Steam copy of Fallout: New Vegas is installed and writes the finished files to `output/`.
+   which device and distribution you have, then where your Steam copy of Fallout: New Vegas is installed, and writes
+   the finished files to `output/`.
 2. **Copy to the SD card yourself.** Put `output/Fallout New Vegas.sh` and `output/fnv/` into the `roms/ports` folder
-   of the device's games partition.
+   of the device's games partition (or let `build.sh --deploy` copy them over ssh).
 3. **Play.** Start Fallout New Vegas from the Ports menu.
 
 Why the PC does the work: the game's x86 code has to be recompiled for ARM, which needs a compiler and several GB of
@@ -107,7 +108,15 @@ cd fnv-handheld
 It looks for the game in your Steam libraries and asks you to confirm, or to type the folder (in Steam: right-click
 the game > Manage > Browse local files). You can also pass the folder: `./build.sh "/path/to/Fallout New Vegas"`.
 
-It takes 30-90 minutes. A rerun skips the steps that are already done. The steps:
+It first asks which device the files are for, and which distribution (operating system) runs on it. To answer
+without the menu, pass them: `./build.sh --device rg35xxpro --distro rocknix`; `./build.sh --list` shows every
+supported pair. Each pair is one small profile in [setup/targets/](setup/targets/README.md) (how the game is started,
+the display, the controller database, the glibc); a distribution that is not listed yet can be added by copying the
+closest profile.
+
+It takes 30-90 minutes. A rerun skips the steps that are already done. The game data is the same for every device:
+building for another device or distribution later only rebuilds the binary and rewrites the launcher in `output/`.
+The steps:
 
 1. Downloads the tools listed above.
 2. Copies `FalloutNV.exe` into `game/` and removes the Steam DRM wrapper from the copy with Steamless. Your Steam
@@ -118,9 +127,11 @@ It takes 30-90 minutes. A rerun skips the steps that are already done. The steps
    of RAM.
 5. Writes `output/`:
    - `output/Fallout New Vegas.sh`: the entry in the Ports menu.
-   - `output/fnv/`: the game folder: the binary, your game data, the texture pack and the launcher script (8.5 GB).
+   - `output/fnv/`: the game folder: the binary, your game data, the texture pack, the launcher script and
+     `target.conf` (the chosen profile, read by the launcher) (8.5 GB).
 
-Options: a second argument sets another output folder; `FNV_JOBS=4 ./build.sh` limits the compile jobs;
+Options: a second argument sets another output folder; `--deploy USER@HOST` copies the result to the device over ssh
+instead of by hand (into the profile's ports folder; it never overwrites `fnv/docs/`, your settings and saves); `FNV_JOBS=4 ./build.sh` limits the compile jobs;
 `FNV_SKIP_DATA=1` builds only the binary.
 
 The binary is built with profile-guided optimisation from `profiles/a64gfx.proftext`: how often each function and
@@ -198,31 +209,30 @@ Two things make the clone different:
 
 ### Installing on a clone
 
-1. **Build as usual** with `./build.sh`. This lifts the game and assembles `output/fnv/`; the clone reuses that game
-   data (it is device-independent) but gets its own binary.
-2. **Run the clone installer.** It builds the glibc-2.42 variant, stages the folder, writes the ArkOS launcher and
-   deploys over ssh:
+Run `./build.sh` as above and choose **R36S clone** and **ArkOS** (or `./build.sh --device r36s --distro arkos`). It
+builds the binary linked against the clone's glibc 2.42 runtime and writes the ArkOS launcher. Copy `output/` to
+`roms/ports` (`roms2/ports` on a second card) as above, or copy it over ssh:
 
-   ```sh
-   scripts/install-r36s.sh -d ark@<clone-ip>
-   ```
+```sh
+./build.sh --device r36s --distro arkos --deploy ark@<clone-ip>
+```
 
-   It auto-detects where to install (`/roms2/ports/fnv` if a second card is present, else `/roms/ports/fnv`). Useful
-   options: `--no-deploy` (stage into `output-r36s/` only), `--src <folder>` (game data to reuse), `--binary <file>`
-   (use a prebuilt binary), `-h` for the full list. The clone's ssh user is typically `ark` and has passwordless sudo.
+which uses `/roms2/ports` if a second card is present, else `/roms/ports`. The clone's ssh user is typically `ark`.
 
 ### What the generated launcher handles
 
-The installer writes `fnv/play.sh` and the ports entry, which set up what the clone needs:
+The launcher (`fnv/play.sh` and the ports entry) reads the ArkOS profile (`fnv/target.conf`, a copy of
+`setup/targets/r36s-arkos.sh`), which sets up what the clone needs:
 
 - `SDL_VIDEODRIVER=kmsdrm` — DRM/KMS console video (no Wayland on ArkOS).
-- `LD_LIBRARY_PATH=/opt/glibc-2.42/64/lib` — run the whole glibc family from the device's 2.42 runtime.
+- `LD_LIBRARY_PATH=/opt/glibc-2.42/64/lib` for the game only — run the whole glibc family from the device's 2.42
+  runtime (the system's own programs keep the system glibc).
 - `SDL_GAMECONTROLLERCONFIG_FILE` — points at ArkOS's PortMaster game-controller database so the "GO-Super Gamepad"
   maps correctly (A/B and Start/Select). Without it the pad comes up with swapped buttons.
 - The ports entry runs the game with `systemd-run --user` in its own unit, because EmulationStation is stopped around
   the run and would otherwise take a plain child process down with it.
-- Graphics default to **GLES** here: the blob's Vulkan ICD is not reachable under the `/opt` glibc loader unless you
-  add the system multiarch directories to `LD_LIBRARY_PATH`. Set `FNV_GFX_API=vulkan` if you do.
+- Graphics default to **GLES**. For Vulkan, set `FNV_GFX_API=vulkan`: the launcher then also adds the system's
+  multiarch folders (where the blob's Vulkan driver is) after the `/opt` glibc.
 
 Quit from the game menu, or hold the guide/menu button for 2 seconds. EmulationStation restarts when the game exits.
 

@@ -69,9 +69,14 @@ launch with **`LD_LIBRARY_PATH=/opt/glibc-2.42/64/lib`** so the whole glibc *fam
   multiarch dirs to `LD_LIBRARY_PATH` (after `/opt`) makes the ICD reachable and Vulkan works; `FNV_GFX_API=gles` forces
   GLES. PPSSPP (system glibc + system loader) confirmed the blob's Vulkan is healthy on this GPU ("Found working Vulkan
   API!", Mali-G31, api 1.3.303).
-- **Installer:** `scripts/install-r36s.sh` builds `a64r36s`, stages data from a `build.sh` output (`--src`), writes the
-  ArkOS launcher, and deploys over ssh; it auto-detects `/roms2` vs `/roms`. It is fully separate from the RG35XX flow
-  (`build.sh` + `scripts/device/play.sh`) and never touches it.
+- **Installer (unified 2026-12-16):** `build.sh` asks for the device, then the distribution (`--device`/`--distro`,
+  `--list`); each pair is a profile `setup/targets/<device>-<distro>.sh` (`T_*` variables, documented in
+  `setup/targets/README.md`): glibc to link against (non-empty `T_GLIBC` -> variant `a64gfx_<cksum>` with
+  --dynamic-linker + rpath), frontend stop/start, detach command, SDL video env, default API, Vulkan library folders,
+  pad databases, ports folders. The profile is copied to `fnv/target.conf`; the generic `scripts/device/play.sh` and
+  ports entry read it on the device. `LD_LIBRARY_PATH` is set on the game command only (the /opt glibc breaks system
+  programs: env/grep fail with GLIBC_2.35 not found). `--deploy USER@HOST` copies over ssh (docs/ never overwritten).
+  Replaces `scripts/install-r36s.sh`. Launcher dry-run verified on both devices (2026-12-16).
 
 **ASTC / AFBC (checked on both devices via a headless Vulkan probe, `dlopen`s libvulkan + queries physical-device
 features):** both Mali-G31 blobs report **`textureCompressionASTC_LDR = YES`** (and the GLES extensions

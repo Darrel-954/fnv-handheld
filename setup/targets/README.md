@@ -1,0 +1,22 @@
+# Target profiles
+
+One file per device and distribution: `<device>-<distro>.sh`. `build.sh` lists the devices, then the distributions
+that have a profile for the chosen device. To support another distribution (or device), copy the closest profile, give
+it a new name and adjust the values below; nothing else in the repository needs to change.
+
+The file is read twice: by `build.sh` on the PC (to build the binary and to install), and on the device, where it is
+copied as `fnv/target.conf` and read by `fnv/play.sh` and the ports entry `Fallout New Vegas.sh`. Use plain sh
+assignments only (no bash features, no commands run at load time).
+
+| Variable | Meaning |
+| --- | --- |
+| `T_DEVICE_NAME`, `T_DISTRO_NAME` | Names shown in the menu. |
+| `T_GLIBC` | Empty if the distribution's glibc is 2.42 or newer. Otherwise the folder of a newer glibc on the device (its `ld-linux-aarch64.so.1` and libraries): the binary is linked against it and runs with it first in `LD_LIBRARY_PATH`. Profiles with different values get separate builds. |
+| `T_PORTS_DIRS` | Ports folders on the device, tried in order by `--deploy` (the first that exists is used). |
+| `T_FRONTEND_STOP`, `T_FRONTEND_START` | Commands that stop the frontend before the game and start it afterwards (it holds RAM, and on a console display the screen). Empty: leave it running. |
+| `T_DETACH` | Command prefix that runs `play.sh` away from the frontend (so stopping the frontend does not stop the game), such as `systemd-run --unit=fnv-play --collect`. Empty: the ports entry runs `play.sh` directly. |
+| `T_DETACH_RESET` | Run before `T_DETACH` (clears a failed unit of the same name). Optional. |
+| `T_VIDEO_ENV` | Environment for SDL's display: `SDL_VIDEODRIVER=wayland` with the compositor's `XDG_RUNTIME_DIR`/`WAYLAND_DISPLAY`, or `SDL_VIDEODRIVER=kmsdrm` on a console. Expanded on the device, so `$(id -u)` works. |
+| `T_GFX_API` | Default renderer: `gles` or `vulkan` (`FNV_GFX_API` set by the user wins). |
+| `T_VK_LIBPATH` | Extra library folders added after `T_GLIBC` when the renderer is Vulkan (where the Vulkan driver lives). |
+| `T_PAD_DBS` | SDL game-controller databases tried in order; the first that exists is used. Empty: the built-in mapping. |

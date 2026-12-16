@@ -1,16 +1,30 @@
 #!/bin/sh
-# Runs ON THE DEVICE (from "Fallout New Vegas.sh" in the ports menu, as its own systemd unit): stops EmulationStation
-# (183 MB the game needs; Sway keeps running), plays the game with the controller from the main menu, then gives the
-# screen back to EmulationStation. Quit: the game's own menu, or hold the guide (Menu) button for 2 s.
-# Log: play.log next to this script
+# Runs ON THE DEVICE (from "Fallout New Vegas.sh" in the ports menu). The device and distribution specifics come from
+# target.conf next to this script (a copy of setup/targets/<device>-<distro>.sh, written by build.sh): stops the
+# frontend (RAM the game needs), plays the game with the controller from the main menu, then starts the frontend again.
+# Quit: the game's own menu, or hold the guide (Menu) button for 2 s.
+# Log: play.log next to this script (the previous session's: play.log.1)
 D=$(cd "$(dirname "$0")" && pwd)
 cd "$D"
-systemctl stop essway.service
+[ -f "$D/target.conf" ] || { echo "play.sh: $D/target.conf missing (copy the whole fnv folder from build.sh's output)" >&2; exit 1; }
+. "$D/target.conf"
+[ -n "$T_FRONTEND_STOP" ] && eval "$T_FRONTEND_STOP" 2>/dev/null
 # Mali blob page pools: the device pool kept 64 MB of free pages and each GL context up to 64 MB more (RAM the game then
 # lacked: zram). 4 MB each (pages); not persistent, reset at boot. MALI_POOL=16384 restores the driver default.
 M=/sys/class/misc/mali0/device/mempool; [ -w $M/max_size ] && { echo ${MALI_POOL:-1024} > $M/max_size; echo ${MALI_POOL:-1024} > $M/ctx_default_max_size; }
 sleep 2
-export XDG_RUNTIME_DIR=/var/run/0-runtime-dir WAYLAND_DISPLAY=wayland-1 SDL_VIDEODRIVER=wayland
-chmod +x ./fnv_a64gfx 2>/dev/null   # in case the copy (network share) dropped the execute bit
-./fnv_a64gfx --exe "$D/FalloutNV.exe" --docs "$D/docs" --log "$D/play.log" >"$D/play.out" 2>&1
-systemctl start essway.service
+# keep the previous session's log (a crash's evidence would otherwise be overwritten by the next start)
+[ -f play.log ] && mv -f play.log play.log.1; [ -f play.out ] && mv -f play.out play.out.1
+eval "export $T_VIDEO_ENV"
+export FNV_GFX_API=${FNV_GFX_API:-${T_GFX_API:-gles}}
+for db in $T_PAD_DBS; do [ -f "$db" ] && export SDL_GAMECONTROLLERCONFIG_FILE="$db" && break; done
+chmod +x ./fnv_a64gfx 2>/dev/null   # in case the copy (network share, exFAT) dropped the execute bit
+# an older system glibc: the whole glibc family (libc, libm, libpthread, ...) from the newer runtime the binary is
+# linked against; Vulkan also needs the folders of the system's Vulkan driver. For the game only: the system's own
+# programs (systemctl, sudo, ...) cannot run with that glibc.
+LP=$T_GLIBC
+[ "$FNV_GFX_API" = vulkan ] && [ -n "$T_VK_LIBPATH" ] && LP=${LP:+$LP:}$T_VK_LIBPATH
+[ -n "$LP" ] && LP=$LP${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH} || LP=${LD_LIBRARY_PATH:-}
+LD_LIBRARY_PATH=$LP ./fnv_a64gfx --exe "$D/FalloutNV.exe" --docs "$D/docs" --log "$D/play.log" >"$D/play.out" 2>&1
+[ -n "$T_FRONTEND_START" ] && eval "$T_FRONTEND_START" 2>/dev/null
+exit 0

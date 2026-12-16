@@ -1,19 +1,104 @@
 #!/usr/bin/env bash
 # Turns YOUR Steam copy of Fallout: New Vegas into the files for the handheld, on an x86-64 Linux PC
 # (on Windows, build.bat runs this script in WSL). Steps:
+#   0. asks which device and distribution the files are for (setup/targets/<device>-<distro>.sh)
 #   1. downloads the tools (Arm GNU toolchain, Steamless, fnv_decomp, etcpak, capstone, Debian arm64 SDL2/GLES libraries)
 #   2. removes the Steam DRM wrapper from a copy of FalloutNV.exe (Steamless, under Wine; natively on Windows/WSL)
-#   3. recompiles the exe to C++ and builds the aarch64 binary
+#   3. recompiles the exe to C++ and builds the aarch64 binary for that device and distribution
 #   4. makes the ETC2 texture pack and the shrunk texture/sound archives
-#   5. writes output/: "Fallout New Vegas.sh" and fnv/, which you copy to roms/ports on the SD card yourself
+#   5. writes output/: "Fallout New Vegas.sh" and fnv/, which you copy to the ports folder on the SD card yourself
+#      (or --deploy copies them over ssh)
 #
-# usage: ./build.sh ["<Fallout New Vegas folder>"] [<out folder, default ./output>]
+# usage: ./build.sh [options] ["<Fallout New Vegas folder>"] [<out folder, default ./output>]
 #        Without a folder it looks in your Steam libraries, then asks.
+#   --device NAME        device, e.g. rg35xxpro or r36s     (default: ask; env FNV_DEVICE)
+#   --distro NAME        distribution, e.g. rocknix or arkos (default: ask; env FNV_DISTRO)
+#   --list               list the supported devices and distributions, then exit
+#   --deploy USER@HOST   copy the result to the device over ssh (into the first of the profile's ports folders that
+#                        exists; --deploy-path DIR overrides it) instead of by hand
 # env:   FNV_JOBS (compile jobs; default: cores, limited to one per ~1.5 GB of RAM), FNV_SKIP_DATA=1 (binary only), FNV_NO_PGO=1 (ignore profiles/a64gfx.proftext)
-# Nothing from the game ever leaves your machine; everything generated stays in git-ignored folders.
+# The game data is the same for every device: building for another device or distribution later only rebuilds the
+# binary and rewrites the launcher in the same output folder.
+# Nothing from the game ever leaves your machine (except to your own device with --deploy); everything generated stays
+# in git-ignored folders.
 set -euo pipefail
 
 R=$(cd "$(dirname "$0")" && pwd)
+
+# ---- options --------------------------------------------------------------------------------------------------------
+DEV=${FNV_DEVICE:-}; DISTRO=${FNV_DISTRO:-}; DEPLOY=; DEPLOY_PATH=; LIST=0; POS=()
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --device)      DEV=${2:?--device needs a name}; shift 2 ;;
+    --distro)      DISTRO=${2:?--distro needs a name}; shift 2 ;;
+    --deploy)      DEPLOY=${2:?--deploy needs USER@HOST}; shift 2 ;;
+    --deploy-path) DEPLOY_PATH=${2:?--deploy-path needs a folder}; shift 2 ;;
+    --list)        LIST=1; shift ;;
+    -h|--help)     sed -n '2,28p' "$0"; exit 0 ;;
+    --)            shift; POS+=("$@"); break ;;
+    -*)            echo "error: unknown option $1 (see --help)" >&2; exit 1 ;;
+    *)             POS+=("$1"); shift ;;
+  esac
+done
+set -- "${POS[@]+"${POS[@]}"}"
+
+# ---- 0. device and distribution -------------------------------------------------------------------------------------
+# one profile per pair: setup/targets/<device>-<distro>.sh (setup/targets/README.md)
+TD="$R/setup/targets"
+tget() { ( . "$TD/$1.sh"; eval "printf '%s' \"\${$2}\"" ); }   # a variable of a profile
+devices() { for f in "$TD"/*-*.sh; do b=$(basename "$f" .sh); echo "${b%%-*}"; done | sort -u; }
+distros() { for f in "$TD/$1"-*.sh; do [ -f "$f" ] || continue; b=$(basename "$f" .sh); echo "${b#*-}"; done; }
+if [ $LIST = 1 ]; then
+  for d in $(devices); do
+    echo "$d: $(tget "$d-$(distros "$d" | head -1)" T_DEVICE_NAME)"
+    for o in $(distros "$d"); do echo "    --device $d --distro $o   ($(tget "$d-$o" T_DISTRO_NAME))"; done
+  done
+  exit 0
+fi
+pick() {   # pick <prompt> <names...>: a numbered menu on the terminal, prints the chosen name
+  local prompt=$1; shift
+  local names=("$@") i a
+  [ ${#names[@]} = 1 ] && { echo "${names[0]}"; return; }
+  for i in "${!names[@]}"; do printf '  %d) %s\n' $((i + 1)) "${labels[$i]}" >&2; done
+  while :; do
+    read -r -p "$prompt [1-${#names[@]}]: " a || exit 1
+    [[ "$a" =~ ^[0-9]+$ ]] && [ "$a" -ge 1 ] && [ "$a" -le ${#names[@]} ] && { echo "${names[$((a - 1))]}"; return; }
+  done
+}
+ALL_DEV=($(devices))
+[ ${#ALL_DEV[@]} -gt 0 ] || { echo "error: no target profiles in $TD" >&2; exit 1; }
+if [ -z "$DEV" ]; then
+  if [ -t 0 ]; then
+    labels=(); for d in "${ALL_DEV[@]}"; do labels+=("$(tget "$d-$(distros "$d" | head -1)" T_DEVICE_NAME)"); done
+    echo "Which device are these files for?"
+    DEV=$(pick "Device" "${ALL_DEV[@]}")
+  else
+    echo "error: no device chosen; pass --device and --distro (./build.sh --list shows them)" >&2; exit 1
+  fi
+fi
+DIS=($(distros "$DEV"))
+[ ${#DIS[@]} -gt 0 ] || { echo "error: unknown device '$DEV' (./build.sh --list shows the supported ones)" >&2; exit 1; }
+if [ -z "$DISTRO" ]; then
+  if [ -t 0 ]; then
+    labels=(); for o in "${DIS[@]}"; do labels+=("$(tget "$DEV-$o" T_DISTRO_NAME)"); done
+    [ ${#DIS[@]} -gt 1 ] && echo "Which distribution (operating system) runs on it?"
+    DISTRO=$(pick "Distribution" "${DIS[@]}")
+  else
+    echo "error: no distribution chosen; pass --distro (./build.sh --list shows them)" >&2; exit 1
+  fi
+fi
+TARGET="$DEV-$DISTRO"
+[ -f "$TD/$TARGET.sh" ] || { echo "error: no profile for $DEV with $DISTRO (supported for $DEV: ${DIS[*]}); see setup/targets/README.md to add one" >&2; exit 1; }
+T_GLIBC=; T_PORTS_DIRS=
+. "$TD/$TARGET.sh"
+echo "target: $T_DEVICE_NAME, $T_DISTRO_NAME"
+# the binary: one build per glibc (the default links against the toolchain's 2.42; an older distribution's newer
+# runtime elsewhere gets its own dynamic linker and rpath, in its own build folder)
+VARIANT=a64gfx; LDF=
+if [ -n "$T_GLIBC" ]; then
+  VARIANT=a64gfx_$(printf '%s' "$T_GLIBC" | cksum | cut -d' ' -f1)
+  LDF="-Wl,--dynamic-linker=$T_GLIBC/ld-linux-aarch64.so.1 -Wl,-rpath,$T_GLIBC"
+fi
 
 find_game() {   # the game in any Steam library on this PC (native, ~/.steam or Flatpak Steam)
   local root lib
@@ -174,10 +259,11 @@ if [ "${FNV_NO_PGO:-0}" != 1 ] && [ -f "$R/profiles/a64gfx.proftext" ]; then
   rm -f "$PROF.txt"
 fi
 # -O3: +3.7% in a busy interior, same elsewhere (device A/B, 2026-12-10)
-env FNV_JOBS=$JOBS FNV_OPT=-O3 FNV_TARGET=aarch64 FNV_GFX=1 FNV_VARIANT=a64gfx $PGO_ENV python3 -B tools/recomp_build_linux.py
+env FNV_JOBS=$JOBS FNV_OPT=-O3 FNV_TARGET=aarch64 FNV_GFX=1 FNV_VARIANT=$VARIANT ${LDF:+FNV_LDFLAGS="$LDF"} $PGO_ENV python3 -B tools/recomp_build_linux.py
 cd "$R"
+BIN="recomp/out/recomp/linux_aarch64_$VARIANT/fnv_linux"
 
-[ "${FNV_SKIP_DATA:-0}" = 1 ] && { echo "binary: recomp/out/recomp/linux_aarch64_a64gfx/fnv_linux"; exit 0; }
+[ "${FNV_SKIP_DATA:-0}" = 1 ] && { echo "binary: $BIN"; exit 0; }
 
 # ---- 4. texture pack and shrunk archives ----------------------------------------------------------------------------
 BSAS=()
@@ -203,9 +289,10 @@ fi
 step "assembling $OUT"
 F="$OUT/fnv"
 mkdir -p "$F/Data" "$F/docs/My Games/FalloutNV" "$F/docs/FalloutNV"
-llvm-objcopy --strip-debug recomp/out/recomp/linux_aarch64_a64gfx/fnv_linux "$F/fnv_a64gfx"
+llvm-objcopy --strip-debug "$BIN" "$F/fnv_a64gfx"
 cp -f game/FalloutNV.exe "$GAME/Fallout_default.ini" "$F/"
 cp -f scripts/device/play.sh "$F/play.sh"
+cp -f "$TD/$TARGET.sh" "$F/target.conf"   # read by play.sh and the ports entry on the device
 cp -f "scripts/device/Fallout New Vegas.sh" "$OUT/Fallout New Vegas.sh"
 chmod +x "$F/fnv_a64gfx" "$F/play.sh" "$OUT/Fallout New Vegas.sh"
 copy() { cp -f --reflink=auto "$1" "$2"; }
@@ -228,14 +315,37 @@ if [ ! -f "$P" ]; then
 fi
 step "done"
 du -sh --apparent-size "$F" | sed 's/\t.*//; s/^/size: /'
+PD=${T_PORTS_DIRS%% *}
+if [ -n "$DEPLOY" ]; then
+  step "copying to $DEPLOY"
+  SSH="ssh -o ConnectTimeout=10"
+  if [ -z "$DEPLOY_PATH" ]; then
+    DEPLOY_PATH=$($SSH "$DEPLOY" "for d in $T_PORTS_DIRS; do [ -d \"\$d\" ] && { echo \"\$d\"; break; }; done" 2>/dev/null) ||
+      die "cannot reach $DEPLOY (is it on, on the same network, with ssh enabled?)"
+    [ -n "$DEPLOY_PATH" ] || die "none of the ports folders ($T_PORTS_DIRS) exists on $DEPLOY; pass --deploy-path"
+  fi
+  echo "into $DEPLOY:$DEPLOY_PATH"
+  $SSH "$DEPLOY" "mkdir -p '$DEPLOY_PATH/fnv'" || die "cannot create $DEPLOY_PATH/fnv on $DEPLOY"
+  RS="rsync -rt --no-perms --no-o --no-g --partial -e"
+  # binary and launcher first (small), then the bulk data; --partial so an interrupted copy resumes
+  $RS "$SSH" "$F/fnv_a64gfx" "$F/play.sh" "$F/target.conf" "$DEPLOY:$DEPLOY_PATH/fnv/"
+  $RS "$SSH" "$OUT/Fallout New Vegas.sh" "$DEPLOY:$DEPLOY_PATH/"
+  $RS "$SSH" --ignore-existing "$F/docs" "$DEPLOY:$DEPLOY_PATH/fnv/"   # never overwrites saves or settings
+  $RS "$SSH" "$F/Data" "$F/textures.etc2pack" "$F/FalloutNV.exe" "$F/Fallout_default.ini" "$DEPLOY:$DEPLOY_PATH/fnv/"
+  $SSH "$DEPLOY" "chmod +x '$DEPLOY_PATH/fnv/fnv_a64gfx' '$DEPLOY_PATH/fnv/play.sh' '$DEPLOY_PATH/Fallout New Vegas.sh' 2>/dev/null; true"
+  echo
+  echo "Done. On the device, refresh the game list (or restart it) and start \"Fallout New Vegas\" from Ports."
+  exit 0
+fi
 cat <<EOF
 
-Finished. Now copy these two items to the SD card yourself, into the roms/ports folder of the games partition
-(the same place as other PortMaster-style ports):
+Finished ($T_DEVICE_NAME, $T_DISTRO_NAME). Now copy these two items to the SD card yourself, into the ports folder of
+the games partition ($PD on the device; the same place as other PortMaster-style ports):
 
-  $OUT/Fallout New Vegas.sh   ->  roms/ports/Fallout New Vegas.sh
-  $OUT/fnv/                   ->  roms/ports/fnv/
+  $OUT/Fallout New Vegas.sh   ->  ports/Fallout New Vegas.sh
+  $OUT/fnv/                   ->  ports/fnv/
 
-Then put the card back in the device, refresh the game list (or restart it) and start "Fallout New Vegas" from Ports.
-README.md, "Copy to the SD card", has the details. Do not share these files: they are made from your copy of the game.
+(or run build.sh again with --deploy USER@HOST to copy them over ssh). Then put the card back in the device, refresh
+the game list (or restart it) and start "Fallout New Vegas" from Ports. README.md, "Copy to the SD card", has the
+details. Do not share these files: they are made from your copy of the game.
 EOF
