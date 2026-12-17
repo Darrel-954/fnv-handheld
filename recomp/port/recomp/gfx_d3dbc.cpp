@@ -3,6 +3,7 @@
 #include "gfx_d3dbc.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include <map>
@@ -398,10 +399,18 @@ struct Tr
             int ty = sampler_type.count(sn) ? sampler_type[sn] : 2;
             std::string coord = tex_coord(sn, s);
             std::string e;
+            // FNV_TEX_BIAS=<mips> (pixel shaders): sample that many mip levels smaller (less memory traffic per pixel,
+            // blurrier textures); unset/0 leaves the shader source as it was (program cache keys unchanged)
+            static const std::string bias = [] {
+                const char* e = getenv("FNV_TEX_BIAS");
+                float b = e ? (float)atof(e) : 0.f;
+                if (!(b > 0.f)) return std::string();
+                char buf[32]; snprintf(buf, sizeof buf, ", %.3f", b); return std::string(buf);
+            }();
             if (in.ctl == 1)                                                       // projected
-                e = ty == 2 ? "texture(" + name + ", (" + s + ").xy / (" + s + ").w)" : "texture(" + name + ", (" + s + ").xyz / (" + s + ").w)";
+                e = ty == 2 ? "texture(" + name + ", (" + s + ").xy / (" + s + ").w" + bias + ")" : "texture(" + name + ", (" + s + ").xyz / (" + s + ").w" + bias + ")";
             else if (in.ctl == 2) e = "texture(" + name + ", " + coord + ", (" + s + ").w)";
-            else e = (vs ? "textureLod(" + name + ", " + coord + ", 0.0)" : "texture(" + name + ", " + coord + ")");
+            else e = (vs ? "textureLod(" + name + ", " + coord + ", 0.0)" : "texture(" + name + ", " + coord + bias + ")");
             uint32_t sw = (in.p[2].tok >> 16) & 0xff;
             if (sw != 0xe4) e = "(" + e + ")." + swz_str(sw);
             assign(in.p[0], e);
@@ -710,7 +719,7 @@ struct Tr
                 for (auto& kv : inputs) add_in("v" + std::to_string(kv.first), "vary_COLOR" + std::to_string(kv.first));
                 for (auto& kv : addr_or_tex) add_in("t" + std::to_string(kv.first), "vary_TEXCOORD" + std::to_string(kv.first));
             }
-            if (uses_vpos) { g += "vec4 vPos;\n"; pre += "    vPos = vec4(gl_FragCoord.xy - 0.5, 0.0, 1.0);\n"; }
+            if (uses_vpos) { h += "uniform highp vec2 u_fcs;\n"; g += "vec4 vPos;\n"; pre += "    vPos = vec4(gl_FragCoord.xy * u_fcs - 0.5, 0.0, 1.0);\n"; }
             if (uses_vface) { g += "vec4 vFace;\n"; pre += "    vFace = vec4(gl_FrontFacing ? 1.0 : -1.0);\n"; }
             if (colorout.empty()) colorout[0] = 1;
             for (auto& kv : colorout)

@@ -94,6 +94,88 @@ void mem_kb(long* rss, long* swap)
     }
 }
 
+// ---- memory pressure for the game's reclaim GC (fnv_hooks.cpp f_00878110 raises it while g_fnv_mem_pressure) -------
+// The kernel's view, not a fixed size (2026-12-16; it was rss+swap > 700 MB):
+//   1. PSI (/proc/pressure/memory, where the kernel has it: the H700 yes, ArkOS's 5.10 no): on when tasks stalled on
+//      memory >= FNV_MEM_PSI_ON % of the last 10 s ("some avg10", default 10), off below FNV_MEM_PSI_OFF (5);
+//   2. else /proc/meminfo, what `free` shows: on when MemAvailable < FNV_MEM_AVAIL_MB (default 100) or swap (zram)
+//      is over 75% full; off when MemAvailable > 1.5x that and swap under 60%;
+//   3. FNV_MEM_GC_MB=<n> set: the old rule (this process's rss+swap over n MB).
+// Each change is logged ("[mem] pressure on/off: <reason>").
+struct MemPressure
+{
+    int mode = -1;                 // 0 PSI, 1 meminfo, 2 fixed
+    bool on = false;
+    static double psi_some10()
+    {
+        FILE* f = fopen("/proc/pressure/memory", "r");
+        if (!f) return -1;
+        double v = -1;
+        char line[256];
+        while (fgets(line, sizeof line, f))
+            if (!strncmp(line, "some ", 5)) { const char* p = strstr(line, "avg10="); if (p) v = atof(p + 6); }
+        fclose(f);
+        return v;
+    }
+    static bool meminfo(long* avail_kb, long* swap_total_kb, long* swap_free_kb)
+    {
+        *avail_kb = *swap_total_kb = *swap_free_kb = -1;
+        FILE* f = fopen("/proc/meminfo", "r");
+        if (!f) return false;
+        char line[256];
+        while (fgets(line, sizeof line, f))
+        {
+            if (!strncmp(line, "MemAvailable:", 13)) *avail_kb = atol(line + 13);
+            else if (!strncmp(line, "SwapTotal:", 10)) *swap_total_kb = atol(line + 10);
+            else if (!strncmp(line, "SwapFree:", 9)) *swap_free_kb = atol(line + 9);
+        }
+        fclose(f);
+        return *avail_kb >= 0;
+    }
+    bool update()
+    {
+        static const long fixed_mb = getenv("FNV_MEM_GC_MB") ? atol(getenv("FNV_MEM_GC_MB")) : 0;
+        static const double psi_on = getenv("FNV_MEM_PSI_ON") ? atof(getenv("FNV_MEM_PSI_ON")) : 10.0;
+        static const double psi_off = getenv("FNV_MEM_PSI_OFF") ? atof(getenv("FNV_MEM_PSI_OFF")) : 5.0;
+        static const long avail_mb = getenv("FNV_MEM_AVAIL_MB") ? atol(getenv("FNV_MEM_AVAIL_MB")) : 100;
+        if (mode < 0)
+        {
+            mode = fixed_mb > 0 ? 2 : psi_some10() >= 0 ? 0 : 1;
+            static const char* names[] = {"kernel pressure (PSI some avg10)", "MemAvailable and swap (/proc/meminfo)", "fixed rss+swap"};
+            logf("[mem] reclaim trigger: %s\n", names[mode]);
+        }
+        bool now = on;
+        char why[128] = "";
+        if (mode == 0)
+        {
+            double v = psi_some10();
+            if (v < 0) { mode = 1; return update(); }
+            now = on ? v >= psi_off : v >= psi_on;
+            snprintf(why, sizeof why, "PSI some avg10 %.1f%%", v);
+        }
+        else if (mode == 1)
+        {
+            long a, st, sf;
+            if (!meminfo(&a, &st, &sf)) return on;
+            int swap_pct = st > 0 && sf >= 0 ? (int)(100 * (st - sf) / st) : 0;
+            bool low = a < avail_mb * 1024 || swap_pct > 75;
+            bool ok = a > avail_mb * 1536 && swap_pct < 60;
+            now = on ? !ok : low;
+            snprintf(why, sizeof why, "MemAvailable %ld MB, swap %d%% used", a >> 10, swap_pct);
+        }
+        else
+        {
+            long rss, swap;
+            mem_kb(&rss, &swap);
+            now = ((rss + swap) >> 10) > fixed_mb;
+            snprintf(why, sizeof why, "rss+swap %ld MB (limit %ld)", (rss + swap) >> 10, fixed_mb);
+        }
+        if (now != on) logf("[mem] pressure %s: %s\n", now ? "on" : "off", why);
+        on = now;
+        return on;
+    }
+};
+
 struct HostThread
 {
     FnvCpu cpu;
@@ -560,8 +642,77 @@ void dump_guest_stack(FnvCpu& s, HostThread* ht, int max)
     }
 }
 
+// ---- FNV_SUBMIT_AUDIT (diagnostic): which memory draw submission writes ----------------------------------------------
+// fnv_audit_begin() write-protects the exe's .data/.bss (and with FNV_SUBMIT_AUDIT_HEAP=1 the fixed-address heap area;
+// never the guest arena: port buffers there are written by threads with SIGSEGV blocked, which kills the process); every
+// first write to a page then faults: on_crash records (address, host pc, link register, main thread or not), makes the
+// page writable again and returns, so the write proceeds. fnv_audit_end() restores the protection and nothing else.
+// The records are dumped by fnv_audit_dump(); pcs are symbolized offline (the binary is linked non-PIE).
+struct AuditRec { uint32_t addr; uint32_t main; uint64_t pc, lr; };
+static AuditRec g_aud[1 << 20];
+static std::atomic<uint32_t> g_naud{0};
+static volatile int g_auditing = 0;
+static pthread_t g_aud_thread;
+static thread_local uintptr_t t_aud_page;
+#if defined(__i386__)
+static void on_audit_trap(int, siginfo_t*, void* uc)
+{
+    ((ucontext_t*)uc)->uc_mcontext.gregs[REG_EFL] &= ~0x100;
+    if (t_aud_page && g_auditing) mprotect((void*)t_aud_page, 4096, PROT_READ);
+    t_aud_page = 0;
+}
+#endif
+// the heap too only with FNV_SUBMIT_AUDIT_HEAP=1: other threads' system calls into protected pages (file reads into heap
+// buffers) fail with EFAULT instead of faulting, which corrupts them (a crash on an AI thread in the first try)
+static const bool g_audit_heap = getenv("FNV_SUBMIT_AUDIT_HEAP") && atoi(getenv("FNV_SUBMIT_AUDIT_HEAP"));
+static bool audit_range(uintptr_t a)
+{
+    return (a >= 0x01183000u && a < 0x01272000u) || (g_audit_heap && a >= g_fixed_lo && a < g_fixed_hi);
+}
+static void audit_protect(int prot)
+{
+    mprotect((void*)(uintptr_t)0x01183000u, 0x01272000u - 0x01183000u, prot);
+    if (g_audit_heap && g_fixed_hi > g_fixed_lo) mprotect((void*)(uintptr_t)g_fixed_lo, g_fixed_hi - g_fixed_lo, prot);
+}
+extern "C" void fnv_audit_begin() { g_aud_thread = pthread_self(); g_auditing = 1; audit_protect(PROT_READ); }
+extern "C" void fnv_audit_end() { audit_protect(PROT_READ | PROT_WRITE); __sync_synchronize(); g_auditing = 0; }   // writable first: a fault in between would be taken for a crash
+extern "C" void fnv_audit_dump(const char* tag)
+{
+    uint32_t n = std::min<uint32_t>(g_naud.load(), (uint32_t)(sizeof g_aud / sizeof g_aud[0]));
+    logf("[audit] %s: %u first writes per page\n", tag, n);
+    for (uint32_t i = 0; i < n; ++i)
+        logf("[audit] w %08x pc %llx lr %llx %s\n", g_aud[i].addr, (unsigned long long)g_aud[i].pc, (unsigned long long)g_aud[i].lr,
+             g_aud[i].main ? "main" : "other");
+    g_naud = 0;
+}
 void on_crash(int sig, siginfo_t* si, void* uc)
 {
+    if (g_auditing && sig == SIGSEGV && audit_range((uintptr_t)si->si_addr))
+    {
+        uintptr_t a = (uintptr_t)si->si_addr;
+        uint32_t i = g_naud.fetch_add(1);
+        if (i < sizeof g_aud / sizeof g_aud[0])
+        {
+            uint64_t pc = 0, lr = 0;
+#if defined(__aarch64__)
+            pc = ((ucontext_t*)uc)->uc_mcontext.pc; lr = ((ucontext_t*)uc)->uc_mcontext.regs[30];
+#elif defined(__i386__)
+            pc = ((ucontext_t*)uc)->uc_mcontext.gregs[REG_EIP];
+#endif
+            g_aud[i] = {(uint32_t)a, pthread_equal(pthread_self(), g_aud_thread) ? 1u : 0u, pc, lr};
+        }
+        mprotect((void*)(a & ~(uintptr_t)4095), 4096, PROT_READ | PROT_WRITE);
+#if defined(__i386__)
+        // x86: single-step the writing instruction (trap flag), then re-protect the page in on_audit_trap, so every write
+        // is recorded, not only the first per page (main thread; other threads leave the page writable)
+        if (pthread_equal(pthread_self(), g_aud_thread))
+        {
+            t_aud_page = a & ~(uintptr_t)4095;
+            ((ucontext_t*)uc)->uc_mcontext.gregs[REG_EFL] |= 0x100;
+        }
+#endif
+        return;
+    }
     static std::atomic<int> once;
     if (once++) _exit(4);
     uintptr_t pc = 0, ra = 0;   // ra: the link register, or on i686 the word at the stack top (a call to null)
@@ -622,6 +773,14 @@ uint32_t fnv_host_thread_main(uint32_t fn, uint32_t arg)
     run_tls_callbacks(t_ht, 2);
     uint32_t args[1] = {arg};
     return fnv_guest_call(t_ht->cpu, fn, args, 1);
+}
+// the calling OS thread (from fnv_host_spawn) becomes a guest thread (TEB, stack, TLS) and gets its CPU state, for
+// host code that runs guest functions on worker threads (parallel culling, fnv_hooks.cpp)
+FnvCpu* fnv_host_guest_thread_cpu(uint32_t stack_size)
+{
+    t_ht = new_thread(stack_size);
+    run_tls_callbacks(t_ht, 2);
+    return &t_ht->cpu;
 }
 uintptr_t fnv_host_spawn(void (*fn)(void*), void* arg)
 {
@@ -891,6 +1050,9 @@ int main(int argc, char** argv)
     for (int sig : {SIGSEGV, SIGILL, SIGFPE, SIGABRT}) sigaction(sig, &sa, nullptr);
     sa.sa_sigaction = on_bus;
     sigaction(SIGBUS, &sa, nullptr);
+#if defined(__i386__)
+    if (getenv("FNV_SUBMIT_AUDIT")) { sa.sa_sigaction = on_audit_trap; sigaction(SIGTRAP, &sa, nullptr); }
+#endif
 
     g_exe_path = exe;
     g_docs = docs ? docs : "fnv_docs";
@@ -973,15 +1135,16 @@ int main(int argc, char** argv)
             double now = elapsed();
             uint64_t frames = g_present_count;
             if (stage == kBootPorch && !porch_at) porch_at = now;
+            if (tick % 4 == 0)                          // the game's reclaim GC: once a second, from the kernel's view
+            {
+                extern volatile bool g_fnv_mem_pressure;   // fnv_hooks.cpp
+                static MemPressure mp;
+                g_fnv_mem_pressure = mp.update();
+            }
             if (stage != last || tick % 20 == 0)
             {
                 long rss, swap;
                 mem_kb(&rss, &swap);
-                extern volatile bool g_fnv_mem_pressure;   // fnv_hooks.cpp: raise the game's reclaim GC when tight
-                {
-                    static const long gc_mb = getenv("FNV_MEM_GC_MB") ? atol(getenv("FNV_MEM_GC_MB")) : 700;
-                    g_fnv_mem_pressure = ((rss + swap) >> 10) > gc_mb;
-                }
                 static const char* names[] = {"start", "main", "main menu", "in the world", "on the porch"};
                 static uint32_t last_draws, last_prims;
                 uint32_t draws = g_draw_stats[0], prims = g_draw_stats[1];

@@ -26,8 +26,10 @@
 #include "gfx_vk.h"
 #include "gfx_d3dbc.h"
 #include "gfx_texpack.h"
+#include "gfx_stream.h"
 #include "gfx_vk_glsl.h"
 #include "pal_d3d9.h"
+bool fnv_fxaa();   // fnv_hooks.cpp: Settings > Display "Anti-aliasing"
 #include "pal_occlusion.h"
 #ifdef FNV_ETCPAK
 #include "ProcessRGB.hpp"
@@ -48,6 +50,8 @@
 #include <string.h>
 #include <unistd.h>
 #include <algorithm>
+#include <deque>
+#include <unordered_set>
 #include <map>
 #include <memory>
 #include <string>
@@ -135,7 +139,7 @@ VkFormat vk_of_gl(uint32_t gl)
     }
 }
 
-struct Pack { int fd = -1; std::string path; std::vector<texpack::Entry> idx; uint32_t skip = 0; };
+using Pack = texpack::PackFile;
 
 // ---- render states (D3DRENDERSTATETYPE) and their Vulkan equivalents ----------------------------------------------
 enum
@@ -240,6 +244,8 @@ struct Tex
     Fmt f;
     bool render = false;
     bool deferred = false;          // DXT: storage made on the first upload, once its format (ETC2 RGB/RGBA) is known
+    bool chained = false;           // built from a pack's mip chain (gfx_texpack.h): the game's own levels ignored
+    texstream::State st;            // streaming (gfx_stream.h): st.pk set when its top levels come and go
     uint32_t skip = 0, gw = 1, gh = 1, glevels = 1, layers = 1;
     VkFormat format = VK_FORMAT_UNDEFINED;
     VkImage img = VK_NULL_HANDLE;
@@ -355,6 +361,22 @@ struct Vk
     std::map<VkFormat, VkFormatProperties> fmt_props;
     std::vector<Pack> packs;
     uint32_t tex_skip = 1;
+    uint32_t tex_max = 256;             // FNV_TEX_MAX: largest side of a texture built from a mip chain (0: no limit)
+    uint32_t tex_max_low = 128;         // FNV_TEX_MAX_LOW: the same for normal maps / distant terrain (default FNV_TEX_MAX / 2)
+    uint64_t chain_textures = 0, chain_bytes = 0;
+    // texture streaming (gfx_stream.h; the logic as in gfx_gles.cpp)
+    texstream::Budget bud;
+    texstream::Loader loader;
+    uint32_t tex_need = 0;                      // OP_TEX_NEED: the next draws' largest texture side (0 unknown)
+    std::vector<uint32_t> stream_asks;
+    std::deque<texstream::Done> stream_done;
+    std::unordered_set<uint32_t> stream_grown;
+    uint64_t evict_idle_until = 0;
+    // FNV_VK_RT_LINEAR=1: 2D colour render targets (one level) with linear tiling where the format allows drawing,
+    // sampling and copies that way. On the H700 (no AFBC hardware, blob patched to never use it) optimal-tiled RGBA8
+    // sampled 2.2x slower than GLES and linear 1.7x (vkbench): the sampled world targets, reflections, image space.
+    bool rt_linear = false;
+    uint32_t rt_linear_n = 0, rt_optimal_n = 0;
     bool no_textures = true;
 
     // D3D state
@@ -382,6 +404,23 @@ struct Vk
     } pkey;
     Tex* patt[5] = {};
     uint32_t pw = 0, ph = 0;
+    // World resolution below the interface's (OP_RESIZE words 2-3; FNV_WORLD_RES=WxH overrides), as in the GLES renderer:
+    // every render target the size of the back buffer gets a world-size image, the back buffer a world-size stand-in
+    // (kWorldBB) that takes its draws until OP_UI_BEGIN, when it is blitted (linear) into the native back buffer once
+    // (at present when a frame has no interface); viewports, scissors, clear/fill/stretch rectangles and vPos (u_fcs)
+    // are scaled by the bound target's image/D3D size ratio; the substitute depth of the native pass is cleared once.
+    static constexpr uint32_t kWorldBB = 0xfffffff0u;
+    uint32_t world_w = 0, world_h = 0, bb_dw = 0, bb_dh = 0;
+    bool ui_phase = false, ui_depth_clear = false;
+    float cur_sx = 1.f, cur_sy = 1.f, cur_fcs[2] = {0, 0};
+    uint32_t map_id(uint32_t id) const { return id == 1 && world_w && !ui_phase ? kWorldBB : id; }
+    void scale_rect(int32_t* r) const { for (int i = 0; i < 4; ++i) r[i] = (int32_t)((float)r[i] * (i & 1 ? cur_sy : cur_sx) + 0.5f); }
+    static void scale_tex_rect(const Tex* t, int32_t* r)
+    {
+        if (!t->w || !t->h || t->chained || (t->gw == t->w >> t->skip && t->gh == t->h >> t->skip)) return;
+        const float sx = (float)t->gw / t->w, sy = (float)t->gh / t->h;
+        for (int i = 0; i < 4; ++i) r[i] = (int32_t)((float)r[i] * (i & 1 ? sy : sx) + 0.5f);
+    }
     int pncolor = 0;
     uint32_t pclear = 0;                    // bit i: colour i load-op clear; 16 depth, 32 stencil
     VkClearValue pclear_val[5] = {};
@@ -466,6 +505,8 @@ struct Vk
     // Items are keyed by their order in the frame and their attachments (size, colour count, depth, clears).
     static const uint32_t kTimeQueries = 256;
     bool vkt = getenv("FNV_VK_TIMING") && atoi(getenv("FNV_VK_TIMING"));
+    // FNV_GFX_DEBUG 64 (as in GLES): every state, descriptor and buffer bind but not the draw itself (GPU idle; CPU-only tests)
+    bool nodraw = getenv("FNV_GFX_DEBUG") && (atoi(getenv("FNV_GFX_DEBUG")) & 64);
     VkQueryPool tq[kFrames] = {};
     uint32_t tqn[kFrames] = {};
     std::vector<std::string> tlab[kFrames];
@@ -776,7 +817,7 @@ struct Vk
         tex_sets.clear();
         cur_pipe = VK_NULL_HANDLE; cur_set0 = cur_set1 = VK_NULL_HANDLE;
         for (auto& o : cur_offs) o = ~0u;
-        cur_vp[0] = -1; cur_sc[0] = -1; cur_aref = -1; cur_bias[0] = ~0u; cur_bf = ~0u;
+        cur_vp[0] = -1; cur_sc[0] = -1; cur_aref = -1; cur_bias[0] = ~0u; cur_bf = ~0u; cur_fcs[0] = -1;
         for (auto& x : cur_st) x = ~0u;
         vkResetCommandBuffer(f.main, 0);
         VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
@@ -790,6 +831,7 @@ struct Vk
             tstamp(f.main, "start");
             tpass_in_frame = 0;
         }
+        stream_frame();
     }
 
     void barrier(VkCommandBuffer cb, Tex* t, VkImageLayout to, VkAccessFlags dst_access, VkPipelineStageFlags dst_stage)
@@ -824,9 +866,28 @@ struct Vk
         ii.tiling = VK_IMAGE_TILING_OPTIMAL;
         ii.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
         if (t->render) ii.usage |= t->f.depth ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
-        if (!ok(vkCreateImage(dev, &ii, nullptr, &t->img), "vkCreateImage")) { t->img = VK_NULL_HANDLE; return false; }
+        bool linear = false;
+        if (rt_linear && t->render && !t->f.depth && ii.imageType == VK_IMAGE_TYPE_2D && !ii.flags && ii.mipLevels == 1 && ii.arrayLayers == 1)
+        {
+            const VkFormatFeatureFlags want = VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
+                                              VK_FORMAT_FEATURE_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT |
+                                              VK_FORMAT_FEATURE_BLIT_SRC_BIT;
+            linear = (fprops(format).linearTilingFeatures & want) == want;
+        }
+        if (linear)
+        {
+            ii.tiling = VK_IMAGE_TILING_LINEAR;
+            if (vkCreateImage(dev, &ii, nullptr, &t->img) != VK_SUCCESS) { linear = false; ii.tiling = VK_IMAGE_TILING_OPTIMAL; }
+        }
+        if (!linear && !ok(vkCreateImage(dev, &ii, nullptr, &t->img), "vkCreateImage")) { t->img = VK_NULL_HANDLE; return false; }
+        if (rt_linear && t->render && !t->f.depth) ++(linear ? rt_linear_n : rt_optimal_n);
         VkMemoryRequirements rq;
         vkGetImageMemoryRequirements(dev, t->img, &rq);
+        if (linear)                                 // a linear resource beside optimal images: own granularity pages
+        {
+            VkDeviceSize gran = props.limits.bufferImageGranularity, g = gran > rq.alignment ? gran : rq.alignment;
+            rq.alignment = g; rq.size = (rq.size + g - 1) / g * g;
+        }
         t->mem = alloc(0, rq.size, rq.alignment, rq.memoryTypeBits);
         if (t->mem.block < 0) { vkDestroyImage(dev, t->img, nullptr); t->img = VK_NULL_HANDLE; return false; }
         vkBindImageMemory(dev, t->img, pools[0].blocks[t->mem.block].mem, t->mem.off);
@@ -862,6 +923,10 @@ struct Vk
         t->skip = (!t->render && t->kind != 2 && tex_skip && levels > tex_skip && maxdim >= 512) ? tex_skip : 0;
         t->gw = t->w >> t->skip ? t->w >> t->skip : 1;
         t->gh = t->h >> t->skip ? t->h >> t->skip : 1;
+        if (world_w && t->render && t->id != 1 && (t->kind == 0 || t->kind == 3 || t->kind == 4) && t->w == bb_dw && t->h == bb_dh)
+        {
+            t->gw = world_w; t->gh = world_h;              // a back-buffer-size target: world size (native interface)
+        }
         t->glevels = levels - t->skip;
         t->layers = t->kind == 1 ? 6 : 1;
         if (t->f.conv == C_BLOCK && t->kind != 2 && etc2) { t->deferred = true; tex[t->id] = std::move(t); return; }
@@ -917,34 +982,217 @@ struct Vk
             a = b + 1;
             if (path.empty()) continue;
             Pack pk;
-            pk.path = path;
-            pk.fd = open(path.c_str(), O_RDONLY);
-            if (pk.fd < 0) { if (getenv("FNV_TEXPACK")) vlog("[vk] texture pack %s: cannot open\n", path.c_str()); continue; }
-            texpack::Header h;
-            if (pread(pk.fd, &h, sizeof h, 0) != (ssize_t)sizeof h || memcmp(h.magic, texpack::kMagic, 8) || h.version != texpack::kVersion)
+            if (const char* why = pk.load(path))
             {
-                vlog("[vk] texture pack %s: not a version-%u pack\n", path.c_str(), texpack::kVersion);
-                close(pk.fd);
+                if (getenv("FNV_TEXPACK") || strcmp(why, "cannot open")) vlog("[vk] texture pack %s: %s\n", path.c_str(), why);
                 continue;
             }
-            pk.idx.resize(h.count);
-            pk.skip = h.skip;
-            size_t n = (size_t)h.count * sizeof(texpack::Entry);
-            if (pread(pk.fd, pk.idx.data(), n, sizeof h) != (ssize_t)n) { close(pk.fd); continue; }
-            vlog("[vk] texture pack %s: %u levels (top mips skipped: %u)\n", path.c_str(), h.count, h.skip);
+            vlog("[vk] texture pack %s: version %u, %zu levels (top mips skipped: %u), %zu mip chains (keys <= %u px, top <= %u px)\n",
+                 path.c_str(), pk.version, pk.idx.size(), pk.skip, pk.chains.size(), pk.keymax, pk.max_size);
             packs.push_back(std::move(pk));
         }
     }
     const texpack::Entry* find(uint64_t hash, uint32_t w, uint32_t h, uint32_t glfmt, const Pack** which)
     {
         for (const Pack& pk : packs)
-        {
-            auto it = std::lower_bound(pk.idx.begin(), pk.idx.end(), hash,
-                                       [](const texpack::Entry& e, uint64_t v) { return e.hash < v; });
-            for (; it != pk.idx.end() && it->hash == hash; ++it)
-                if (it->w == w && it->h == h && (!glfmt || it->glfmt == glfmt)) { *which = &pk; return &*it; }
-        }
+            if (const texpack::Entry* e = pk.find(hash, w, h, glfmt)) { *which = &pk; return e; }
         return nullptr;
+    }
+
+    // Mip chains (texture packs v2; see gfx_gles.cpp build_from_chain): the image is made from the chain's levels in
+    // the pack, up to FNV_TEX_MAX pixels after the FNV_TEX_SKIP rule; the game's later uploads are ignored.
+    bool build_from_chain(Tex* t, uint64_t h, uint32_t lw, uint32_t lh, const uint8_t* data, uint32_t dlen)
+    {
+        const Pack* pk = nullptr;
+        const texpack::Chain* c = nullptr;
+        for (const Pack& p : packs)
+            if ((c = p.find_chain(h, lw, lh))) { pk = &p; break; }
+        if (!c) return false;
+        uint32_t s = texpack::chain_start(*c, bud.set.on ? 0 : tex_skip, tex_max, tex_max_low);   // (streaming: no FNV_TEX_SKIP)
+        uint32_t gw = c->w >> s ? c->w >> s : 1, gh = c->h >> s ? c->h >> s : 1;
+        if (gw <= lw && gh <= lh) return false;
+        uint32_t tail = texstream::chain_level_of(*pk, *c, lw, lh);
+        bool stream = bud.set.on && tail != ~0u && tail > s;
+        t->f.swz = {R, G, B, A};
+        if (stream)
+        {
+            // a one-texel stand-in now; the tail from the loader (first in its queue), swapped in at a frame's start
+            uint8_t px[4];
+            texstream::placeholder(t->fmt, data, dlen, lw, lh, px);
+            t->gw = t->gh = 1; t->glevels = 1; t->layers = 1; t->skip = 0;
+            if (!make_image(t, VK_FORMAT_R8G8B8A8_UNORM)) return false;
+            copy_to_image(t, 0, 0, 0, 0, 1, 1, 1, 0, 0, px, 4);
+            t->chained = true;
+            ++chain_textures;
+            t->st = texstream::State{};
+            t->st.pk = pk; t->st.c = c; t->st.uid = bud.next_uid++;
+            t->st.res = c->levels; t->st.tail = tail; t->st.want = s;
+            t->st.last_used = (uint32_t)serial; t->st.bytes = 0;
+            t->st.pending = texstream::chain_bytes(*pk, *c, tail);
+            t->st.in_flight = true;
+            bud.pending += t->st.pending;
+            texstream::Request r{t->id, t->st.uid, pk, c, tail, t->st.pending};
+            r.first = true;
+            loader.push(r);
+            ++bud.firsts;
+            return true;
+        }
+        uint64_t bytes = fill_chain(t, *pk, *c, s, nullptr);
+        if (!bytes) return false;
+        t->chained = true;
+        ++chain_textures;
+        return true;
+    }
+
+    // (re)make t's image from chain levels [top, levels): from `data` (packed levels) or read here; the old image is
+    // retired (freed once the frames using it are done). The GPU bytes, or 0 on failure.
+    uint64_t fill_chain(Tex* t, const Pack& pk, const texpack::Chain& c, uint32_t top, const uint8_t* data)
+    {
+        std::vector<uint8_t> own;
+        if (!data)
+        {
+            if (!texstream::read_levels(pk, c, top, own)) return 0;
+            data = own.data();
+        }
+        Tex n;
+        n.id = t->id; n.kind = 0; n.fmt = t->fmt; n.f = t->f; n.render = false;
+        n.gw = c.w >> top ? c.w >> top : 1; n.gh = c.h >> top ? c.h >> top : 1;
+        n.glevels = c.levels - top; n.layers = 1;
+        if (!make_image(&n, vk_of_gl(c.glfmt))) return 0;
+        uint64_t at = 0;
+        for (uint32_t i = top; i < c.levels; ++i)
+        {
+            const texpack::Entry& e = pk.level(c, i);
+            copy_to_image(&n, 0, i - top, 0, 0, e.w, e.h, 1, 0, 0, data + at, e.size);
+            at += e.size;
+        }
+        chain_bytes += at;
+        if (t->img) retire(t);
+        t->img = n.img; t->view = n.view; t->mem = n.mem; t->layout = n.layout; t->format = n.format;
+        t->gw = n.gw; t->gh = n.gh; t->glevels = n.glevels; t->skip = 0;
+        return at;
+    }
+
+    // start of a frame (no draws yet): swap in finished reads (up to the upload cap), make room, request this frame's
+    // asks (as gfx_gles.cpp stream_frame)
+    void stream_frame()
+    {
+        if (!bud.set.on) return;
+        // the Texture Size option (Settings) sets the budget; over it (a smaller choice): trim, unused textures first,
+        // then oversized ones, frame after frame until it fits
+        bud.follow_option(g_pal_tex_pool.load(std::memory_order_relaxed));
+        if (bud.resident > bud.set.budget && serial >= evict_idle_until)
+        {
+            stream_evict(bud.resident - bud.set.budget);
+            if (bud.resident > bud.set.budget) stream_shrink(bud.resident - bud.set.budget);
+        }
+        loader.take(stream_done);
+        uint64_t up = 0;
+        while (!stream_done.empty() && (up < bud.set.upload_cap || stream_done.front().r.first))
+        {
+            texstream::Done d = std::move(stream_done.front());
+            stream_done.pop_front();
+            auto it = tex.find(d.r.id);
+            Tex* t = it != tex.end() && it->second->st.uid == d.r.uid ? it->second.get() : nullptr;
+            if (!t) { ++bud.dropped; continue; }
+            bud.pending -= t->st.pending;
+            t->st.pending = 0;
+            t->st.in_flight = false;
+            if (!d.ok || d.r.top == t->st.res || d.r.top > t->st.tail) { ++bud.dropped; continue; }
+            const bool shrink = d.r.top > t->st.res;
+            uint64_t bytes = fill_chain(t, *t->st.pk, *t->st.c, d.r.top, d.data.data());
+            if (!bytes) { ++bud.dropped; continue; }
+            bud.resident = bud.resident - t->st.bytes + bytes;
+            t->st.bytes = bytes;
+            t->st.res = d.r.top;
+            if (t->st.res < t->st.tail) stream_grown.insert(t->id); else stream_grown.erase(t->id);
+            ++bud.swaps; bud.swap_bytes += bytes; up += bytes;
+            bud.shrinks += shrink;
+        }
+        if (stream_asks.empty()) return;
+        uint64_t need = 0;
+        for (uint32_t id : stream_asks)
+        {
+            auto it = tex.find(id);
+            if (it == tex.end() || !it->second->st.pk) continue;
+            const texstream::State& st = it->second->st;
+            if (!st.in_flight && st.res > st.target()) need += texstream::chain_bytes(*st.pk, *st.c, st.target()) - st.bytes;
+        }
+        if (need > bud.room() && serial >= evict_idle_until) stream_evict(need - bud.room());
+        if (need > bud.room()) stream_shrink(need - bud.room());
+        for (uint32_t id : stream_asks)
+        {
+            auto it = tex.find(id);
+            if (it == tex.end() || !it->second->st.pk) continue;
+            texstream::State& st = it->second->st;
+            st.asked = false;
+            if (st.in_flight || st.res <= st.target()) continue;
+            uint32_t top = bud.fit(st, bud.room());
+            if (top >= st.res) continue;
+            uint64_t total = texstream::chain_bytes(*st.pk, *st.c, top);
+            st.pending = total - st.bytes;
+            bud.pending += st.pending;
+            st.in_flight = true;
+            loader.push({id, st.uid, st.pk, st.c, top, total});
+            ++bud.requests;
+            bud.partial += top > st.target();
+        }
+        stream_asks.clear();
+    }
+
+    // still short after the evictions: textures resident above what they show shrink to it (read like a growth;
+    // the memory comes back when the reads land), the largest savings first
+    void stream_shrink(uint64_t need)
+    {
+        std::vector<std::pair<uint64_t, Tex*>> over;
+        for (uint32_t id : stream_grown)
+        {
+            auto it = tex.find(id);
+            if (it == tex.end()) continue;
+            Tex* t = it->second.get();
+            uint32_t to = t->st.target();
+            if (t->st.in_flight || to <= t->st.res) continue;
+            over.push_back({t->st.bytes - texstream::chain_bytes(*t->st.pk, *t->st.c, to), t});
+        }
+        std::sort(over.begin(), over.end(), [](const std::pair<uint64_t, Tex*>& a, const std::pair<uint64_t, Tex*>& b) { return a.first > b.first; });
+        uint64_t freed = 0;
+        int n = 0;
+        for (auto& o : over)
+        {
+            if (freed >= need || n >= 32) break;
+            texstream::State& st = o.second->st;
+            uint32_t to = st.target();
+            st.in_flight = true;
+            loader.push({o.second->id, st.uid, st.pk, st.c, to, texstream::chain_bytes(*st.pk, *st.c, to)});
+            freed += o.first; ++n;
+        }
+    }
+
+    void stream_evict(uint64_t need)
+    {
+        std::vector<std::pair<uint32_t, Tex*>> old;
+        for (uint32_t id : stream_grown)
+        {
+            auto it = tex.find(id);
+            if (it == tex.end()) continue;
+            Tex* t = it->second.get();
+            if (!t->st.in_flight && (uint64_t)t->st.last_used + bud.set.min_age <= serial) old.push_back({t->st.last_used, t});
+        }
+        if (old.empty()) { evict_idle_until = serial + 8; return; }
+        std::sort(old.begin(), old.end(), [](const std::pair<uint32_t, Tex*>& a, const std::pair<uint32_t, Tex*>& b) { return a.first < b.first; });
+        uint64_t freed = 0;
+        int n = 0;
+        for (auto& o : old)                                 // back to the tail: a read like any shrink (no waiting here)
+        {
+            if (freed >= need || n >= 64) break;
+            texstream::State& st = o.second->st;
+            uint64_t tb = texstream::chain_bytes(*st.pk, *st.c, st.tail);
+            st.in_flight = true;
+            loader.push({o.second->id, st.uid, st.pk, st.c, st.tail, tb});
+            freed += st.bytes - tb;
+            ++bud.evictions; ++n;
+        }
+        evict_idle_until = serial + 2;                      // the memory comes back when the reads land
     }
 
     // DXT/ATI level (or block-aligned part) -> the texture's ETC2 storage: from a pack when it has the level, else
@@ -963,7 +1211,9 @@ struct Vk
         uint32_t cur_gl = t->img ? (t->format == VK_FORMAT_ETC2_R8G8B8_UNORM_BLOCK ? texpack::GL_ETC2_RGB8
                                     : t->format == VK_FORMAT_ETC2_R8G8B8A8_UNORM_BLOCK ? texpack::GL_ETC2_RGBA8_EAC
                                     : t->format == VK_FORMAT_EAC_R11_UNORM_BLOCK ? texpack::GL_EAC_R11 : texpack::GL_EAC_RG11) : 0;
-        if (whole) e = find(texpack::hash(data, need), lw, lh, cur_gl, &pk);
+        uint64_t hv = whole ? texpack::hash(data, need) : 0;
+        if (whole && !t->img && level == 0 && t->kind == 0 && build_from_chain(t, hv, lw, lh, data, need)) return;
+        if (whole) e = find(hv, lw, lh, cur_gl, &pk);
         std::vector<uint8_t> rgba;
         auto decoded = [&]() -> std::vector<uint8_t>& {
             if (rgba.empty()) { rgba.resize((size_t)cw * ch * 4); texpack::decode(t->fmt, data, dlen, cw, ch, row, rgba.data()); }
@@ -1025,7 +1275,7 @@ struct Vk
     void upload_texture(const uint32_t* w, uint32_t bytes)
     {
         auto it = tex.find(w[0]);
-        if (it == tex.end() || (!it->second->img && !it->second->deferred)) return;
+        if (it == tex.end() || (!it->second->img && !it->second->deferred) || it->second->chained) return;
         Tex* t = it->second.get();
         uint32_t face = w[1], level = w[2], x = w[3], y = w[4], ww = w[5], hh = w[6], row = w[7], rows = w[8];
         const uint8_t* data = (const uint8_t*)(w + 9);
@@ -1124,6 +1374,12 @@ struct Vk
         if (t != tex.end())
         {
             if (pstate != P_NONE) for (uint32_t a : pkey.id) if (a == id) { close_pass(); break; }
+            if (t->second->st.pk)
+            {
+                bud.resident -= t->second->st.bytes;
+                bud.pending -= t->second->st.pending;
+                stream_grown.erase(id);
+            }
             retire(t->second.get());
             tex.erase(t);
         }
@@ -1483,12 +1739,15 @@ struct Vk
         Tex* att[5] = {};
         uint32_t w = 0, h = 0;
         int ncolor = 0;
+        float sx = 1.f, sy = 1.f;
         for (int i = 0; i < 4; ++i)
         {
-            Tex* t = find_tex(rt[i].id);
+            const uint32_t id = map_id(rt[i].id);
+            Tex* t = find_tex(id);
             if (!t || t->f.depth || !t->render || t->kind == 2) continue;
             uint32_t lw = std::max(t->gw >> rt[i].level, 1u), lh = std::max(t->gh >> rt[i].level, 1u);
-            k.id[i] = rt[i].id; k.face[i] = rt[i].face; k.level[i] = rt[i].level;
+            if (!ncolor && t->gw != t->w >> t->skip) { sx = (float)t->gw / t->w; sy = (float)t->gh / t->h; }
+            k.id[i] = id; k.face[i] = rt[i].face; k.level[i] = rt[i].level;
             att[i] = t;
             w = w ? std::min(w, lw) : lw;
             h = h ? std::min(h, lh) : lh;
@@ -1504,7 +1763,11 @@ struct Vk
             }
             else k.id[4] = ds;
             att[4] = d;
-            if (d && !ncolor) { w = d->gw; h = d->gh; }
+            if (d && !ncolor)
+            {
+                w = d->gw; h = d->gh;
+                if (d->gw != d->w) { sx = (float)d->gw / d->w; sy = (float)d->gh / d->h; }
+            }
         }
         if (!ncolor && !att[4]) return false;
         if (pstate != P_NONE && k == pkey) return true;
@@ -1512,7 +1775,14 @@ struct Vk
         pkey = k;
         memcpy(patt, att, sizeof patt);
         pw = w; ph = h; pncolor = ncolor;
+        cur_sx = sx; cur_sy = sy;
         pclear = 0;
+        if (ui_depth_clear && ui_phase && k.id[4] == ~0u && att[4])
+        {                                   // the interface over a scaled depth surface: a native substitute, cleared once
+            ui_depth_clear = false;
+            pclear_val[4].depthStencil = {1.f, 0};
+            pclear |= 16 | ((att[4]->aspect() & VK_IMAGE_ASPECT_STENCIL_BIT) ? 32 : 0);
+        }
         pstate = P_PENDING;
         return true;
     }
@@ -1615,6 +1885,7 @@ struct Vk
         {
             x0 = std::max(x0, scissor[0]); y0 = std::max(y0, scissor[1]); x1 = std::min(x1, scissor[2]); y1 = std::min(y1, scissor[3]);
         }
+        if (cur_sx != 1.f || cur_sy != 1.f) { int32_t q[4] = {x0, y0, x1, y1}; scale_rect(q); x0 = q[0]; y0 = q[1]; x1 = q[2]; y1 = q[3]; }
         x0 = std::max(x0, 0); y0 = std::max(y0, 0); x1 = std::min(x1, (int32_t)pw); y1 = std::min(y1, (int32_t)ph);
         if (x1 <= x0 || y1 <= y0) return;
         VkClearValue col, dsv;
@@ -1643,9 +1914,10 @@ struct Vk
     }
     void color_fill(const uint32_t* w)
     {
-        Tex* t = find_tex(w[0]);
+        Tex* t = find_tex(map_id(w[0]));
         if (!t || t->f.depth) return;
         int32_t l = (int32_t)w[3], tp = (int32_t)w[4], r = (int32_t)w[5], b = (int32_t)w[6];
+        if (!(l == -1 && r == -1)) { int32_t q[4] = {l, tp, r, b}; scale_tex_rect(t, q); l = q[0]; tp = q[1]; r = q[2]; b = q[3]; }
         if (!(l == -1 && r == -1) && (l > 0 || tp > 0 || (uint32_t)r < t->gw || (uint32_t)b < t->gh))
         {
             // part of the surface: a render pass on it alone, cleared in the rectangle
@@ -1655,7 +1927,7 @@ struct Vk
             memcpy(save_rt, rt, sizeof rt);
             uint32_t save_ds = ds;
             for (auto& x : rt) x = Target();
-            rt[0] = {t->id, t->kind == 1 ? w[1] : 0, w[2]};
+            rt[0] = {w[0], t->kind == 1 ? w[1] : 0, w[2]};   // the D3D id (target_pass maps the back buffer again)
             ds = 0;
             if (target_pass())
             {
@@ -1961,6 +2233,7 @@ struct Vk
 
         // dynamic state
         float vp[6] = {(float)viewport[0], (float)viewport[1], (float)std::max(viewport[2], 1), (float)std::max(viewport[3], 1), zmin, zmax};
+        if (cur_sx != 1.f || cur_sy != 1.f) { vp[0] *= cur_sx; vp[1] *= cur_sy; vp[2] *= cur_sx; vp[3] *= cur_sy; }
         if (memcmp(vp, cur_vp, sizeof vp))
         {
             VkViewport v{vp[0], vp[1], vp[2], vp[3], vp[4], vp[5]};
@@ -1970,8 +2243,10 @@ struct Vk
         int32_t sc[4] = {0, 0, (int32_t)pw, (int32_t)ph};
         if (rs[RS_SCISSORTESTENABLE])
         {
-            sc[0] = std::max(scissor[0], 0); sc[1] = std::max(scissor[1], 0);
-            sc[2] = std::max(std::min(scissor[2], (int32_t)pw) - sc[0], 0); sc[3] = std::max(std::min(scissor[3], (int32_t)ph) - sc[1], 0);
+            int32_t q[4] = {scissor[0], scissor[1], scissor[2], scissor[3]};
+            if (cur_sx != 1.f || cur_sy != 1.f) scale_rect(q);
+            sc[0] = std::max(q[0], 0); sc[1] = std::max(q[1], 0);
+            sc[2] = std::max(std::min(q[2], (int32_t)pw) - sc[0], 0); sc[3] = std::max(std::min(q[3], (int32_t)ph) - sc[1], 0);
         }
         if (memcmp(sc, cur_sc, sizeof sc))
         {
@@ -2003,6 +2278,11 @@ struct Vk
             vkCmdPushConstants(cb, playout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, 4, &aref);
             cur_aref = aref;
         }
+        if (cur_fcs[0] != 1.f / cur_sx || cur_fcs[1] != 1.f / cur_sy)
+        {
+            cur_fcs[0] = 1.f / cur_sx; cur_fcs[1] = 1.f / cur_sy;
+            vkCmdPushConstants(cb, playout, VK_SHADER_STAGE_FRAGMENT_BIT, 8, 8, cur_fcs);
+        }
 
         // descriptor sets
         VkDescriptorSet set0;
@@ -2019,6 +2299,13 @@ struct Vk
             if (tsel[i])
             {
                 tsel[i]->used = serial;
+                texstream::State& st = tsel[i]->st;
+                if (st.pk)
+                {
+                    st.last_used = (uint32_t)serial;
+                    st.note(tex_need, (uint32_t)serial, bud.set.min_age);
+                    if (!st.asked && !st.in_flight && st.res > st.target()) { st.asked = true; stream_asks.push_back(tsel[i]->id); }
+                }
                 VkSampler smp = sampler(ss[i], tsel[i]->f.depth);
                 k.push_back((uint64_t)i); k.push_back((uint64_t)tsel[i]->view); k.push_back((uint64_t)smp);
             }
@@ -2049,6 +2336,7 @@ struct Vk
 
         // the draw
         for (uint32_t i = 0; i < nb; ++i) vkCmdBindVertexBuffers(cb, vb[i].binding, 1, &vbuf[i], &voff[i]);
+        if (nodraw) { ++drawn; ++tdraws_pass; return; }
         if (up && indexed)
         {
             vkCmdBindIndexBuffer(cb, up_ib, up_io, up_idx32 ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16);
@@ -2189,8 +2477,8 @@ struct Vk
 
     void stretch(const uint32_t* w)
     {
-        Tex* st = find_tex(w[0]);
-        Tex* dt = find_tex(w[7]);
+        Tex* st = find_tex(map_id(w[0]));
+        Tex* dt = find_tex(map_id(w[7]));
         if (!st || !dt || st->f.depth != dt->f.depth) return;
         if (st->f.depth && st->format != dt->format) return;
         if (st == dt) { warn("stretch within one texture skipped"); return; }
@@ -2198,8 +2486,8 @@ struct Vk
         int32_t sw = (int32_t)std::max(st->gw >> sl, 1u), sh = (int32_t)std::max(st->gh >> sl, 1u);
         int32_t dw = (int32_t)std::max(dt->gw >> dl, 1u), dh = (int32_t)std::max(dt->gh >> dl, 1u);
         int32_t sr[4] = {0, 0, sw, sh}, dr[4] = {0, 0, dw, dh};
-        if ((int32_t)w[5] != -1 && w[5]) { sr[0] = w[3]; sr[1] = w[4]; sr[2] = w[5]; sr[3] = w[6]; }
-        if ((int32_t)w[12] != -1 && w[12]) { dr[0] = w[10]; dr[1] = w[11]; dr[2] = w[12]; dr[3] = w[13]; }
+        if ((int32_t)w[5] != -1 && w[5]) { sr[0] = w[3]; sr[1] = w[4]; sr[2] = w[5]; sr[3] = w[6]; scale_tex_rect(st, sr); }
+        if ((int32_t)w[12] != -1 && w[12]) { dr[0] = w[10]; dr[1] = w[11]; dr[2] = w[12]; dr[3] = w[13]; scale_tex_rect(dt, dr); }
         VkCommandBuffer cb = touch(st);
         touch(dt);
         barrier(cb, st, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
@@ -2219,14 +2507,177 @@ struct Vk
             tstamp(cb, lb);
         }
     }
-    void resize(uint32_t w, uint32_t h)
+    void resize(uint32_t w, uint32_t h, uint32_t ww = 0, uint32_t wh = 0)
     {
+        if (const char* e = getenv("FNV_WORLD_RES")) { ww = (uint32_t)atoi(e); const char* x = strchr(e, 'x'); wh = x ? (uint32_t)atoi(x + 1) : 0; }
+        if (!ww || !wh || ww >= w || wh >= h) ww = wh = 0;
         auto it = tex.find(1);
-        if (it != tex.end() && it->second->w == w && it->second->h == h) return;
+        if (it != tex.end() && it->second->w == w && it->second->h == h && ww == world_w && wh == world_h) return;
+        close_pass();
+        world_w = 0; world_h = 0;               // the back buffer unscaled, its stand-in at the world size
+        bb_dw = w; bb_dh = h;
         uint32_t c[8] = {1, 3, 22, w, h, 1, 1, 1};
         create_texture(c);
+        world_w = ww; world_h = wh;
+        if (world_w)
+        {
+            uint32_t cw[8] = {kWorldBB, 3, 22, w, h, 1, 1, 1};
+            create_texture(cw);
+            vlog("[vk] world %ux%u under a native %ux%u interface\n", world_w, world_h, w, h);
+        }
+        ui_phase = false;
         viewport[0] = 0; viewport[1] = 0; viewport[2] = (int32_t)w; viewport[3] = (int32_t)h;
         vlog("[vk] back buffer %ux%u\n", w, h);
+    }
+    // OP_UI_BEGIN: the world is done; blit it into the native back buffer, the interface draws there
+    void ui_begin()
+    {
+        if (!world_w || ui_phase) return;
+        upscale_world();
+        ui_phase = true;
+        ui_depth_clear = true;
+    }
+    // Settings > Display "Anti-aliasing" (fnv_fxaa(), default FXAA): the world -> native upscale as one full-screen
+    // pass with FXAA (the GLES renderer's shader: 9 taps, edge-contrast early-out), instead of the linear blit.
+    int fx_state = 0;                                   // 0 not tried, 1 ready, -1 unavailable (blit)
+    VkDescriptorSetLayout fx_layout = VK_NULL_HANDLE;
+    VkPipelineLayout fx_playout = VK_NULL_HANDLE;
+    VkPipeline fx_pipe = VK_NULL_HANDLE;
+    VkRenderPass fx_rp = VK_NULL_HANDLE;
+    VkFormat fx_fmt = VK_FORMAT_UNDEFINED;
+    VkSampler fx_smp = VK_NULL_HANDLE;
+    VkDescriptorSet fx_set[kFrames] = {};
+    bool fx_init(Tex* d)
+    {
+        static const char* vsrc = "#version 450\nvoid main() { gl_Position = vec4(float(gl_VertexIndex == 1) * 4.0 - 1.0, "
+                                  "float(gl_VertexIndex == 2) * 4.0 - 1.0, 0.0, 1.0); }\n";
+        static const char* fsrc =
+            "#version 450\nprecision mediump float;\nlayout(set = 0, binding = 0) uniform mediump sampler2D t;\n"
+            "layout(push_constant) uniform P { highp vec4 r; } pc; // xy 1/src size, zw 1/dst size\n"
+            "layout(location = 0) out vec4 o;\n"
+            "void main() {\n"
+            "  highp vec2 uv = gl_FragCoord.xy * pc.r.zw; highp vec2 p = pc.r.xy;\n"
+            "  vec3 M = texture(t, uv).rgb;\n"
+            "  vec3 L = vec3(0.299, 0.587, 0.114);\n"
+            "  float nw = dot(texture(t, uv + vec2(-p.x, -p.y)).rgb, L), ne = dot(texture(t, uv + vec2(p.x, -p.y)).rgb, L);\n"
+            "  float sw = dot(texture(t, uv + vec2(-p.x, p.y)).rgb, L), se = dot(texture(t, uv + vec2(p.x, p.y)).rgb, L);\n"
+            "  float m = dot(M, L);\n"
+            "  float lo = min(m, min(min(nw, ne), min(sw, se))), hi = max(m, max(max(nw, ne), max(sw, se)));\n"
+            "  if (hi - lo < max(0.0312, hi * 0.125)) { o = vec4(M, 1.0); return; }\n"
+            "  vec2 dir = vec2(-((nw + ne) - (sw + se)), (nw + sw) - (ne + se));\n"
+            "  float red = max((nw + ne + sw + se) * 0.03125, 0.0078125);\n"
+            "  float rcpmin = 1.0 / (min(abs(dir.x), abs(dir.y)) + red);\n"
+            "  highp vec2 dd = clamp(dir * rcpmin, vec2(-8.0), vec2(8.0)) * p;\n"
+            "  vec3 a = 0.5 * (texture(t, uv + dd * (1.0 / 3.0 - 0.5)).rgb + texture(t, uv + dd * (2.0 / 3.0 - 0.5)).rgb);\n"
+            "  vec3 b = a * 0.5 + 0.25 * (texture(t, uv - dd * 0.5).rgb + texture(t, uv + dd * 0.5).rgb);\n"
+            "  float lb = dot(b, L);\n"
+            "  o = vec4((lb < lo || lb > hi) ? a : b, 1.0);\n}\n";
+        VkShaderModule vm = module(0, vsrc), fm = module(1, fsrc);
+        if (!vm || !fm) return false;
+        VkDescriptorSetLayoutBinding bd{0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
+        VkDescriptorSetLayoutCreateInfo li{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 1, &bd};
+        if (!ok(vkCreateDescriptorSetLayout(dev, &li, nullptr, &fx_layout), "FXAA set layout")) return false;
+        VkPushConstantRange pr{VK_SHADER_STAGE_FRAGMENT_BIT, 0, 16};
+        VkPipelineLayoutCreateInfo pl{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 1, &fx_layout, 1, &pr};
+        if (!ok(vkCreatePipelineLayout(dev, &pl, nullptr, &fx_playout), "FXAA pipeline layout")) return false;
+        Tex* att[5] = {d, nullptr, nullptr, nullptr, nullptr};
+        fx_rp = render_pass(att, 1, 0);
+        fx_fmt = d->format;
+        VkPipelineShaderStageCreateInfo st[2] = {
+            {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_VERTEX_BIT, vm, "main", nullptr},
+            {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_FRAGMENT_BIT, fm, "main", nullptr}};
+        VkPipelineVertexInputStateCreateInfo vi{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+        VkPipelineInputAssemblyStateCreateInfo ia{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO, nullptr, 0,
+                                                  VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, VK_FALSE};
+        VkPipelineViewportStateCreateInfo vps{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO, nullptr, 0, 1, nullptr, 1, nullptr};
+        VkPipelineRasterizationStateCreateInfo rz{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
+        rz.polygonMode = VK_POLYGON_MODE_FILL; rz.cullMode = VK_CULL_MODE_NONE; rz.lineWidth = 1;
+        VkPipelineMultisampleStateCreateInfo ms{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
+        ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+        VkPipelineDepthStencilStateCreateInfo dss{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
+        VkPipelineColorBlendAttachmentState ba{};
+        ba.colorWriteMask = 15;
+        VkPipelineColorBlendStateCreateInfo cbs{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
+        cbs.attachmentCount = 1; cbs.pAttachments = &ba;
+        VkDynamicState dyn[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
+        VkPipelineDynamicStateCreateInfo ds_{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO, nullptr, 0, 2, dyn};
+        VkGraphicsPipelineCreateInfo ci{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
+        ci.stageCount = 2; ci.pStages = st; ci.pVertexInputState = &vi; ci.pInputAssemblyState = &ia;
+        ci.pViewportState = &vps; ci.pRasterizationState = &rz; ci.pMultisampleState = &ms; ci.pDepthStencilState = &dss;
+        ci.pColorBlendState = &cbs; ci.pDynamicState = &ds_; ci.layout = fx_playout; ci.renderPass = fx_rp;
+        if (!ok(vkCreateGraphicsPipelines(dev, pcache, 1, &ci, nullptr, &fx_pipe), "FXAA pipeline")) return false;
+        VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, (uint32_t)kFrames};
+        VkDescriptorPoolCreateInfo pci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0, (uint32_t)kFrames, 1, &ps};
+        VkDescriptorPool pool;
+        if (!ok(vkCreateDescriptorPool(dev, &pci, nullptr, &pool), "FXAA pool")) return false;
+        for (int i = 0; i < kFrames; ++i)
+        {
+            VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, pool, 1, &fx_layout};
+            if (vkAllocateDescriptorSets(dev, &ai, &fx_set[i]) != VK_SUCCESS) return false;
+        }
+        VkSamplerCreateInfo si{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+        si.magFilter = si.minFilter = VK_FILTER_LINEAR;
+        si.addressModeU = si.addressModeV = si.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        if (!ok(vkCreateSampler(dev, &si, nullptr, &fx_smp), "FXAA sampler")) return false;
+        vlog("[vk] FXAA on the world upscale\n");
+        return true;
+    }
+    bool fx_upscale(Tex* s, Tex* d)
+    {
+        if (!fx_state) fx_state = fx_init(d) ? 1 : -1;
+        if (fx_state < 0 || d->format != fx_fmt) return false;
+        VkCommandBuffer cb = touch(s);
+        touch(d);
+        barrier(cb, s, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+        barrier(cb, d, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
+        VkDescriptorSet set = fx_set[serial % kFrames];
+        VkDescriptorImageInfo ii{fx_smp, s->view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+        VkWriteDescriptorSet wr{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set, 0, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &ii, nullptr, nullptr};
+        vkUpdateDescriptorSets(dev, 1, &wr, 0, nullptr);
+        VkImageView view = att_view(d, 0, 0);
+        std::vector<uint64_t> fk = {(uint64_t)fx_rp, (uint64_t)view, d->gw, d->gh};
+        VkFramebuffer& fb = framebuffers[fk];
+        if (!fb)
+        {
+            VkFramebufferCreateInfo fi{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO, nullptr, 0, fx_rp, 1, &view, d->gw, d->gh, 1};
+            if (!ok(vkCreateFramebuffer(dev, &fi, nullptr, &fb), "vkCreateFramebuffer(FXAA)")) return false;
+        }
+        VkRenderPassBeginInfo bi{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, nullptr, fx_rp, fb, {{0, 0}, {d->gw, d->gh}}, 0, nullptr};
+        vkCmdBeginRenderPass(cb, &bi, VK_SUBPASS_CONTENTS_INLINE);
+        vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, fx_pipe);
+        VkViewport vp{0, 0, (float)d->gw, (float)d->gh, 0, 1};
+        VkRect2D sc{{0, 0}, {d->gw, d->gh}};
+        vkCmdSetViewport(cb, 0, 1, &vp);
+        vkCmdSetScissor(cb, 0, 1, &sc);
+        vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, fx_playout, 0, 1, &set, 0, nullptr);
+        float r[4] = {1.0f / s->gw, 1.0f / s->gh, 1.0f / d->gw, 1.0f / d->gh};
+        vkCmdPushConstants(cb, fx_playout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, 16, r);
+        vkCmdDraw(cb, 3, 1, 0, 0);
+        vkCmdEndRenderPass(cb);
+        tstamp(cb, "FXAA upscale");
+        // the game's draws rebind everything after this (as at the start of a frame)
+        cur_pipe = VK_NULL_HANDLE; cur_set0 = cur_set1 = VK_NULL_HANDLE;
+        for (auto& o : cur_offs) o = ~0u;
+        cur_vp[0] = -1; cur_sc[0] = -1; cur_aref = -1; cur_bias[0] = ~0u; cur_bf = ~0u; cur_fcs[0] = -1;
+        for (auto& x : cur_st) x = ~0u;
+        return true;
+    }
+    void upscale_world()
+    {
+        Tex* s = find_tex(kWorldBB);
+        Tex* d = find_tex(1);
+        if (!s || !d) return;
+        close_pass();
+        if (fnv_fxaa() && fx_upscale(s, d)) return;
+        VkCommandBuffer cb = touch(s);
+        touch(d);
+        barrier(cb, s, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+        barrier(cb, d, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+        VkImageBlit b{};
+        b.srcSubresource = b.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        b.srcOffsets[1] = {(int32_t)s->gw, (int32_t)s->gh, 1};
+        b.dstOffsets[1] = {(int32_t)d->gw, (int32_t)d->gh, 1};
+        vkCmdBlitImage(cb, s->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, d->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &b, VK_FILTER_LINEAR);
     }
 
     static const uint8_t* glyph(char c)
@@ -2249,18 +2700,21 @@ struct Vk
         if (ov_text.empty()) return nullptr;
         if (ov_text == ov_drawn && ov && ov->img) return ov.get();
         ov_drawn = ov_text;
-        int scale = swap_ext.height >= 400 ? 2 : 1, n = (int)ov_text.size();
+        bool hot = ov_text[0] == '\x01';                                   // thermal throttling: red text
+        const char* txt = ov_text.c_str() + hot;
+        int scale = swap_ext.height >= 400 ? 2 : 1, n = (int)ov_text.size() - hot;
+        uint32_t ink = hot ? 0xffff3030u : 0xffffffffu;                           // BGRA bytes (A8R8G8B8)
         uint32_t w = (uint32_t)((n * 6 + 3) * scale), h = (uint32_t)(11 * scale);
-        std::vector<uint32_t> px((size_t)w * h, 0xff000000u);              // opaque black box, white text
+        std::vector<uint32_t> px((size_t)w * h, 0xff000000u);              // opaque black box, white (or red) text
         for (int i = 0; i < n; ++i)
         {
-            const uint8_t* g = glyph(ov_text[i]);
+            const uint8_t* g = glyph(txt[i]);
             for (int y = 0; y < 7; ++y)
                 for (int x = 0; x < 5; ++x)
                     if (g[y] >> (4 - x) & 1)
                         for (int sy = 0; sy < scale; ++sy)
                             for (int sx = 0; sx < scale; ++sx)
-                                px[(size_t)((2 + y) * scale + sy) * w + (2 + i * 6 + x) * scale + sx] = 0xffffffffu;
+                                px[(size_t)((2 + y) * scale + sy) * w + (2 + i * 6 + x) * scale + sx] = ink;
         }
         if (!ov || ov->gw != w)
         {
@@ -2337,6 +2791,8 @@ void Vk::present()
 {
     if (g_pal_occlusion) { occ_capture(); occ_collect(); ds_draws.clear(); }
     close_pass();
+    if (world_w && !ui_phase) upscale_world();     // no interface this frame (loading screens): the world alone
+    ui_phase = false;
     Frame& f = cur();
     VkCommandBuffer cb = main_cb();
     uint32_t idx = 0;
@@ -2424,12 +2880,20 @@ void Vk::present()
              (unsigned long long)pass_breaks, pipelines.size(), pipe_ms, (unsigned long long)clears, (unsigned long long)clears_partial);
         vlog("[vk] %zu textures in %.1f MB "
              "(%zu blocks), %zu buffers in %.1f MB (%zu blocks); uploads %llu (%.1f MB, %llu in-frame), buffer renames %llu; "
-             "pack %llu hits, %llu encoded (%.0f ms); shaders %llu compiled (%.0f ms), %llu from cache, %llu failed; programs %llu, "
+             "pack %llu hits, %llu encoded (%.0f ms), textures from mip chains %llu (%.1f MB); shaders %llu compiled (%.0f ms), %llu from cache, %llu failed; programs %llu, "
              "%llu unusable\n",
              live_tex, pools[0].live / 1048576.0, pools[0].blocks.size(), bufs.size(), pools[1].live / 1048576.0,
              pools[1].blocks.size(), (unsigned long long)uploads, upload_bytes / 1048576.0, (unsigned long long)inline_uploads,
-             (unsigned long long)renames, (unsigned long long)pack_hits, (unsigned long long)pack_misses, encode_ms, (unsigned long long)sh_compiled, sh_ms, (unsigned long long)sh_cached,
+             (unsigned long long)renames, (unsigned long long)pack_hits, (unsigned long long)pack_misses, encode_ms,
+             (unsigned long long)chain_textures, chain_bytes / 1048576.0, (unsigned long long)sh_compiled, sh_ms, (unsigned long long)sh_cached,
              (unsigned long long)sh_failed, (unsigned long long)prog_ok, (unsigned long long)prog_bad);
+        if (bud.set.on && bud.next_uid > 1)
+            vlog("[vk] texture streaming: %.1f of %.0f MB resident, %.1f MB in flight; %llu reads (%llu short of the wanted size), "
+                 "%llu swaps (%.1f MB), %llu evictions, %llu shrinks, %llu dropped, %llu new; loader %.0f ms for %.1f MB\n",
+                 bud.resident / 1048576.0, bud.set.budget / 1048576.0, bud.pending / 1048576.0, (unsigned long long)bud.requests,
+                 (unsigned long long)bud.partial, (unsigned long long)bud.swaps, bud.swap_bytes / 1048576.0,
+                 (unsigned long long)bud.evictions, (unsigned long long)bud.shrinks, (unsigned long long)bud.dropped, (unsigned long long)bud.firsts, loader.read_ms(), loader.read_bytes() / 1048576.0);
+        if (rt_linear) vlog("[vk] colour render targets: %u linear, %u optimal (format without linear support)\n", rt_linear_n, rt_optimal_n);
     }
     if (serial % 600 == 0) save_pipeline_cache();
     begin_frame();
@@ -2536,6 +3000,12 @@ Vk* vk_create(SDL_Window* win, int window_w, int window_h)
     v->cache_dir = getenv("FNV_VK_SHADER_CACHE") ? getenv("FNV_VK_SHADER_CACHE") : "vkshaders";
     mkdir(v->cache_dir.c_str(), 0755);
     if (const char* s = getenv("FNV_TEX_SKIP")) v->tex_skip = (uint32_t)atoi(s);
+    v->bud.set.load();
+    v->tex_max = v->bud.set.on ? 0 : 256;            // streaming: size from the screen and the budget, no cap
+    if (const char* s = getenv("FNV_TEX_MAX")) v->tex_max = (uint32_t)atoi(s);
+    v->tex_max_low = v->tex_max / 2;
+    if (const char* s = getenv("FNV_TEX_MAX_LOW")) v->tex_max_low = (uint32_t)atoi(s);
+    if (const char* s = getenv("FNV_VK_RT_LINEAR")) v->rt_linear = atoi(s) != 0;
     v->load_packs();
     v->no_textures = v->packs.empty();
     if (const char* s = getenv("FNV_GFX_NOTEX")) v->no_textures = atoi(s) != 0;
@@ -2560,7 +3030,7 @@ Vk* vk_create(SDL_Window* win, int window_w, int window_h)
         vkCreateDescriptorSetLayout(v->dev, &l0, nullptr, &v->ubo_layout);
         vkCreateDescriptorSetLayout(v->dev, &l1, nullptr, &v->tex_layout);
         VkDescriptorSetLayout sets[2] = {v->ubo_layout, v->tex_layout};
-        VkPushConstantRange pc{VK_SHADER_STAGE_FRAGMENT_BIT, 0, 4};
+        VkPushConstantRange pc{VK_SHADER_STAGE_FRAGMENT_BIT, 0, 16};   // u_alpha_ref, u_fcs
         VkPipelineLayoutCreateInfo pl{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 2, sets, 1, &pc};
         if (!ok(vkCreatePipelineLayout(v->dev, &pl, nullptr, &v->playout), "vkCreatePipelineLayout")) return nullptr;
         VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1024};
@@ -2685,8 +3155,11 @@ void vk_packet(Vk* v, uint32_t op, const uint32_t* w, uint32_t bytes)
     case OP_SCISSOR: for (int i = 0; i < 4; ++i) v->scissor[i] = (int32_t)w[i]; break;
     case OP_CLEAR: if (g_pal_occlusion) v->occ_on_clear(w); v->clear(w); break;
     case OP_COLOR_FILL: v->color_fill(w); break;
+    case OP_OCC_MARK: break;   // GLES only for now (capturing here would end the render pass mid-frame)
     case OP_STRETCH: v->stretch(w); break;
-    case OP_RESIZE: if (w[0] && w[1]) v->resize(w[0], w[1]); break;
+    case OP_RESIZE: if (w[0] && w[1]) v->resize(w[0], w[1], bytes >= 16 ? w[2] : 0, bytes >= 16 ? w[3] : 0); break;
+    case OP_TEX_NEED: v->tex_need = w[0]; break;
+    case OP_UI_BEGIN: v->ui_begin(); break;
     case OP_DRAW: case OP_DRAW_INDEXED: case OP_DRAW_UP: case OP_DRAW_INDEXED_UP: v->draw(op, w, bytes); break;
     default: break;
     }

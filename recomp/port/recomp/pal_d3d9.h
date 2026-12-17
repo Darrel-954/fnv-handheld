@@ -46,7 +46,17 @@ enum D3dOp : uint32_t
     OP_SHADER_CONST_B = 34,     // stage, start register, count, u32 bool[count]
     OP_READ_BUFFER = 35,        // id, offset, size, destination (guest address), sequence number: copy back, then
                                 // store the number in g_pal_readback_done
+    OP_OCC_MARK = 36,           // (no words) the main view's opaque geometry is done: the next draws are its sorted
+                                // transparent passes (fnv_hooks.cpp, BSShaderAccumulator::SortAlphaPasses)
+    OP_UI_BEGIN = 37,           // (no words) the interface starts drawing (InterfaceManager::DrawInterface_Screen): a
+                                // renderer with a lower world resolution upscales the world into the back buffer here
+    OP_DBG_TINT = 38,           // rgba8 (alpha = strength, 0 = none): FNV_PC_VIS overlay colour for the next draws
+    OP_TEX_NEED = 39,           // pixels: the largest texture side the next draws can show (their object's projected
+                                // diameter, times FNV_TEX_NEED_BIAS); 0 = unknown (full size); sent when it changes
 };
+// OP_RESIZE carries two more words when the world renders below the back buffer's size: world width, height
+// (g_pal_world_w/h, set by the Resolution option in fnv_hooks.cpp; 0 = the back buffer's size)
+extern uint32_t g_pal_world_w, g_pal_world_h;
 // Buffer read-back (OP_READ_BUFFER): only a renderer that answers it sets g_pal_buf_readback (the Linux GLES one);
 // without it every vertex/index buffer keeps its CPU copy.
 extern std::atomic<bool> g_pal_buf_readback;
@@ -75,3 +85,13 @@ uint32_t pal_d3d_format_bytes(uint32_t fmt, uint32_t w, uint32_t h, uint32_t* ro
 
 // The game opened a shader package: note its water surface pixel shaders (OP_CREATE_SHADER flag 0x100).
 void pal_d3d9_shader_package(const char* path);
+void pal_d3d9_occ_mark();             // emits OP_OCC_MARK (fnv_hooks.cpp)
+void pal_d3d9_dbg_tint(uint32_t rgba);   // emits OP_DBG_TINT (fnv_hooks.cpp, FNV_PC_VIS)
+void pal_d3d9_ui_begin();             // emits OP_UI_BEGIN (fnv_hooks.cpp)
+// Texture streaming (gfx_stream.h): the projected radius, in normalised device units (x, y), of the object whose pass
+// draws next (fnv_hooks.cpp, BSBatchRenderer::RenderPassImmediately); negative = unknown / reaches the camera (full
+// size). Draws carry it to the renderer as OP_TEX_NEED.
+void pal_d3d9_tex_need(float rx, float ry);
+// The Texture Size option (0 Large, 1 Medium, 2 Small; fnv_hooks.cpp texpool): the renderers' streaming budget
+// (gfx_stream.h, 96 / 64 / 32 MB unless FNV_TEX_BUDGET_MB is set)
+extern std::atomic<uint32_t> g_pal_tex_pool;

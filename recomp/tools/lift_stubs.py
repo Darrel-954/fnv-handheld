@@ -634,7 +634,7 @@ class Lifter:
         if mnem == 'leave':
             return 's.esp = s.ebp; s.ebp = POP();'
         if mnem == 'frndint':
-            return 'ST(0) = nearbyint(ST(0));'
+            return 'ST(0) = fnv_x87_round(ST(0));'                # by the control word's rounding mode
         if mnem == 'sahf':
             return 'SAHF();'
         if mnem == 'jmp' and ops.strip() in REG32:
@@ -794,9 +794,9 @@ class Lifter:
         if mnem in ('fnstsw', 'fstsw') and P and P[0][0] == 'mem':
             return 'M16(%s) = (uint16_t)FSW();' % P[0][2]
         if mnem in ('fnstcw', 'fstcw') and P and P[0][0] == 'mem':
-            return 'M16(%s) = 0x027fu;' % P[0][2]
-        if mnem == 'fldcw':
-            return ''                                              # rounding/precision control is not modelled
+            return 'M16(%s) = fnv_fpucw();' % P[0][2]
+        if mnem == 'fldcw' and P and P[0][0] == 'mem':
+            return 'fnv_fpucw() = M16(%s);' % P[0][2]              # rounding control is modelled (fnv_x87_round)
         if mnem in ('fld', 'fild', 'fst', 'fstp', 'fistp', 'fist', 'fadd', 'fmul', 'fsub', 'fsubr', 'fdiv', 'fdivr',
                     'fcom', 'fcomp'):
             o = P[0]
@@ -805,7 +805,7 @@ class Lifter:
             if mnem == 'fild':
                 return 'FPUSH((double)(int%d_t)M%d(%s));' % (o[1], o[1], o[2])
             if mnem in ('fist', 'fistp'):
-                return 'M%d(%s) = (uint%d_t)(int%d_t)lrint(ST(0));%s' % (o[1], o[2], o[1], o[1],
+                return 'M%d(%s) = (uint%d_t)(int%d_t)(int64_t)fnv_x87_round(ST(0));%s' % (o[1], o[2], o[1], o[1],
                                                                         ' FPOP();' if mnem == 'fistp' else '')
             load = {32: 'MF(%s)', 64: 'MD(%s)'}.get(o[1])
             if load is None:

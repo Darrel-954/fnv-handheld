@@ -315,7 +315,7 @@ void pal_start_tick(FnvCpu& s)
     // the loading screen (1007) is visible; the flag is read per frame at draw time.
     if (const int ism = fnv_imagespace_mode())
     {
-        bool want = ism == kImageSpaceOn;
+        bool want = ism == kImageSpaceOn || ism == kImageSpaceOffUi;
         if (ism == kImageSpaceMenus)
             for (int i = 1001; i <= 1084 && !want; ++i)
                 if (i != 1004 && i != 1007 && M8(0x011f308fu + i)) want = true;

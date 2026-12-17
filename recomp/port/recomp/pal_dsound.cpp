@@ -47,6 +47,7 @@ struct Buffer
     double mixpos = 0;            // mixer read position in frames
 };
 std::mutex g_mx;
+const bool g_dslog = getenv("FNV_DSOUND_LOG") && atoi(getenv("FNV_DSOUND_LOG"));   // every Play/Stop/end (diagnostics)
 std::vector<Buffer*> g_buffers;   // every secondary buffer, for the mixer
 float g_listener[3] = {0, 0, 0};
 float g_front[3] = {0, 0, 1}, g_top[3] = {0, 1, 0};   // listener orientation (DirectSound defaults: +z ahead, +y up)
@@ -64,6 +65,7 @@ uint32_t play_pos(Buffer* b)
     uint64_t bytes = (now_ms() - b->started) * rate / 1000 + b->start_pos;
     if (!b->looping && bytes >= b->size)
     {
+        if (g_dslog && b->playing) { char m[80]; snprintf(m, sizeof m, "[dsound] end %08x (time)\n", b->obj); fnv_host_log(m); }
         b->playing = false;
         b->start_pos = 0;
         return 0;
@@ -133,12 +135,12 @@ void b_Play(FnvCpu& s)
     std::lock_guard<std::mutex> lk(g_mx);
     Buffer* b = buf(s);
     static int logged = 0;
-    if (logged < 3)
+    if (logged < 3 || g_dslog)
     {
         ++logged;
         char m[200];
-        snprintf(m, sizeof m, "[dsound] Play %08x: %u Hz %u ch %u bit, %u bytes, vol %d, flags %08x, 3d %d%c", A(0), b->rate,
-                 b->channels, b->bits, b->size, b->volume, b->flags, b->is3d ? 1 : 0, 10);
+        snprintf(m, sizeof m, "[dsound] Play %08x: %u Hz %u ch %u bit, %u bytes, vol %d, flags %08x, 3d %d, play flags %u%c", A(0), b->rate,
+                 b->channels, b->bits, b->size, b->volume, b->flags, b->is3d ? 1 : 0, A(3), 10);
         fnv_host_log(m);
     }
     if (!b->playing) { b->started = now_ms(); b->mixpos = b->block ? b->start_pos / b->block : 0; }
@@ -150,6 +152,7 @@ void b_Stop(FnvCpu& s)
 {
     std::lock_guard<std::mutex> lk(g_mx);
     Buffer* b = buf(s);
+    if (g_dslog) { char m[80]; snprintf(m, sizeof m, "[dsound] Stop %08x playing %d\n", A(0), b->playing ? 1 : 0); fnv_host_log(m); }
     b->start_pos = play_pos(b);
     b->playing = false;
     RET(0, 1);

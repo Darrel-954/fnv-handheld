@@ -4,17 +4,32 @@
 //
 // File (all little-endian):
 //   header  { char magic[8] "FNVETC2\0"; u32 version; u32 count; u32 skip; u32 reserved; }   24 bytes
+//   (v2) ext  ExtV2                                                                          48 bytes
 //   index   count x Entry, sorted by (hash, w, h)                                           32 bytes each
+//   (v2) chains, keys, refs (u32 indices into the index: a chain's levels)
 //   data    the ETC2/EAC levels, each a whole level (4x4 blocks, rows of blocks)
 // `skip`: top mip levels left out of textures whose largest side is >= 512 (the renderer's FNV_TEX_SKIP rule).
+//
+// Version 2 adds mip chains for streaming: a 2D texture larger than `keymax` gets a Chain (its levels from the top the
+// pack holds, `max_size` or less, down to the smallest the source has, as indices into the index), found by the hash
+// of any one of its levels whose largest side is <= keymax (and >= 16): a Key. The shrunk archives keep only those small levels of such
+// textures, so the game loads a few KB per texture and the renderer builds the real one from the chain. Keys that
+// would name two different chains are left out (the texpack tool lists the textures it could not key that way, and
+// those keep their larger levels in the archives). v1 packs still load (no chains).
 #pragma once
+#include <fcntl.h>
 #include <stdint.h>
 #include <string.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <string>
+#include <vector>
 
 namespace texpack {
 
 const char kMagic[8] = {'F', 'N', 'V', 'E', 'T', 'C', '2', 0};
-const uint32_t kVersion = 1;
+const uint32_t kVersion = 2, kVersionMin = 1;
 
 // GL formats (GLES 3.0 core)
 const uint32_t GL_ETC2_RGB8 = 0x9274, GL_ETC2_RGBA8_EAC = 0x9278, GL_EAC_R11 = 0x9270, GL_EAC_RG11 = 0x9272;
@@ -29,6 +44,29 @@ struct Entry
     uint32_t size;          // bytes of data
     uint64_t offset;        // from the start of the file
 };
+// v2: right after the header; offsets from the start of the file
+struct ExtV2
+{
+    uint32_t chains, keys, refs, keymax;    // counts; keymax: largest side of a keyed level
+    uint32_t max_size, reserved;            // largest side of a chain's top level
+    uint64_t chain_off, key_off, ref_off;
+};
+struct Chain
+{
+    uint16_t w, h;          // the top level the pack holds
+    uint32_t glfmt;
+    uint32_t first_ref;     // refs [first_ref, first_ref + levels): index entries, top level first
+    uint16_t levels;
+    uint16_t src_log2;      // log2 of the source texture's largest side (the levels above w x h left out); | kChainLow
+};
+// Chain::src_log2 flag: a normal map (*_n.dds) or distant-terrain texture (textures\landscape\lod), which the shrunk
+// archives kept at half the size of the rest; the renderer caps it at FNV_TEX_MAX_LOW (default half of FNV_TEX_MAX)
+const uint16_t kChainLow = 0x8000;
+struct Key { uint64_t hash; uint16_t w, h; uint32_t chain; };   // sorted by (hash, w, h)
+static_assert(sizeof(ExtV2) == 48, "ext layout");
+static_assert(sizeof(Chain) == 16, "chain layout");
+static_assert(sizeof(Key) == 16, "key layout");
+const uint32_t kKeyMin = 16;            // smaller levels are too alike between textures to name one
 static_assert(sizeof(Header) == 24, "header layout");
 static_assert(sizeof(Entry) == 32, "entry layout");
 
@@ -135,6 +173,89 @@ inline void decode(uint32_t f, const uint8_t* src, size_t srclen, uint32_t w, ui
                     else { d[0] = red[i]; d[1] = bc5 ? green[i] : 0; d[2] = 0; d[3] = 255; }
                 }
         }
+}
+
+// a pack opened by the renderer: the tables in memory, the level data read on demand (pread on fd)
+struct PackFile
+{
+    int fd = -1;
+    std::string path;
+    uint32_t version = 0, skip = 0, keymax = 0, max_size = 0;
+    std::vector<Entry> idx;
+    std::vector<Chain> chains;
+    std::vector<Key> keys;
+    std::vector<uint32_t> refs;
+
+    // null when it loaded, else why not
+    const char* load(const std::string& p)
+    {
+        path = p;
+        fd = ::open(p.c_str(), O_RDONLY);
+        if (fd < 0) return "cannot open";
+        Header h;
+        if (pread(fd, &h, sizeof h, 0) != (ssize_t)sizeof h || memcmp(h.magic, kMagic, 8) || h.version < kVersionMin ||
+            h.version > kVersion)
+            return fail("not a texture pack of a known version");
+        version = h.version; skip = h.skip;
+        off_t at = sizeof h;
+        ExtV2 x = {};
+        if (version >= 2)
+        {
+            if (pread(fd, &x, sizeof x, at) != (ssize_t)sizeof x) return fail("short file");
+            at += sizeof x;
+            keymax = x.keymax; max_size = x.max_size;
+        }
+        if (!read_table(idx, h.count, at)) return fail("short file");
+        if (version >= 2 && (!read_table(chains, x.chains, (off_t)x.chain_off) || !read_table(keys, x.keys, (off_t)x.key_off) ||
+                             !read_table(refs, x.refs, (off_t)x.ref_off)))
+            return fail("short file");
+        for (const Chain& c : chains)
+            if ((uint64_t)c.first_ref + c.levels > refs.size()) return fail("bad chain");
+        for (uint32_t r : refs) if (r >= idx.size()) return fail("bad chain");
+        for (const Key& k : keys) if (k.chain >= chains.size()) return fail("bad key");
+        return nullptr;
+    }
+    const Entry* find(uint64_t hash, uint32_t w, uint32_t h, uint32_t glfmt) const
+    {
+        auto it = std::lower_bound(idx.begin(), idx.end(), hash, [](const Entry& e, uint64_t v) { return e.hash < v; });
+        for (; it != idx.end() && it->hash == hash; ++it)
+            if (it->w == w && it->h == h && (!glfmt || it->glfmt == glfmt)) return &*it;
+        return nullptr;
+    }
+    // the chain one of whose small levels this is
+    const Chain* find_chain(uint64_t hash, uint32_t w, uint32_t h) const
+    {
+        auto it = std::lower_bound(keys.begin(), keys.end(), hash, [](const Key& k, uint64_t v) { return k.hash < v; });
+        for (; it != keys.end() && it->hash == hash; ++it)
+            if (it->w == w && it->h == h) return &chains[it->chain];
+        return nullptr;
+    }
+    const Entry& level(const Chain& c, uint32_t i) const { return idx[refs[c.first_ref + i]]; }
+
+private:
+    template <class T> bool read_table(std::vector<T>& v, uint32_t n, off_t at)
+    {
+        v.resize(n);
+        size_t bytes = (size_t)n * sizeof(T);
+        return !bytes || pread(fd, v.data(), bytes, at) == (ssize_t)bytes;
+    }
+    const char* fail(const char* why)
+    {
+        if (fd >= 0) ::close(fd);
+        fd = -1;
+        return why;
+    }
+};
+
+// the first chain level to use: `tex_skip` levels off a chain whose top is >= 512 (the FNV_TEX_SKIP rule), then down
+// to `max_side` (`max_low` for kChainLow chains; 0: no limit); at least one level stays
+inline uint32_t chain_start(const Chain& c, uint32_t tex_skip, uint32_t max_side, uint32_t max_low)
+{
+    if (c.src_log2 & kChainLow) max_side = max_low;
+    uint32_t s = 0, md = c.w > c.h ? c.w : c.h;
+    if (tex_skip && md >= 512) s = tex_skip;
+    while (max_side && s + 1 < c.levels && ((uint32_t)(c.w >> s) > max_side || (uint32_t)(c.h >> s) > max_side)) ++s;
+    return s + 1 <= c.levels ? s : c.levels - 1;
 }
 
 }  // namespace texpack

@@ -5,9 +5,13 @@
 00c44c40   # BSParallelTaskManager::RunTask: serialised (concurrent callers crashed the game on firing a gun)
 00c4f070   # NiCullingProcess::Process(camera, scene, set): occlusion culling, the main pass (pal_occlusion.h)
 00c4ee90   # BSCullingProcess::Process(NiAVObject*): occlusion culling, the per-object test
+00c39890   # BSMultiBoundRoom::OnVisible: parallel culling of interior rooms (parcul rooms)
+00663ae0   # BSFaceGenNiNode::OnVisible: parallel culling of NPC heads on workers (parcul faces)
 00974960   # UpdateTempEffect: FNV_TEMPFX_LOG diagnosis (impact smoke that never goes away)
 007cc6e0   # StartMenu::CreateMenuElements: adds Settings > Display > Image Space (Off/On)
-00b994f0   # BSBatchRenderer::RenderPassImmediately: FNV_PASS_LOG pass statistics
+00b994f0   # BSBatchRenderer::RenderPassImmediately: FNV_PASS_LOG pass statistics, texture streaming size (texneed)
+007d1b40   # SettingsMenu_TextureSize: Texture Size picks the streaming budget, applied live (texpool)
+00789820   # LoadingMenu::Update: skipped when the loading menu is already gone (loading-thread race, null this)
 00bdf790   # BSShaderPPLightingProperty::GetRenderPasses_2x: FNV_MAX_LIGHTS cap (single-pass lighting in light-heavy interiors)
 00878110   # MemoryManager::GetMainThreadMemoryProblemPassSignal: port raises the signal so the game runs its own reclaim GC
 00e8bff0   # NiDX9VertexBufferManager::LockVB: write into the lock pointer directly (no staging copy in and out)
@@ -17,3 +21,65 @@
 00e76770   # NiDX9ShaderDeclaration::PackUntransformedVB: FNV_HOOK_STATS pack count
 00453860   # TES::LockHavokUpdateMT: FNV_HAVOK_SERIALISE replaces the MT no-op with a real mutex (cell-change vs Havok race)
 00cb55d0   # hkpWorldOperationUtil::cleanupDirtyIslands: FNV_HAVOK_STRIP drops corrupt islands from the dirty list before the sort (Havok cell-change null crash)
+00b8b3f0   # ImageSpaceManager::PrepareEndOfFrameEffects: FNV_IMAGESPACE=offui empties the effect list so the pass blits (no post-processing) while the UI still composites
+00c1ae40   # NiParticleSystem::UpdateSystem: FNV_PART_CULL skips off-screen emitters (interior ambient particles)
+0086f640   # TESMain_OnIdle_UpdateAudio: FNV_AUDIO_THROTTLE=n updates audio every n-th frame
+006c3640   # NavMeshObstacleManager::Update: FNV_OBS_THROTTLE=n runs every n-th frame (AI-thread-1 post-render critical path)
+00c3a5e0   # BSMultiBoundNode::UpdateUpwardPass: FNV_UPWARD_SKIP skips unchanged-bound nodes without a provider
+00c47250   # BSMultiBoundNode::UpdateWorldBound: FNV_MB_DEDUP suppresses the redundant second merge in one upward pass
+007134d0   # InterfaceManager::DrawInterface_Screen: marks the per-frame UI window for FNV_UI_NATIVE routing
+00a5dd70   # NiNode::UpdateDownwardPass: FNV_REF_SKIP skips idle off-screen refs (default off)
+00a59f90   # NiAVObject::UpdateDownwardPass: FNV_REF_SKIP skips idle off-screen refs (default off)
+0092f260   # MobileObject::Move: FNV_MOVE_STATS counts moves per reference and their navmesh searches (passthrough)
+00696cf0   # NavMesh::FindClosestTriangleForLocation: FNV_MOVE_STATS calls and time (passthrough)
+00551890   # TESObjectCELL::UpdateManagedNodes: marks the cell-animation pass for FNV_ANIM_THROTTLE
+00b63a50   # BSShaderAccumulator::SortAlphaPasses: main camera -> OP_OCC_MARK (occlusion map before the transparent passes)
+00b4ea20   # BSFadeNode::UpdateSelectedDownwardPass: FNV_ANIM_THROTTLE caps off-screen/far cell animated objects at 10 Hz
+005bf9a0   # BSFogProperty::SetDistance: FNV_DD_FOG pulls the fog in before the Strip Low draw-distance cull
+00c4f1d0   # BSCullingProcess::AppendVirtual: FNV_PRECOMB_STATS visible geometry collection
+0043f8d0   # NiMatrix3::operator*(NiMatrix3): FNV_FASTMATH native (default on)
+004b4500   # NiMatrix3::operator*(NiPoint3): FNV_FASTMATH native
+00439e90   # NiPoint3::operator+: FNV_FASTMATH native
+00439ef0   # NiPoint3::operator-: FNV_FASTMATH native
+00476930   # NiMatrix3::GetRow: FNV_FASTMATH native
+004b6160   # NiPlane::Distance: FNV_FASTMATH native
+004b6100   # NiBound::WhichSide: FNV_FASTMATH native
+0049da80   # NiPlane::WhichSide(point): FNV_FASTMATH native
+00a67090   # NiGeometryData::MarkAsChanged: FNV_PACK_MT changed models, FNV_PACK_DIAG timeline
+00e8c0d0   # NiDX9VertexBufferManager::CopyAndRelease: FNV_PACK_MT workers unlock without the manager's critical section
+00e8bfa0   # NiDX9VertexBufferManager::AllocateBufferSpace: FNV_PACK_MT check (must not run on a worker)
+009dc590   # ActorMover::UpdateMovement: FNV_MOVE_TRACE call counts (passthrough)
+009e16e0   # DetailedActorPathHandler::NoPathUpdate: FNV_MOVE_TRACE call counts (passthrough)
+009e7d70   # DetailedActorPathHandler::UpdateRotation: FNV_MOVE_TRACE call counts (passthrough)
+009e0930   # DetailedActorPathHandler::TurnToAngle: FNV_MOVE_TRACE log (passthrough)
+009e0a00   # DetailedActorPathHandler::UpdateMovementState: FNV_MOVE_TRACE sub-state 6 -> 5 log (passthrough)
+009dd1c0   # ActorMover stop-moving helper (from Update_009dc120 on bStopMovementNextUpdate): FNV_MOVE_TRACE event (passthrough)
+009dd2d0   # ActorMover process-level-change helper: FNV_MOVE_TRACE event (passthrough)
+009e0470   # DetailedActorPathHandler::UpdatePathTravel: FNV_MOVE_TRACE event (passthrough)
+009e1d50   # DetailedActorPathHandler::UpdateWhilePlayerWaits: FNV_MOVE_TRACE event (passthrough)
+009e39c0   # DetailedActorPathHandler::SetInitialPathState: FNV_MOVE_TRACE event (passthrough)
+009dd150   # ActorMover::ClearMovementPath (stop moving, sets bStopMovementNextUpdate): FNV_MOVE_TRACE event + caller chain (passthrough)
+00936a20   # MobileObject::SayToCallBack (a spoken line's sound completed): FNV_MOVE_TRACE log (passthrough)
+006cc5e0   # PathBuilder::AddNodesFromNavMesh: FNV_MOVE_TRACE log near the Strip gate (passthrough)
+006cd1f0   # PathBuilder::TryBuildStraightPath: FNV_MOVE_TRACE result near the Strip gate (passthrough)
+006d7350   # Pathing::CheckLineOfSight: FNV_MOVE_TRACE results of TryBuildStraightPath's checks (passthrough)
+006c8e10   # PathBuilder::BuildPath: FNV_MOVE_TRACE stage log after an NPC jump (passthrough)
+006c8f50   # PathBuilder::BuildHighLevelPath: FNV_MOVE_TRACE stage log after an NPC jump (passthrough)
+006c9170   # PathBuilder::UpdateDetailedPath: FNV_MOVE_TRACE stage log after an NPC jump (passthrough)
+006c94c0   # PathBuilder::BuildNavMeshInfoPath: FNV_MOVE_TRACE stage log after an NPC jump (passthrough)
+006c9fc0   # PathBuilder::FindLoadedNodeIndices: FNV_MOVE_TRACE stage log after an NPC jump (passthrough)
+006ca0e0   # PathBuilder::BuildDetailedPath: FNV_MOVE_TRACE stage log after an NPC jump (passthrough)
+006caa40   # PathBuilder::start-side path (BuildNavMeshPathForVirtualNodes helper): FNV_MOVE_TRACE stage log after an NPC jump (passthrough)
+006cac90   # PathBuilder::BuildPathFromNavMeshSearchGoal: FNV_MOVE_TRACE stage log after an NPC jump (passthrough)
+006cb050   # PathBuilder::BuildPathToValidNavMeshTriangle: FNV_MOVE_TRACE stage log after an NPC jump (passthrough)
+006cb4c0   # PathBuilder::BuildStraightPathUsingRayCasts: FNV_MOVE_TRACE stage log after an NPC jump (passthrough)
+006cb950   # PathBuilder::BuildNavMeshPathForVirtualNodes: FNV_MOVE_TRACE stage log after an NPC jump (passthrough)
+006cd8a0   # PathBuilder::RunPathSmoother: FNV_MOVE_TRACE stage log after an NPC jump (passthrough)
+006cdb40   # PathBuilder::FindClosestOpenEdge: FNV_MOVE_TRACE stage log after an NPC jump (passthrough)
+006cde50   # PathBuilder::FindEntryPoint: FNV_MOVE_TRACE stage log after an NPC jump (passthrough)
+006ce2d0   # PathBuilder::FindExitPoint: FNV_MOVE_TRACE stage log after an NPC jump (passthrough)
+006cd670   # PathBuilder::FindPath: FNV_MOVE_TRACE stage log after an NPC jump (passthrough)
+00696a50   # NavMesh::FindTriangleForLocation: FNV_MOVE_TRACE result near the Strip gate (passthrough)
+00697810   # NavMesh::TestPointOnTriangle: FNV_MOVE_TRACE result near the Strip gate (passthrough)
+0069d370   # NavMeshGrid::GetTriangleData: FNV_MOVE_TRACE grid lookup near the Strip gate (passthrough)
+00b66520   # ApplyRenderMode (draw submission): FNV_SUBMIT_AUDIT write audit (passthrough)

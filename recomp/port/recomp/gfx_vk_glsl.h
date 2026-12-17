@@ -4,7 +4,7 @@
 //          constants (`ivec4 vci[16]` at 0, `int vcb[16]` at 256, 16-byte stride), 3 the PS ones;
 //   set 1, combined image samplers: binding R for PS sampler sR, 16 + R for VS sampler vs_sR;
 //   specialization constants: 0 u_alpha_func (PS, D3DCMPFUNC; 8 = always: no discard), 1 u_bgra (VS, bit R: attribute R
-//          is a D3DCOLOR fetched as RGBA); push constant (PS): float u_alpha_ref at 0;
+//          is a D3DCOLOR fetched as RGBA); push constants (PS): float u_alpha_ref at 0, vec2 u_fcs at 8 (vPos scale);
 //   varyings: location = index of the name in the pixel shader's `ins` (VS outputs it does not read become globals);
 //   gl_Position: y negated, z left in D3D's [0, w] (Vulkan's clip range).
 #pragma once

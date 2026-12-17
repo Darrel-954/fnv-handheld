@@ -222,6 +222,22 @@ inline uint32_t _mm_getcsr(void) { return fnv_mxcsr(); }
 inline void _mm_setcsr(uint32_t v) { fnv_mxcsr() = v; }
 #endif
 
+// x87 control word (fldcw / fnstcw), per thread like MXCSR. Only the rounding control (bits 10-11) is modelled: frndint,
+// fist and fistp round by it. The CRT's floor/ceil (x87 path: _ctrlfp + frndint) and the inline truncating casts
+// (fnstcw; or 0xc00; fldcw; fistp) depend on it; without it they rounded to nearest (navmesh grid lookups picked the
+// wrong cell: NPCs got bad paths after door travel). Precision control is not modelled (doubles throughout).
+inline uint16_t& fnv_fpucw() { static thread_local uint16_t v = 0x027fu; return v; }
+inline double fnv_x87_round(double v)
+{
+    switch ((fnv_fpucw() >> 10) & 3)
+    {
+    case 0: return nearbyint(v);
+    case 1: return floor(v);
+    case 2: return ceil(v);
+    default: return trunc(v);
+    }
+}
+
 // Registers in locals. A recompiled function body names its machine state `s`, which is an FnvLocal over the
 // thread's FnvCpu (`s_`): the integer registers and the flags the body uses are plain locals, so the compiler keeps
 // them in registers. Through the FnvCpu they would be reloaded after every guest store, since guest memory may alias

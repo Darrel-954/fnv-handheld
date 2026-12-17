@@ -37,10 +37,11 @@ std::string vk_glsl(const D3dShaderInfo& info, const std::string& src, const std
             // specialization constants (per pipeline: the alpha-test discard compiles out when the test is off) and the
             // alpha reference as a push constant
             if (vs) out += "layout(constant_id = 1) const int u_bgra = 0;\n";
-            else out += "layout(constant_id = 0) const int u_alpha_func = 8;\nlayout(push_constant) uniform Push { highp float u_alpha_ref; };\n";
+            else out += "layout(constant_id = 0) const int u_alpha_func = 8;\nlayout(push_constant) uniform Push { highp float u_alpha_ref; highp vec2 u_fcs; };\n";
             continue;
         }
-        if (l == "uniform int u_bgra;" || l == "uniform int u_alpha_func;" || l == "uniform float u_alpha_ref;") continue;
+        if (l == "uniform int u_bgra;" || l == "uniform int u_alpha_func;" || l == "uniform float u_alpha_ref;" ||
+            l == "uniform highp vec2 u_fcs;") continue;   // u_fcs (vPos scale, native interface): in the push block
         if (starts(l, "uniform vec4 vc[") || starts(l, "uniform vec4 pc["))
         {
             // uniform vec4 vc[N];

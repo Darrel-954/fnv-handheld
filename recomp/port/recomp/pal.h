@@ -103,12 +103,14 @@ inline const char* gstr(uint32_t p) { return (const char*)(uintptr_t)p; }
 inline char* gbuf(uint32_t p) { return (char*)(uintptr_t)p; }
 
 // Image space mode (fnv_hooks.cpp): 0 = leave the game's setting alone, else one of these. Read per frame.
-enum { kImageSpaceOn = 1, kImageSpaceOff = 2, kImageSpaceMenus = 3 };
+enum { kImageSpaceOn = 1, kImageSpaceOff = 2, kImageSpaceMenus = 3, kImageSpaceOffUi = 4 };
+extern int g_fnv_ui_window;   // fnv_hooks.cpp: set around InterfaceManager::DrawInterface_Screen (FNV_UI_NATIVE)
 int fnv_imagespace_mode();
 // Settings > Display "FPS Cap" / "FPS Counter" (fnv_hooks.cpp, port.ini fpscap / fpscounter): the frame-rate cap the
 // game thread's Present paces to (0 = none) and whether the fps overlay is shown. Read per frame, any thread.
 int fnv_fps_cap();
 bool fnv_fps_counter();
+bool fnv_fxaa();          // Settings > Display "Anti-aliasing" (fnv_hooks.cpp, port.ini aa): FXAA on the world upscale
 // Settings answered by the port ahead of the player's saved INI values (port.ini options that the game reads from its
 // INI, such as Resolution): returns the value, or null to fall through. Set by fnv_hooks.cpp; null in builds without it.
 extern const char* (*g_pal_ini_port_hook)(const char* app, const char* key);

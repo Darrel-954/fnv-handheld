@@ -1253,3 +1253,23 @@ as the memory GC, which only ran on allocation failure. Findings:
   files and reboot. Changing zram options in EmulationStation reloads through the manager (back to lz4 until reboot).
 - Open: mip streaming from the texture pack (fixed budget, LRU), Bink video (intro movie), the Courier's Stash
   textures are not in the ETC2 pack (encoded at run time by etcpak), Brightness slider is dead (`SetGammaRamp` no-op).
+
+## Sync from the development tree (2026-12-17)
+- **Gate pathing fix:** the lifter now honours the x87 control word: `fldcw` stores a per-thread value
+  (`fnv_fpucw()` in fnv_recomp.h), `fnstcw` returns it, and `frndint` / `fist` / `fistp` round with its RC bits
+  (`fnv_x87_round`). Before, the CRT's `floor()` rounded to nearest, NavMeshGrid::GetTriangleData picked the wrong
+  cell, and NPCs arriving at the Freeside/Strip gate started their paths on the wrong navmesh and piled up.
+- **Parallel scene culling on by default (`FNV_PCULL=3`, `0` off):** the game thread and two workers split the main
+  culling pass (items below ObjectLODRoot; interiors: portal-graph rooms, each worker with its own copy of the room's
+  compound frustum; NPC heads culled on workers with their accumulator group calls replayed in order). The results are
+  registered in the serial order, so the draw lists are the same as without it.
+- **Vulkan on both device profiles** (`T_GFX_API=vulkan`); the code's default is Vulkan where the Mali blob's ICD
+  exists, GLES otherwise. `FNV_GFX_DEBUG=64` skips draw calls in both backends (CPU-only measurements).
+- Native-resolution interface with a lower world resolution (menu Resolution), FXAA option, Strip Draw Distance
+  option, texture streaming code (`gfx_stream.h`, off unless enabled), worker repacking of skinned meshes
+  (`FNV_PACK_MT`), and the diagnostics used for the above (`FNV_PCULL_LOG`, `FNV_PCULL_DIAG`, `FNV_MOVE_TRACE`,
+  `FNV_SUBMIT_AUDIT`).
+- ArkOS: the ports entry falls back to a system unit (`T_DETACH_FALLBACK`) when there is no user systemd manager.
+- Verified: `FNV_SKIP_DATA=1 ./build.sh --device rg35xxpro --distro rocknix` lifts and builds cleanly with the PGO
+  profile. Known risk: on the H700 under Vulkan the Mali driver can fail to map GPU memory on the Strip (once it lost
+  the device); `FNV_GFX_API=gles` switches back.

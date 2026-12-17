@@ -2,8 +2,10 @@
 #include "pal_d3d9.h"
 #include "pal_fs.h"
 #include <strings.h>
+#include <algorithm>
 #include <array>
 #include <set>
+#include <string>
 
 #include <math.h>
 #include <stdlib.h>
@@ -13,6 +15,8 @@
 #include <atomic>
 #include <chrono>
 #include <map>
+#include <unordered_map>
+#include <unordered_set>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -35,6 +39,7 @@ int fnv_fps_cap();                          // fnv_hooks.cpp: Settings > Display
 extern "C" uint64_t* fnv_present_stats() { return (uint64_t*)g_present_stats; }
 
 extern volatile uint32_t g_draw_stats[2];
+namespace portini { const char* get(const char* key); }   // fnv_hooks.cpp
 namespace {
 #define A(i) harg(s, (i))
 #define RET(v, n) return hret(s, (uint32_t)(v), (n))
@@ -144,6 +149,12 @@ uint32_t pal_d3d_format_bytes(uint32_t fmt, uint32_t w, uint32_t h, uint32_t* ro
     return w * bpp * h;
 }
 
+void packmt_present();
+void texpool_present();   // fnv_hooks.cpp: Texture Size -> streaming budget, engine mip skip off
+thread_local int g_pal_pack_diag;     // FNV_PACK_DIAG: set by the packing hook around a logged UpdatePackingPacket
+// FNV_D3D_DEDUP=0: send every Set* call (default: skip the ones that repeat what the renderer already has; the game
+// re-sets the same stream/index buffer/texture/sampler/constants per draw: ~2-3% of the game thread)
+const bool g_d3d_dedup = !getenv("FNV_D3D_DEDUP") || atoi(getenv("FNV_D3D_DEDUP"));
 namespace {
 // ---- resources --------------------------------------------------------------------------------------------------------
 std::atomic<uint32_t> g_next_id{16};
@@ -164,8 +175,31 @@ struct Tex                                  // textures, and standalone surfaces
 };
 struct Surf { Tex* tex; uint32_t face, level; };
 struct Buf { uint32_t id, size, kind, usage, pool, fvf, fmt, mem; bool locked = false; uint32_t lo = 0, lsize = 0; uint32_t obj; Device* dev; bool keep = false; };
-struct Shader { uint32_t id, stage, tokens, bytes; uint32_t obj; Device* dev; };
-struct Decl { uint32_t id, count, mem; uint32_t obj; Device* dev; };
+struct Shader { uint32_t id, stage, tokens, bytes; uint32_t obj; Device* dev; const std::string* name = nullptr; };
+// Shader quality Low (FNV_PS_FLAT=1 / port.ini shaders=low; default off): the lit-object pixel shaders below sample s1
+// only as a tangent-space normal map (rgb * 2 - 1, normalised, dotted with the light vectors; alpha never read: checked
+// over all SLS2*.pso of shaderpackage017 with the translator). With OP_CREATE_SHADER stage bit 0x400 the renderer
+// replaces that fetch by the flat normal, so lighting follows the interpolated light vectors: one texture fetch and a
+// normalize less per pixel, no bump detail. SLS2001/SLS2031/SLS2000 carry most of the pixel cost outdoors (psfam.sh).
+bool ps_flat(const std::string* name)
+{
+    static const int on = [] {
+        if (const char* e = getenv("FNV_PS_FLAT")) return atoi(e);
+        const char* v = portini::get("shaders");
+        return v && !strcmp(v, "low") ? 1 : 0;
+    }();
+    if (!on || !name) return false;
+    static const std::set<std::string> list = {"SLS2000.pso", "SLS2001.pso", "SLS2002.pso", "SLS2004.pso", "SLS2005.pso",
+        "SLS2007.pso", "SLS2008.pso", "SLS2029.pso", "SLS2030.pso", "SLS2031.pso", "SLS2032.pso", "SLS2033.pso",
+        "SLS2062.pso", "SLS2065.pso"};
+    return list.count(*name) != 0;
+}
+// FNV_PS_STATS=1: draws per pixel shader name, logged every 300 frames (game thread; diagnosis only)
+const bool g_ps_stats = getenv("FNV_PS_STATS") && atoi(getenv("FNV_PS_STATS"));
+std::map<std::string, uint64_t> g_ps_draws;
+void ps_stat(Device* d);
+void batch_frame();   // FNV_BATCH_STATS
+struct Decl { uint32_t id, count, mem; uint32_t obj; Device* dev; bool skinned = false; };   // skinned: BLENDWEIGHT/BLENDINDICES (FNV_BATCH_STATS)
 struct Query { uint32_t type; uint32_t obj; Device* dev; };
 struct Block { uint32_t obj; Device* dev; };
 
@@ -185,6 +219,11 @@ struct Device
     uint32_t vs = 0, ps = 0, decl = 0, fvf = 0, ib = 0;
     uint32_t stream[16] = {}, stream_off[16] = {}, stream_stride[16] = {}, stream_freq[16] = {};
     float vsf[256 * 4] = {}, psf[224 * 4] = {};
+    // what was last sent to the renderer (FNV_D3D_DEDUP): a Set* call that changes nothing emits nothing. Ids, not
+    // guest pointers (a released buffer's address comes back for a new one); ~0 = never sent
+    uint32_t sent_stream[16][3], sent_ib = ~0u, sent_tex[20], sent_ss[20][14];
+    uint8_t vsf_sent[256] = {}, psf_sent[224] = {};
+    Device() { memset(sent_stream, 0xff, sizeof sent_stream); memset(sent_tex, 0xff, sizeof sent_tex); memset(sent_ss, 0xff, sizeof sent_ss); }
     int32_t vsi[16 * 4] = {}, psi[16 * 4] = {};
     uint32_t vsb[16] = {}, psb[16] = {};
     uint32_t viewport[6] = {};
@@ -494,6 +533,13 @@ void bf_Lock(FnvCpu& s)
 {
     Buf* b = bufo(s);
     uint32_t off = A(1), size = A(2), flags = A(4);
+    if (g_pal_pack_diag)
+    {
+        char m[160];
+        snprintf(m, sizeof m, "[packdiag] L buf %u size %u usage %x pool %u mem %d off %u len %u flags %x\n", b->id, b->size, b->usage,
+                 b->pool, b->mem != 0, off, size, flags);
+        fnv_host_log(m);
+    }
     if (!size || off + size > b->size) { size = b->size - (off < b->size ? off : 0); }
     b->locked = !(flags & 0x10);
     b->lo = off; b->lsize = size;
@@ -660,7 +706,7 @@ void make_backbuffer(Device* d)
     }
     d->backbuffer->w = d->bb_w;
     d->backbuffer->h = d->bb_h;
-    emit(OP_RESIZE, {d->bb_w, d->bb_h});
+    emit(OP_RESIZE, {d->bb_w, d->bb_h, g_pal_world_w, g_pal_world_h});
     if (d->pp[9] && !d->autodepth)                            // EnableAutoDepthStencil
     {
         d->autodepth = new_tex(d, 4, d->bb_w, d->bb_h, 1, 1, 2, d->pp[10], 0);
@@ -724,7 +770,26 @@ void dv_Present(FnvCpu& s)
         last = t1;
         waitstats_frame(g_present_stats[0], g_present_stats[1], g_present_stats[2]);   // FNV_WAIT_STATS (pal_kernel)
     }
+    packmt_present();                                      // fnv_hooks.cpp: FNV_PACK_MT workers finish their frame
+    texpool_present();
     __atomic_add_fetch(&g_present_count, 1u, __ATOMIC_RELAXED);
+    batch_frame();
+    if (g_ps_stats && g_present_count % 300 == 0)
+    {
+        std::vector<std::pair<uint64_t, std::string>> v;
+        uint64_t all = 0;
+        for (auto& e : g_ps_draws) { v.push_back({e.second, e.first}); all += e.second; }
+        std::sort(v.rbegin(), v.rend());
+        std::string line = "[psstat] draws/frame " + std::to_string(all / 300) + ":";
+        for (size_t i = 0; i < v.size() && i < 30; ++i)
+        {
+            char b[80];
+            snprintf(b, sizeof b, " %s %.1f", v[i].second.c_str(), v[i].first / 300.0);
+            line += b;
+        }
+        fnv_host_log((line + "\n").c_str());
+        g_ps_draws.clear();
+    }
     if (d->frame == 1 || d->frame % 600 == 0)
     {
         char buf[96];
@@ -996,7 +1061,10 @@ void dv_SetTexture(FnvCpu& s)
     if (o) ++M32(o + 8);
     if (d->tex[i]) { uint32_t old = d->tex[i]; if (!release(old)) { Tex* t = (Tex*)com_host(old); destroy_tex(t); } }
     d->tex[i] = o;
-    emit(OP_SET_TEXTURE, {i, o ? ((Tex*)com_host(o))->id : 0});
+    const uint32_t id = o ? ((Tex*)com_host(o))->id : 0;
+    if (g_d3d_dedup && d->sent_tex[i] == id) RET(0, 3);
+    d->sent_tex[i] = id;
+    emit(OP_SET_TEXTURE, {i, id});
     RET(0, 3);
 }
 void dv_GetTextureStageState(FnvCpu& s) { Device* d = D(s); M32(A(3)) = A(1) < 8 && A(2) < 33 ? d->tss[A(1)][A(2)] : 0; RET(0, 4); }
@@ -1011,7 +1079,11 @@ void dv_SetSamplerState(FnvCpu& s)
 {
     Device* d = D(s);
     uint32_t i = stage_index(A(1));
-    if (i < 20 && A(2) < 14) { d->ss[i][A(2)] = A(3); emit(OP_SAMPLER_STATE, {i, A(2), A(3)}); }
+    if (i < 20 && A(2) < 14)
+    {
+        d->ss[i][A(2)] = A(3);
+        if (!g_d3d_dedup || d->sent_ss[i][A(2)] != A(3)) { d->sent_ss[i][A(2)] = A(3); emit(OP_SAMPLER_STATE, {i, A(2), A(3)}); }
+    }
     RET(0, 4);
 }
 void dv_ValidateDevice(FnvCpu& s) { if (A(1)) M32(A(1)) = 1; RET(0, 2); }
@@ -1038,17 +1110,120 @@ uint32_t prim_vertices(uint32_t type, uint32_t count)
     default: return 0;
     }
 }
+// FNV_BATCH_STATS=1: how far draw-call batching could go (diagnosis). Per indexed draw two keys from the device state:
+// the state key (shaders, declaration, textures of stages 0-7, the render states that change how a draw blends,
+// tests or culls) and the mesh key (state key + vertex/index buffers, offsets, strides and the draw's range). Draws
+// that share a mesh key differ only in shader constants (instancing could merge them); draws that share a state key
+// could be merged into shared buffers by pre-transforming them. Logged every 300 frames: per-frame averages of draws
+// and distinct keys (all draws, and the opaque ones: no alpha blending), plus the share of draws in groups of >= 4.
+const bool g_batch_stats = getenv("FNV_BATCH_STATS") && atoi(getenv("FNV_BATCH_STATS"));
+std::unordered_map<uint64_t, uint32_t> g_bk_state, g_bk_mesh, g_bk_state_op, g_bk_mesh_op, g_bk_real;
+uint64_t g_bs_draws, g_bs_opaque, g_bs_state, g_bs_mesh, g_bs_state_op, g_bs_mesh_op, g_bs_g4_state, g_bs_g4_mesh, g_bs_frames;
+uint64_t g_bs_static, g_bs_real, g_bs_g4_real, g_bs_g8_real;
+static uint64_t fnv1a(uint64_t h, uint32_t v) { for (int i = 0; i < 4; ++i) { h ^= (v >> (i * 8)) & 0xff; h *= 1099511628211ull; } return h; }
+void batch_stat(Device* d, uint32_t type, int32_t base, uint32_t minidx, uint32_t nverts, uint32_t start, uint32_t prims)
+{
+    static const int kRs[] = {7, 14, 15, 19, 20, 22, 23, 24, 25, 27, 52, 168, 171};   // Z, ZWRITE, ATEST, blend, cull, ZFUNC, AREF, AFUNC, ABLEND, STENCIL, COLORWRITE, SEPARATEALPHA
+    uint64_t h = 1469598103934665603ull;
+    h = fnv1a(h, d->vs); h = fnv1a(h, d->ps); h = fnv1a(h, d->decl); h = fnv1a(h, d->fvf); h = fnv1a(h, type);
+    for (int i = 0; i < 8; ++i) h = fnv1a(h, d->tex[i]);
+    for (int r : kRs) h = fnv1a(h, d->rs[r]);
+    uint64_t m = h;
+    for (int i = 0; i < 3; ++i) { m = fnv1a(m, d->stream[i]); m = fnv1a(m, d->stream_off[i]); m = fnv1a(m, d->stream_stride[i]); }
+    m = fnv1a(m, d->ib); m = fnv1a(m, (uint32_t)base); m = fnv1a(m, minidx); m = fnv1a(m, nverts); m = fnv1a(m, start); m = fnv1a(m, prims);
+    const bool opaque = !d->rs[27];
+    ++g_bs_draws; ++g_bk_state[h]; ++g_bk_mesh[m];
+    if (opaque) { ++g_bs_opaque; ++g_bk_state_op[h]; ++g_bk_mesh_op[m]; }
+    // realistic: opaque, static (no skinning in the declaration), equal pixel-shader constants c0-c31
+    const Decl* dc = d->decl ? (const Decl*)com_host(d->decl) : nullptr;
+    if (opaque && dc && !dc->skinned)
+    {
+        uint64_t r = h;
+        const uint32_t* pc = (const uint32_t*)d->psf;
+        for (int i = 0; i < 32 * 4; ++i) r = fnv1a(r, pc[i]);
+        ++g_bs_static; ++g_bk_real[r];
+    }
+}
+// FNV_BATCH_SIM=1: the ceiling of draw batching (diagnosis; the picture is wrong). Of all opaque static indexed draws
+// with the same realistic key (state + pixel constants c0-c31) in a frame only the first is sent; the rest are dropped,
+// as if a perfect batcher had merged them into it (overstated: their GPU work goes too).
+const bool g_batch_sim = getenv("FNV_BATCH_SIM") && atoi(getenv("FNV_BATCH_SIM"));
+std::unordered_set<uint64_t> g_sim_seen;
+uint64_t g_sim_dropped, g_sim_frames;
+bool batch_skip(Device* d, uint32_t type)
+{
+    if (d->rs[27]) return false;
+    const Decl* dc = d->decl ? (const Decl*)com_host(d->decl) : nullptr;
+    if (!dc || dc->skinned) return false;
+    static const int kRs[] = {7, 14, 15, 19, 20, 22, 23, 24, 25, 27, 52, 168, 171};
+    uint64_t h = 1469598103934665603ull;
+    h = fnv1a(h, d->vs); h = fnv1a(h, d->ps); h = fnv1a(h, d->decl); h = fnv1a(h, d->fvf); h = fnv1a(h, type);
+    for (int i = 0; i < 8; ++i) h = fnv1a(h, d->tex[i]);
+    for (int r : kRs) h = fnv1a(h, d->rs[r]);
+    const uint32_t* pc = (const uint32_t*)d->psf;
+    for (int i = 0; i < 32 * 4; ++i) h = fnv1a(h, pc[i]);
+    if (g_sim_seen.insert(h).second) return false;
+    ++g_sim_dropped;
+    return true;
+}
+void batch_frame()
+{
+    if (g_batch_sim)
+    {
+        g_sim_seen.clear();
+        if (++g_sim_frames == 300)
+        {
+            char b[96];
+            snprintf(b, sizeof b, "[batch] sim: %.0f draws dropped per frame\n", g_sim_dropped / 300.0);
+            fnv_host_log(b);
+            g_sim_dropped = g_sim_frames = 0;
+        }
+    }
+    if (!g_batch_stats) return;
+    g_bs_state += g_bk_state.size(); g_bs_mesh += g_bk_mesh.size(); g_bs_state_op += g_bk_state_op.size(); g_bs_mesh_op += g_bk_mesh_op.size();
+    for (auto& e : g_bk_state_op) if (e.second >= 4) g_bs_g4_state += e.second;
+    for (auto& e : g_bk_mesh_op) if (e.second >= 4) g_bs_g4_mesh += e.second;
+    g_bs_real += g_bk_real.size();
+    for (auto& e : g_bk_real) { if (e.second >= 4) g_bs_g4_real += e.second; if (e.second >= 8) g_bs_g8_real += e.second; }
+    g_bk_real.clear();
+    g_bk_state.clear(); g_bk_mesh.clear(); g_bk_state_op.clear(); g_bk_mesh_op.clear();
+    if (++g_bs_frames == 300)
+    {
+        char b[400];
+        double f = (double)g_bs_frames;
+        snprintf(b, sizeof b, "[batch] per frame: %.0f indexed draws (%.0f opaque); distinct state keys %.0f (opaque %.0f), mesh keys %.0f (opaque %.0f); "
+                 "opaque draws in groups of >= 4: same state %.0f, same mesh %.0f\n",
+                 g_bs_draws / f, g_bs_opaque / f, g_bs_state / f, g_bs_state_op / f, g_bs_mesh / f, g_bs_mesh_op / f, g_bs_g4_state / f, g_bs_g4_mesh / f);
+        fnv_host_log(b);
+        snprintf(b, sizeof b, "[batch] realistic: %.0f opaque static draws, %.0f distinct (state + pixel constants); in groups of >= 4: %.0f, >= 8: %.0f\n",
+                 g_bs_static / f, g_bs_real / f, g_bs_g4_real / f, g_bs_g8_real / f);
+        fnv_host_log(b);
+        g_bs_static = g_bs_real = g_bs_g4_real = g_bs_g8_real = 0;
+        g_bs_draws = g_bs_opaque = g_bs_state = g_bs_mesh = g_bs_state_op = g_bs_mesh_op = g_bs_g4_state = g_bs_g4_mesh = g_bs_frames = 0;
+    }
+}
+void ps_stat(Device* d)
+{
+    const std::string* n = d->ps ? ((Shader*)com_host(d->ps))->name : nullptr;
+    static const std::string none = "(none)", unnamed = "(unnamed)";
+    ++g_ps_draws[!d->ps ? none : n ? *n : unnamed];
+}
 void count_draw(uint32_t prims)
 {
     __atomic_add_fetch(&g_draw_stats[0], 1u, __ATOMIC_RELAXED);
     __atomic_add_fetch(&g_draw_stats[1], prims, __ATOMIC_RELAXED);
 }
-void dv_DrawPrimitive(FnvCpu& s) { count_draw(A(3)); emit(OP_DRAW, {A(1), A(2), A(3)}); RET(0, 4); }
-void dv_DrawIndexedPrimitive(FnvCpu& s) { count_draw(A(6)); emit(OP_DRAW_INDEXED, {A(1), A(2), A(3), A(4), A(5), A(6)}); RET(0, 7); }
+// OP_TEX_NEED (pal_d3d9.h): the hook sets g_tex_need for a pass; every draw sends it when it differs from what the
+// renderer has, so draws outside passes go back to 0 (unknown)
+uint32_t g_tex_need = 0, g_tex_need_sent = 0;
+inline void sync_tex_need() { if (g_tex_need != g_tex_need_sent) { emit(OP_TEX_NEED, {g_tex_need}); g_tex_need_sent = g_tex_need; } }
+void dv_DrawPrimitive(FnvCpu& s) { sync_tex_need(); if (g_ps_stats) ps_stat(D(s)); count_draw(A(3)); emit(OP_DRAW, {A(1), A(2), A(3)}); RET(0, 4); }
+void dv_DrawIndexedPrimitive(FnvCpu& s) { if (g_batch_sim && batch_skip(D(s), A(1))) { RET(0, 7); return; } sync_tex_need(); if (g_ps_stats) ps_stat(D(s)); if (g_batch_stats) batch_stat(D(s), A(1), A(2), A(3), A(4), A(5), A(6)); count_draw(A(6)); emit(OP_DRAW_INDEXED, {A(1), A(2), A(3), A(4), A(5), A(6)}); RET(0, 7); }
 void dv_DrawPrimitiveUP(FnvCpu& s)
 {
     uint32_t type = A(1), count = A(2), data = A(3), stride = A(4);
     uint32_t bytes = prim_vertices(type, count) * stride;
+    sync_tex_need();
     emit(OP_DRAW_UP, {type, count, stride, bytes}, (const void*)(uintptr_t)data, bytes);
     // D3D9 unsets stream 0 after an UP draw
     Device* d = D(s);
@@ -1063,6 +1238,7 @@ void dv_DrawIndexedPrimitiveUP(FnvCpu& s)
     std::vector<uint8_t> data(((ibytes + 3) & ~3u) + vbytes);
     memcpy(data.data(), (const void*)(uintptr_t)idx, ibytes);
     memcpy(data.data() + ((ibytes + 3) & ~3u), (const void*)(uintptr_t)verts, vbytes);
+    sync_tex_need();
     emit(OP_DRAW_INDEXED_UP, {type, minidx, nverts, count, isz == 4, stride, ibytes, vbytes}, data.data(), (uint32_t)data.size());
     Device* d = D(s);
     d->stream[0] = 0; d->ib = 0;
@@ -1077,6 +1253,7 @@ void dv_CreateVertexDeclaration(FnvCpu& s)
     Decl* d = new Decl{g_next_id.fetch_add(1), n, 0, 0, D(s)};
     d->mem = low_u32(low_alloc((n + 1) * 8));
     memcpy((void*)(uintptr_t)d->mem, gbuf(e), (n + 1) * 8);
+    for (uint32_t i = 0; i < n; ++i) { uint8_t usage = M8(e + i * 8 + 6); if (usage == 1 || usage == 2) d->skinned = true; }
     d->obj = com_new(c, d);
     emit(OP_CREATE_DECL, {d->id, n}, gbuf(e), n * 8);
     M32(A(2)) = d->obj;
@@ -1128,10 +1305,32 @@ void sha1(const uint8_t* p, uint32_t n, uint32_t out[5])
 // their SHA-1s, so the renderer can draw the water opaque (OP_CREATE_SHADER stage bit 0x100; FNV_WATER_OPAQUE).
 std::mutex g_water_mx;
 std::set<std::array<uint32_t, 5>> g_water_ps;
+std::map<std::array<uint32_t, 5>, std::string> g_shader_names;   // every shader of the package, by SHA-1 (diagnostics)
 bool is_water_ps(const uint32_t h[5])
 {
     std::lock_guard<std::mutex> lk(g_water_mx);
     return g_water_ps.count({h[0], h[1], h[2], h[3], h[4]}) != 0;
+}
+const std::string* shader_name(const uint32_t h[5])
+{
+    std::lock_guard<std::mutex> lk(g_water_mx);
+    auto it = g_shader_names.find({h[0], h[1], h[2], h[3], h[4]});
+    return it == g_shader_names.end() ? nullptr : &it->second;
+}
+// FNV_PS_TRIV=<prefix>,<prefix>,...: pixel shaders whose package name starts with one of them (case ignored) are
+// drawn with a trivial pixel shader (OP_CREATE_SHADER stage bit 0x200): what that family costs the GPU. Diagnosis only.
+bool ps_trivial(const std::string* name)
+{
+    static const char* list = getenv("FNV_PS_TRIV");
+    if (!list || !name) return false;
+    for (const char* p = list; *p;)
+    {
+        const char* e = strchr(p, ',');
+        size_t n = e ? (size_t)(e - p) : strlen(p);
+        if (n && name->size() >= n && !strncasecmp(name->c_str(), p, n)) return true;
+        p += n + (e ? 1 : 0);
+    }
+    return false;
 }
 uint32_t new_shader(Device* d, uint32_t stage, uint32_t tokens)
 {
@@ -1145,7 +1344,10 @@ uint32_t new_shader(Device* d, uint32_t stage, uint32_t tokens)
     uint32_t h[5];
     sha1((const uint8_t*)gbuf(tokens), n * 4, h);
     sh->obj = com_new(stage ? cp : cv, sh);
-    const uint32_t flags = stage == 1 && is_water_ps(h) ? 0x100u : 0u;   // water surface pixel shader
+    sh->name = shader_name(h);
+    uint32_t flags = stage == 1 && is_water_ps(h) ? 0x100u : 0u;   // water surface pixel shader
+    if (stage == 1 && ps_trivial(sh->name)) flags |= 0x200u;
+    if (stage == 1 && ps_flat(sh->name)) flags |= 0x400u;
     emit(OP_CREATE_SHADER, {sh->id, stage | flags, h[0], h[1], h[2], h[3], h[4], n * 4}, gbuf(tokens), n * 4);
     return sh->obj;
 }
@@ -1170,8 +1372,17 @@ void const_f(FnvCpu& s, uint32_t stage, bool set)
     if (start + count > max) count = max - start;
     if (set)
     {
-        memcpy(arr + start * 4, gbuf(A(2)), count * 16);
-        emit(OP_SHADER_CONST, {stage, start, count}, gbuf(A(2)), count * 16);
+        const void* src = gbuf(A(2));
+        uint8_t* sent = stage ? d->psf_sent : d->vsf_sent;
+        if (g_d3d_dedup && !memcmp(arr + start * 4, src, count * 16))
+        {
+            uint32_t k = 0;
+            while (k < count && sent[start + k]) ++k;
+            if (k == count) return;                         // the renderer has exactly these values
+        }
+        memcpy(arr + start * 4, src, count * 16);
+        memset(sent + start, 1, count);
+        emit(OP_SHADER_CONST, {stage, start, count}, src, count * 16);
     }
     else memcpy(gbuf(A(2)), arr + start * 4, count * 16);
 }
@@ -1204,7 +1415,10 @@ void dv_SetStreamSource(FnvCpu& s)
     uint32_t i = A(1);
     if (i >= 16) RET(D3DERR_INVALIDCALL, 5);
     d->stream[i] = A(2); d->stream_off[i] = A(3); d->stream_stride[i] = A(4);
-    emit(OP_SET_STREAM, {i, A(2) ? ((Buf*)com_host(A(2)))->id : 0, A(3), A(4)});
+    const uint32_t id = A(2) ? ((Buf*)com_host(A(2)))->id : 0;
+    if (g_d3d_dedup && d->sent_stream[i][0] == id && d->sent_stream[i][1] == A(3) && d->sent_stream[i][2] == A(4)) RET(0, 5);
+    d->sent_stream[i][0] = id; d->sent_stream[i][1] = A(3); d->sent_stream[i][2] = A(4);
+    emit(OP_SET_STREAM, {i, id, A(3), A(4)});
     RET(0, 5);
 }
 void dv_GetStreamSource(FnvCpu& s)
@@ -1226,7 +1440,10 @@ void dv_SetIndices(FnvCpu& s)
 {
     Device* d = D(s);
     d->ib = A(1);
-    emit(OP_SET_INDICES, {A(1) ? ((Buf*)com_host(A(1)))->id : 0});
+    const uint32_t id = A(1) ? ((Buf*)com_host(A(1)))->id : 0;
+    if (g_d3d_dedup && d->sent_ib == id) RET(0, 2);
+    d->sent_ib = id;
+    emit(OP_SET_INDICES, {id});
     RET(0, 2);
 }
 void dv_GetIndices(FnvCpu& s) { Device* d = D(s); M32(A(1)) = d->ib; if (d->ib) ++M32(d->ib + 8); RET(0, 2); }
@@ -1467,6 +1684,7 @@ void pal_d3d_fill_level(uint32_t texture, uint32_t face, uint32_t level, const u
 
 // buffer read-back state (pal_d3d9.h), outside the file's namespace
 std::atomic<bool> g_pal_buf_readback{false};
+std::atomic<uint32_t> g_pal_tex_pool{1};   // Texture Size -> streaming budget (pal_d3d9.h)
 std::atomic<uint32_t> g_pal_readback_done{0};
 
 // A shader package (shaderpackage0NN.sdp: u32 version 100, count, data bytes; then per shader a 256-byte name, u32 size,
@@ -1489,6 +1707,12 @@ void pal_d3d9_shader_package(const char* path)
         memcpy(&sz, d.data() + o + 0x100, 4);
         if (o + 0x104 + sz > d.size()) break;
         const size_t len = strlen(name);
+        {
+            uint32_t hn[5];
+            sha1(d.data() + o + 0x104, sz, hn);
+            std::lock_guard<std::mutex> lk(g_water_mx);
+            g_shader_names.emplace(std::array<uint32_t, 5>{hn[0], hn[1], hn[2], hn[3], hn[4]}, std::string(name));
+        }
         if (!strncasecmp(name, "WATER", 5) && len > 4 && !strcasecmp(name + len - 4, ".pso"))
         {
             uint32_t h[5];
@@ -1501,4 +1725,35 @@ void pal_d3d9_shader_package(const char* path)
     char b[300];
     snprintf(b, sizeof b, "[d3d9] shader package %s: %u water pixel shaders\n", path, found);
     fnv_host_log(b);
+}
+
+// OP_OCC_MARK: see pal_d3d9.h; the occlusion depth map is taken here instead of after the transparent passes (glass)
+uint32_t g_pal_world_w, g_pal_world_h;
+void pal_d3d9_dbg_tint(uint32_t rgba)
+{
+#ifndef __EMSCRIPTEN__
+    emit(OP_DBG_TINT, {rgba});
+#endif
+}
+void pal_d3d9_tex_need(float rx, float ry)
+{
+    static const float bias = [] { const char* e = getenv("FNV_TEX_NEED_BIAS"); return e ? (float)atof(e) : 2.f; }();
+    static const bool on = [] { const char* e = getenv("FNV_TEX_NEED"); return !e || atoi(e) != 0; }();
+    if (!on || rx < 0 || ry < 0) { g_tex_need = 0; return; }
+    // the world's render size (lower than the back buffer with a world resolution set): what textures are sampled at
+    float w = (float)(g_pal_world_w ? g_pal_world_w : 640), h = (float)(g_pal_world_h ? g_pal_world_h : 480);
+    float px = (rx * w > ry * h ? rx * w : ry * h) * bias;      // NDC radius * size = projected diameter in pixels
+    g_tex_need = px >= 65535.f ? 0 : px < 1.f ? 1 : (uint32_t)px;
+}
+void pal_d3d9_ui_begin()
+{
+#ifndef __EMSCRIPTEN__
+    emit(OP_UI_BEGIN, {});
+#endif
+}
+void pal_d3d9_occ_mark()
+{
+#ifndef __EMSCRIPTEN__   // the browser renderer has no occlusion map
+    emit(OP_OCC_MARK, {});
+#endif
 }

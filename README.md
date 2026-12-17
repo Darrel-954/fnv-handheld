@@ -177,10 +177,14 @@ To update the port later: back up `roms/ports/fnv/docs/` (your settings and save
   - **Interior Lighting**: Fast or Full. Fast caps the lights per object and gives +40% in lit interiors.
   - **Draw Distance**: Full, Far, Medium, Near or Very Near. Very Near (5000 units) culls the most geometry and is the
     biggest frame-rate win on the weakest GPUs.
+  - **Strip Draw Distance**: High (the regular draw distance) or Low (3000 units while you are on the Strip, its
+    busiest area).
   - **FPS Cap**: 20, 30 or 60.
   - **FPS Counter**: on or off.
-  - **Resolution**: 640x480, 480x360 (default), 400x300 or 320x240. The game renders at this size and scales it to the
-    screen. It takes effect the next time the game starts.
+  - **Resolution**: 640x480, 480x360 (default), 400x300 or 320x240. The world renders at this size and is scaled to
+    the screen; menus, the HUD and text stay at the screen's full 640x480. It takes effect the next time the game
+    starts.
+  - **Anti-aliasing**: FXAA (default) or Off.
 - Settings and the port's options are saved in `fnv/docs/My Games/FalloutNV/` (`Fallout.ini`, `port.ini`). Saves are
   in `Saves/` there.
 - A built-in low graphics preset (480x360 internal resolution, short draw distances) is applied unless you change a
@@ -293,11 +297,13 @@ were solved.
     - `host_linux*.cpp`: process, window, input
     - `gfx_gles.cpp` and `gfx_d3dbc.cpp`: D3D9 → GLES 3, with a shader translator
     - `gfx_vk.cpp` and `gfx_vk_glsl.cpp`: D3D9 → Vulkan, reusing the translator's output. Each device profile picks
-      the renderer (`T_GFX_API` in `setup/targets/`): Vulkan on the R36S clone, GLES on the RG35XX Pro.
-      `FNV_GFX_API=gles` or `vulkan` overrides it; without the Mali blob's Vulkan driver the port uses GLES. The
+      the renderer (`T_GFX_API` in `setup/targets/`): Vulkan on both the RG35XX Pro and the R36S clone (it halves the
+      CPU cost of each draw call). `FNV_GFX_API=gles` or `vulkan` overrides it; without the Mali blob's Vulkan driver
+      (stock ROCKNIX with Panfrost) the port uses GLES. The
       first visit to an area stutters while shaders and pipelines compile; they are cached in `vkshaders/`.
     - `pal_*.cpp`: Win32, DirectSound, DirectShow and XInput emulation
-    - `fnv_hooks.cpp`: game-specific fixes and the added menu options
+    - `fnv_hooks.cpp`: game-specific fixes, the added menu options, and parallel scene culling (the game thread and
+      two workers split the per-frame visibility walk, interiors included; `FNV_PCULL=0` turns it off)
   - `recomp/tools/recomp_build_linux.py`: the build (armhf, aarch64 and i686 targets; PGO and LTO options).
   - `recomp/tools/texpack/`: the ETC2 texture packer. `recomp/tools/mobile_archives.py` shrinks the archives.
 - `scripts/device/`: the launcher, plus test and benchmark scripts that run on the device.

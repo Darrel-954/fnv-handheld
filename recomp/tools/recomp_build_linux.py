@@ -56,8 +56,9 @@ EXTRA_SRCS = [ETCPAK / f for f in ('ProcessRGB.cpp', 'Tables.cpp', 'Dither.cpp')
 if I686:
     TARGET = ['--target=i686-pc-linux-gnu', '-march=pentium4', '-msse2', '-mfpmath=sse']
 elif AARCH64:
+    # FNV_MCPU: the core to tune for (default cortex-a53: the H700; the RK3326 clone is cortex-a35, same ISA)
     TARGET = ['--target=aarch64-none-linux-gnu', '--sysroot=' + str(SYSROOT), '--gcc-toolchain=' + str(TC),
-              '-mcpu=cortex-a53']
+              '-mcpu=' + os.environ.get('FNV_MCPU', 'cortex-a53')]
 else:
     TARGET = ['--target=' + TRIPLE, '--sysroot=' + str(SYSROOT), '--gcc-toolchain=' + str(TC),
               '-mcpu=cortex-a53', '-mfpu=neon-fp-armv8', '-mfloat-abi=hard', '-marm']

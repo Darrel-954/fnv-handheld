@@ -20,9 +20,11 @@
 #include <time.h>
 bool fnv_fps_counter();   // fnv_hooks.cpp: Settings > Display > FPS Counter
 #include <unistd.h>
+#include <dirent.h>
 
 #include <atomic>
 #include <string>
+#include <vector>
 
 #include "pal_d3d9.h"
 #include "gfx_gles.h"
@@ -35,13 +37,13 @@ namespace {
 SDL_Window* g_win;
 SDL_GLContext g_ctx;
 int g_win_w = 640, g_win_h = 480;
-// the renderer: FNV_GFX_API=vulkan (gfx_vk.cpp) or gles (gfx_gles.cpp); by default Vulkan when the Mali blob's Vulkan
-// driver is installed (the one it was tested on), else GLES. A Vulkan window or device that cannot be made falls back
-// to GLES.
+// the renderer: FNV_GFX_API=vulkan (gfx_vk.cpp) or gles (gfx_gles.cpp). Vulkan is the default with the Mali blob on
+// both handhelds (user request 2026-12-17; it halves the renderer thread's per-draw cost): its ICD file
+// (/usr/share/vulkan/icd.d/mali.json) or FNV_GFX_API=vulkan; the launchers set it. Without the blob (stock ROCKNIX,
+// Mesa Panfrost: PanVK untested) GLES. A Vulkan window or device that cannot be made falls back to GLES.
 bool g_vulkan = [] {
     const char* a = getenv("FNV_GFX_API");
-    if (a && !strcmp(a, "vulkan")) return true;
-    if (a && !strcmp(a, "gles")) return false;
+    if (a && *a) return strcmp(a, "gles") != 0;
     return access("/usr/share/vulkan/icd.d/mali.json", R_OK) == 0;
 }();
 
@@ -305,11 +307,66 @@ void pump_events()
 // that is frame time minus the time it spent blocked on the renderer/GPU (at Present and on a full command ring)
 extern "C" uint64_t* fnv_present_stats();
 
-// GPU utilization from the Mali blob's DVFS counters (debugfs, root): cumulative busy and idle time; -1 if unreadable
-// (other drivers, no debugfs). FNV_GPU_UTIL_FILE overrides the path.
+// GPU utilization from the Mali blob's DVFS counters (debugfs, root): cumulative busy and idle time. Without root (the
+// R36S clone runs the game as a user) the GPU devfreq device's "load" ("N@freqHz", busy % since the previous read):
+// /sys/class/devfreq/<name containing "gpu">. NOT the Rockchip kbase "utilisation" file: each read of it sleeps for its
+// 100 ms measuring window (measured 107 ms on the clone), which stalled the renderer when the overlay read it.
+// -1 if none is readable. FNV_GPU_UTIL_FILE overrides the debugfs path.
+static double gpu_util_percent_file(const char* p)
+{
+    FILE* f = fopen(p, "r");
+    if (!f) return -1;
+    int v = -1;
+    if (fscanf(f, "%d", &v) != 1) v = -1;
+    fclose(f);
+    return v >= 0 && v <= 100 ? v : -1;
+}
+
+// The devfreq fallback: sampled every 100 ms between overlay updates (gpu_util_tick) and averaged by gpu_util().
+// FNV_GPU_UTIL_LOG=1 logs each value.
+static int g_gpu_src = -1;                     // -1 not chosen yet, 0 debugfs, 1 devfreq load, 3 none
+static std::string g_gpu_devfreq;
+static double g_gpu_sum, g_gpu_last;
+static int g_gpu_n;
+void gpu_util_tick()
+{
+    if (g_gpu_src != 1) return;
+    double t = now_s();
+    if (t - g_gpu_last < 0.1) return;
+    g_gpu_last = t;
+    double v = gpu_util_percent_file(g_gpu_devfreq.c_str());
+    if (v >= 0) { g_gpu_sum += v; ++g_gpu_n; }
+}
+
 double gpu_util()
 {
     static const char* path = getenv("FNV_GPU_UTIL_FILE") ? getenv("FNV_GPU_UTIL_FILE") : "/sys/kernel/debug/mali0/dvfs_utilization";
+    static const bool log = getenv("FNV_GPU_UTIL_LOG") && atoi(getenv("FNV_GPU_UTIL_LOG"));
+    int& src = g_gpu_src;
+    if (src < 0)
+    {
+        src = 3;
+        if (FILE* f = fopen(path, "r")) { fclose(f); src = 0; }
+        else if (DIR* d = opendir("/sys/class/devfreq"))
+        {
+            while (dirent* e = readdir(d))
+                if (strstr(e->d_name, "gpu"))
+                {
+                    std::string p = std::string("/sys/class/devfreq/") + e->d_name + "/load";
+                    if (gpu_util_percent_file(p.c_str()) >= 0) { g_gpu_devfreq = p; src = 1; break; }
+                }
+            closedir(d);
+        }
+        glog("[gfx] GPU load: %s\n", src == 0 ? path : src == 1 ? g_gpu_devfreq.c_str() : "none readable");
+    }
+    if (src == 3) return -1;
+    if (src == 1)
+    {
+        double u = g_gpu_n ? g_gpu_sum / g_gpu_n : gpu_util_percent_file(g_gpu_devfreq.c_str());
+        if (log) glog("[gfx] GPU load %.0f%% (%d samples)\n", u, g_gpu_n);
+        g_gpu_sum = 0; g_gpu_n = 0;
+        return u;
+    }
     static bool dead;
     static unsigned long long last_busy, last_idle;
     if (dead) return -1;
@@ -326,9 +383,69 @@ double gpu_util()
     return u;
 }
 
+// Thermal throttling: a CPU or GPU cooling device of the kernel's thermal framework (type containing "cpufreq" or
+// "devfreq": "cpufreq-cpu0" on the H700, "thermal-cpufreq-0" on the RK3326) above state 0 caps that clock. Its
+// cur_state is world-readable. Checked every 30 s; each change is logged, and the overlay text turns red while on.
+static bool thermal_throttled()
+{
+    struct Dev { std::string path, type; int max; };
+    static std::vector<Dev> devs;
+    static bool scanned, on;
+    static double last_t = -1e9;
+    if (!scanned)
+    {
+        scanned = true;
+        for (int i = 0; i < 32; ++i)
+        {
+            char d[96], t[64] = {};
+            snprintf(d, sizeof d, "/sys/class/thermal/cooling_device%d", i);
+            std::string td = std::string(d) + "/type";
+            FILE* f = fopen(td.c_str(), "r");
+            if (!f) continue;
+            if (!fgets(t, sizeof t, f)) t[0] = 0;
+            fclose(f);
+            t[strcspn(t, "\n")] = 0;
+            if (!strstr(t, "cpufreq") && !strstr(t, "devfreq")) continue;
+            int mx = 0;
+            if (FILE* m = fopen((std::string(d) + "/max_state").c_str(), "r")) { if (fscanf(m, "%d", &mx) != 1) mx = 0; fclose(m); }
+            devs.push_back({std::string(d) + "/cur_state", t, mx});
+        }
+        glog("[gfx] thermal: %zu CPU/GPU cooling devices watched\n", devs.size());
+    }
+    double t = now_s();
+    if (t - last_t < 30.0) return on;
+    last_t = t;
+    bool now = false;
+    std::string what;
+    for (auto& d : devs)
+    {
+        int cur = 0;
+        if (FILE* f = fopen(d.path.c_str(), "r")) { if (fscanf(f, "%d", &cur) != 1) cur = 0; fclose(f); }
+        if (cur > 0)
+        {
+            now = true;
+            char b[96];
+            snprintf(b, sizeof b, "%s%s %d/%d", what.empty() ? "" : ", ", d.type.c_str(), cur, d.max);
+            what += b;
+        }
+    }
+    if (getenv("FNV_THERMAL_TEST") && atoi(getenv("FNV_THERMAL_TEST"))) { now = true; what = "FNV_THERMAL_TEST"; }   // overlay test
+    static std::string last_what;
+    if (now != on || what != last_what)
+        glog("[gfx] thermal throttling %s%s\n", now ? "on: " : "off", what.c_str());
+    last_what = what;
+    on = now;
+    return on;
+}
+
 void update_overlay(Gles* gl, Vk* vk)
 {
-    auto set = [&](const char* t) { if (vk) vk_overlay(vk, t); else gles_overlay(gl, t); };
+    // a leading \x01 asks the renderer for red text (thermal throttling); the renderers copy the string
+    bool hot = thermal_throttled();
+    auto set = [&](const char* t) {
+        std::string s = (hot && *t ? "\x01" : "") + std::string(t);
+        if (vk) vk_overlay(vk, s.c_str()); else gles_overlay(gl, s.c_str());
+    };
     static double last_t;
     static uint64_t last[3];
     static bool shown;
@@ -338,6 +455,7 @@ void update_overlay(Gles* gl, Vk* vk)
         return;
     }
     shown = true;
+    gpu_util_tick();
     double t = now_s();
     if (t - last_t < 0.5) return;
     volatile uint64_t* st = fnv_present_stats();
@@ -365,6 +483,7 @@ void renderer_thread(void*)
         gfx_drain_forever();
         return;
     }
+    glog("[gfx] api: %s\n", g_vulkan ? "vulkan" : "gles");
     Gles* gl = nullptr;
     Vk* vk = nullptr;
     if (g_vulkan && !(vk = vk_create(g_win, g_win_w, g_win_h)))
@@ -454,12 +573,15 @@ bool fnv_linux_frontend_enabled() { return !getenv("FNV_HEADLESS"); }
 // Used when FNV_INI is not set; FNV_GFX_PRESET=none turns it off. (Headless runs keep the INI as it is.)
 // Water reflection maps 256x256 (the "!" makes it win over the stock 512 the game saves in FalloutPrefs.ini; no menu
 // sets it): at Lake Mead 24.87 -> 29.45 fps, GPU 40.2 -> 33.7 ms, screenshots alike (2026-12-10).
+// Texture Size Small (iTexMipMapSkip 2) = the 32 MB texture streaming budget (fnv_hooks.cpp texpool; it no longer drops
+// mips): no swap pressure on the H700 in the user's play session (2026-12-16, Large reached 337 MB swap). A player's
+// own menu choice wins (not a "!" key).
 const char kLowPreset[] =
     "bImageSpaceEffects:Display=1;bUseRefractionShader:Display=0;bUseWaterRefractions:Water=0;bUseBlurShader:BlurShader=0;"
     "uGridsToLoad:General=3;bUseWaterReflections:Water=0;bDoActorShadows:Display=0;bDoCanopyShadowPass:Display=0;"
     "bDoTallGrassEffect:Display=0;iMinGrassSize:Grass=400;fLODFadeOutMultObjects:LOD=2;fLODFadeOutMultItems:LOD=1;"
     "fLODFadeOutMultActors:LOD=3;iSize W:Display=480;iSize H:Display=360;bUse Joystick:Controls=1;"
-    "!iWaterReflectWidth:Water=256;!iWaterReflectHeight:Water=256";
+    "!iWaterReflectWidth:Water=256;!iWaterReflectHeight:Water=256;iTexMipMapSkip:Display=2";
 
 void fnv_linux_frontend_start()
 {

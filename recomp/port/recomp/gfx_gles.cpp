@@ -21,6 +21,8 @@
 #include <string.h>
 
 #include <fcntl.h>
+#include <set>
+
 #include <sys/stat.h>
 #include <pthread.h>
 #include <time.h>
@@ -29,6 +31,7 @@
 #include <algorithm>
 #include <condition_variable>
 #include <deque>
+#include <unordered_set>
 #include <mutex>
 #include <thread>
 #include <chrono>
@@ -40,10 +43,12 @@
 
 #include "gfx_d3dbc.h"
 #include "gfx_texpack.h"
+#include "gfx_stream.h"
 #ifdef FNV_ETCPAK
 #include "ProcessRGB.hpp"
 #endif
 #include "pal_d3d9.h"
+bool fnv_fxaa();   // fnv_hooks.cpp: Settings > Display "Anti-aliasing"
 #include "pal_occlusion.h"
 
 namespace {
@@ -170,10 +175,12 @@ struct Tex
     bool deferred = false;          // DXT: GL storage made on the first upload, once its format (ETC2 RGB/RGBA) is known
     uint32_t cfmt = 0;              // the compressed GL format of the storage (0: uncompressed)
     uint32_t uploaded_frame = 0, created_frame = 0;   // diagnosis (slow draws)
+    bool chained = false;           // built from a pack's mip chain (gfx_texpack.h): the game's own levels ignored
+    texstream::State st;            // streaming (gfx_stream.h): st.pk set when its top levels come and go
 };
 
 // texture packs (gfx_texpack.h): the index in memory, the data read on demand
-struct Pack { int fd = -1; std::string path; std::vector<texpack::Entry> idx; uint32_t skip = 0; };
+using Pack = texpack::PackFile;
 struct Buf
 {
     uint32_t id, size, kind;
@@ -198,7 +205,9 @@ struct Program
     bool pending = false;           // FNV_SHADER_ASYNC: being compiled/loaded on the shader thread; its draws are skipped
     uint64_t serial = 0;
     std::shared_ptr<Shader> vs, ps;
-    GLint vc = -1, pc = -1, vci = -1, pci = -1, vcb = -1, pcb = -1, bgra = -1, afunc = -1, aref = -1;
+    GLint vc = -1, pc = -1, vci = -1, pci = -1, vcb = -1, pcb = -1, bgra = -1, afunc = -1, aref = -1, fcs = -1, tint = -1;
+    uint32_t tint_val = ~0u;
+    float fcs_val[2] = {0, 0};
     uint32_t vver = ~0u, pver = ~0u, viver = ~0u, piver = ~0u, vbver = ~0u, pbver = ~0u;
     int bgra_val = -1, afunc_val = -1;
     float aref_val = -1;
@@ -247,16 +256,45 @@ struct Gles
     std::map<std::pair<uint32_t, uint32_t>, GLuint> sub_depth;     // size -> substitute depth renderbuffer
     uint32_t tex_skip = 1;
     int debug_mode = getenv("FNV_GFX_DEBUG") ? atoi(getenv("FNV_GFX_DEBUG")) : 0;
+    bool pc_vis = getenv("FNV_PC_VIS") && atoi(getenv("FNV_PC_VIS"));   // precombine overlay (fnv_hooks.cpp)
+    uint32_t dbg_tint = 0;
     bool mediump_ps = !getenv("FNV_GFX_MEDIUMP") || atoi(getenv("FNV_GFX_MEDIUMP"));   // default on: +15% at the porch
     bool no_textures = true;            // FNV_GFX_NOTEX: no texture storage, shaders sample white (default: on
                                         // unless a texture pack is loaded)
     std::vector<Pack> packs;            // FNV_TEXPACK="a;b" (default textures.etc2pack next to the binary)
-    uint32_t pack_hits = 0, pack_misses = 0;
+    uint32_t pack_hits = 0, pack_misses = 0, chain_textures = 0;
+    uint64_t chain_bytes = 0;
+    uint32_t tex_max = 256;             // FNV_TEX_MAX: largest side of a texture built from a mip chain (0: no limit)
+    uint32_t tex_max_low = 128;         // FNV_TEX_MAX_LOW: the same for normal maps / distant terrain (default FNV_TEX_MAX / 2)
+    // texture streaming (gfx_stream.h)
+    texstream::Budget bud;
+    texstream::Loader loader;
+    uint32_t tex_need = 0;                      // OP_TEX_NEED: the next draws' largest texture side (0 unknown)
+    std::vector<uint32_t> stream_asks;          // textures drawn this frame that want larger levels
+    std::deque<texstream::Done> stream_done;    // reads waiting for the per-frame upload cap
+    std::unordered_set<uint32_t> stream_grown;  // streamed textures above their tail (eviction candidates)
+    uint32_t evict_idle_until = 0;              // no eviction scans before this frame (nothing was old enough)
     double encode_ms = 0;
     int max_units = 16;
 
     // GL state cache
     GLuint cur_prog = 0, cur_fbo = ~0u;
+    // World resolution below the UI's (OP_RESIZE words 2-3, from the Resolution option; FNV_WORLD_RES=WxH overrides,
+    // 0 off): the game runs at the native size (iSize = window: menus, HUD and text native), and every render target
+    // the size of the back buffer (colour and depth, image-space targets included) gets GL storage at the world size;
+    // the back buffer itself has a world-size stand-in (kWorldBB) that takes its draws until the interface starts
+    // (OP_UI_BEGIN, InterfaceManager::DrawInterface_Screen), when it is upscaled into the real back buffer once; later
+    // back-buffer draws are native. Viewports, scissors, clear/fill/stretch rectangles and vPos are scaled by the
+    // bound target's GL/D3D size ratio.
+    static constexpr uint32_t kWorldBB = 0xfffffff0u;
+    uint32_t world_w = 0, world_h = 0, bb_dw = 0, bb_dh = 0;
+    bool ui_phase = false, ui_depth_clear = false;
+    float cur_sx = 1.f, cur_sy = 1.f;      // GL/D3D size of the bound target
+    std::set<GLuint> sub_depth_fbos;       // FBOs whose depth is a substitute renderbuffer (cleared at the UI start)
+    uint32_t st_ui_begin = 0;
+    uint32_t map_id(uint32_t id) const { return id == 1 && world_w && !ui_phase ? kWorldBB : id; }
+    uint32_t bb_fbo = 0;   // the back-buffer FBO (color id 1), remembered so present can discard its depth/stencil
+    bool gfx_inv = getenv("FNV_GFX_INV") && atoi(getenv("FNV_GFX_INV"));   // depth/stencil discard at frame end: measured no gain, opt-in
     GLuint unit_tex[32] = {}, unit_smp[32] = {};
     GLenum unit_target[32] = {};
     int enabled_attribs = 0;
@@ -288,10 +326,21 @@ struct Gles
     struct Arena { GLuint gl = 0; uint32_t top = 0, live = 0; std::map<uint32_t, std::pair<uint32_t, uint32_t>> holes; };
     std::vector<Arena> arenas;                          // holes: offset -> (size, frame it was freed in)
     const uint32_t kArena = 2u << 20, kSubMax = 256u << 10;
-    const bool suballoc = !getenv("FNV_GFX_SUBALLOC") || atoi(getenv("FNV_GFX_SUBALLOC"));
+    // Default: on for Mesa (Panfrost), off on Arm's Mali blob (both devices). On the blob, writing a new buffer into an
+    // arena the GPU is still reading makes the driver copy GPU memory (with or without GL_MAP_INVALIDATE_RANGE_BIT):
+    // looting a robe off a corpse at REPCONN (~115 buffers rewritten at once) grew Mali memory 136 -> 334 MB in ~5 s,
+    // swapped, and froze the game 6-13 s; with arenas off nothing moved. The arenas' gain on the blob was +3.5% (Saloon).
+    // FNV_GFX_SUBALLOC=0/1 forces it.
+    const bool suballoc = [] {
+        if (const char* e = getenv("FNV_GFX_SUBALLOC")) return atoi(e) != 0;
+        const char* v = (const char*)glGetString(GL_VENDOR);
+        const char* r = (const char*)glGetString(GL_RENDERER);
+        return (v && strstr(v, "Mesa")) || (r && strstr(r, "Panfrost"));
+    }();
     std::deque<std::pair<uint32_t, GLsync>> frame_fences;
     uint32_t frames_done = 0;                           // the GPU has finished every frame before this one
     uint32_t st_sub_moved = 0;
+    uint32_t st_occ_mark = 0;            // occlusion maps taken at OP_OCC_MARK (before the transparent passes)
     bool sub_alloc(uint32_t size, int& arena, uint32_t& base)
     {
         uint32_t sz = (size + 15) & ~15u;
@@ -382,6 +431,11 @@ struct Gles
         glGetIntegerv(GL_MAX_COMBINED_TEXTURE_IMAGE_UNITS, &max_units);
         if (max_units > 32) max_units = 32;
         if (const char* s = getenv("FNV_TEX_SKIP")) tex_skip = (uint32_t)atoi(s);
+        bud.set.load();
+        tex_max = bud.set.on ? 0 : 256;            // streaming: size from the screen and the budget, no cap
+        if (const char* s = getenv("FNV_TEX_MAX")) tex_max = (uint32_t)atoi(s);
+        tex_max_low = tex_max / 2;
+        if (const char* s = getenv("FNV_TEX_MAX_LOW")) tex_max_low = (uint32_t)atoi(s);
         load_packs();
         no_textures = packs.empty();
         if (const char* s = getenv("FNV_GFX_NOTEX")) no_textures = atoi(s) != 0;
@@ -447,6 +501,11 @@ struct Gles
         t->skip = (!t->render && t->kind != 2 && tex_skip && levels > tex_skip && maxdim >= 512) ? tex_skip : 0;
         t->gw = t->w >> t->skip ? t->w >> t->skip : 1;
         t->gh = t->h >> t->skip ? t->h >> t->skip : 1;
+        if (world_w && t->render && t->id != 1 && (t->kind == 0 || t->kind == 3 || t->kind == 4) && t->w == bb_dw && t->h == bb_dh)
+        {
+            t->gw = world_w; t->gh = world_h;
+            t->glevels = 1;
+        }
         t->glevels = levels - t->skip;
         t->target = t->kind == 1 ? GL_TEXTURE_CUBE_MAP : t->kind == 2 ? GL_TEXTURE_3D : GL_TEXTURE_2D;
         if (t->f.conv == C_BLOCK && t->kind != 2) { t->deferred = true; tex[t->id] = std::move(t); return; }
@@ -499,22 +558,15 @@ struct Gles
             a = b + 1;
             if (path.empty()) continue;
             Pack pk;
-            pk.path = path;
-            pk.fd = open(path.c_str(), O_RDONLY);
-            if (pk.fd < 0) { if (getenv("FNV_TEXPACK")) glog("[gfx] texture pack %s: cannot open\n", path.c_str()); continue; }
-            texpack::Header h;
-            if (pread(pk.fd, &h, sizeof h, 0) != (ssize_t)sizeof h || memcmp(h.magic, texpack::kMagic, 8) || h.version != texpack::kVersion)
+            if (const char* why = pk.load(path))
             {
-                glog("[gfx] texture pack %s: not a version-%u pack\n", path.c_str(), texpack::kVersion);
-                close(pk.fd);
+                if (getenv("FNV_TEXPACK") || pk.fd >= 0 || strcmp(why, "cannot open")) glog("[gfx] texture pack %s: %s\n", path.c_str(), why);
                 continue;
             }
-            pk.idx.resize(h.count);
-            pk.skip = h.skip;
-            size_t n = (size_t)h.count * sizeof(texpack::Entry);
-            if (pread(pk.fd, pk.idx.data(), n, sizeof h) != (ssize_t)n) { close(pk.fd); continue; }
-            glog("[gfx] texture pack %s: %u levels (top mips skipped: %u%s)\n", path.c_str(), h.count, h.skip,
-                 h.skip != tex_skip ? ", differs from FNV_TEX_SKIP: those levels are encoded at run time" : "");
+            glog("[gfx] texture pack %s: version %u, %zu levels (top mips skipped: %u%s), %zu mip chains (keys <= %u px, "
+                 "top <= %u px)\n", path.c_str(), pk.version, pk.idx.size(), pk.skip,
+                 pk.skip > tex_skip ? ", more than FNV_TEX_SKIP: the levels it lacks are encoded at run time" : "",
+                 pk.chains.size(), pk.keymax, pk.max_size);
             packs.push_back(std::move(pk));
         }
     }
@@ -523,13 +575,214 @@ struct Gles
     const texpack::Entry* find(uint64_t hash, uint32_t w, uint32_t h, uint32_t glfmt, const Pack** which)
     {
         for (const Pack& pk : packs)
-        {
-            auto it = std::lower_bound(pk.idx.begin(), pk.idx.end(), hash,
-                                       [](const texpack::Entry& e, uint64_t v) { return e.hash < v; });
-            for (; it != pk.idx.end() && it->hash == hash; ++it)
-                if (it->w == w && it->h == h && (!glfmt || it->glfmt == glfmt)) { *which = &pk; return &*it; }
-        }
+            if (const texpack::Entry* e = pk.find(hash, w, h, glfmt)) { *which = &pk; return e; }
         return nullptr;
+    }
+
+    // Mip chains (texture packs v2): the shrunk archives hold only the small levels of most textures; the first
+    // upload of such a texture names its chain, and the GL texture is made from the chain's levels in the pack, up to
+    // FNV_TEX_MAX pixels (default 256; 0: as large as the pack has) after the FNV_TEX_SKIP rule. The game's texture
+    // object keeps its small size; its later uploads are ignored.
+    bool build_from_chain(Tex* t, GLenum target, uint64_t h, uint32_t lw, uint32_t lh, const uint8_t* data, uint32_t dlen)
+    {
+        const Pack* pk = nullptr;
+        const texpack::Chain* c = nullptr;
+        for (const Pack& p : packs)
+            if ((c = p.find_chain(h, lw, lh))) { pk = &p; break; }
+        if (!c) return false;
+        uint32_t s = texpack::chain_start(*c, bud.set.on ? 0 : tex_skip, tex_max, tex_max_low);   // (streaming: no FNV_TEX_SKIP)
+        uint32_t gw = c->w >> s ? c->w >> s : 1, gh = c->h >> s ? c->h >> s : 1;
+        if (gw <= lw && gh <= lh) return false;             // no larger than what the game has: its own levels
+        // streamed: start with the tail (the level the game uploaded and below), the rest on demand
+        uint32_t tail = texstream::chain_level_of(*pk, *c, lw, lh);
+        bool stream = bud.set.on && tail != ~0u && tail > s;
+        t->cfmt = c->glfmt;
+        (void)target;
+        if (stream)
+        {
+            // a one-texel stand-in now; the tail from the loader (first in its queue), swapped in at a frame's end
+            uint8_t px[4];
+            texstream::placeholder(t->fmt, data, dlen, lw, lh, px);
+            t->gw = t->gh = 1; t->glevels = 1; t->skip = 0;
+            alloc(t, GL_RGBA8);
+            glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
+            t->chained = true;
+            ++chain_textures;
+            t->st = texstream::State{};
+            t->st.pk = pk; t->st.c = c; t->st.uid = bud.next_uid++;
+            t->st.res = c->levels; t->st.tail = tail; t->st.want = s;
+            t->st.last_used = frames; t->st.bytes = 0;
+            t->st.pending = texstream::chain_bytes(*pk, *c, tail);
+            t->st.in_flight = true;
+            bud.pending += t->st.pending;
+            texstream::Request r{t->id, t->st.uid, pk, c, tail, t->st.pending};
+            r.first = true;
+            loader.push(r);
+            ++bud.firsts;
+            return true;
+        }
+        uint64_t bytes = fill_chain(t, *pk, *c, s, nullptr);
+        if (!bytes) return false;
+        t->chained = true;
+        ++chain_textures;
+        return true;
+    }
+
+    // (re)make t's GL texture from chain levels [top, levels): from `data` (levels packed, as texstream::read_levels
+    // gives them) or read here; the old GL texture, if any, is deleted. The GPU bytes, or 0 on a failed read.
+    uint64_t fill_chain(Tex* t, const Pack& pk, const texpack::Chain& c, uint32_t top, const uint8_t* data)
+    {
+        std::vector<uint8_t> own;
+        if (!data)
+        {
+            double r0 = gfx_now_ms();
+            if (!texstream::read_levels(pk, c, top, own)) return 0;
+            fr_read_ms += gfx_now_ms() - r0; fr_read_bytes += own.size();
+            data = own.data();
+        }
+        GLuint old = t->gl;
+        t->gl = 0;
+        t->gw = c.w >> top ? c.w >> top : 1; t->gh = c.h >> top ? c.h >> top : 1;
+        t->glevels = c.levels - top;
+        t->skip = 0;
+        alloc(t, c.glfmt);
+        t->f.swz[0] = GL_RED;                               // (ETC2 data is RGBA already)
+        uint64_t at = 0;
+        for (uint32_t i = top; i < c.levels; ++i)
+        {
+            const texpack::Entry& e = pk.level(c, i);
+            glCompressedTexSubImage2D(GL_TEXTURE_2D, (GLint)(i - top), 0, 0, e.w, e.h, c.glfmt, e.size, data + at);
+            at += e.size;
+        }
+        chain_bytes += at;
+        if (old)
+        {
+            for (int u = 0; u < 32; ++u) if (unit_tex[u] == old) unit_tex[u] = 0;
+            glDeleteTextures(1, &old);
+        }
+        return at;
+    }
+
+    // end of a frame: swap in finished reads (up to the upload cap), make room, turn this frame's asks into reads
+    void stream_frame()
+    {
+        if (!bud.set.on) return;
+        // the Texture Size option (Settings) sets the budget; over it (a smaller choice): trim, unused textures first,
+        // then oversized ones, frame after frame until it fits
+        bud.follow_option(g_pal_tex_pool.load(std::memory_order_relaxed));
+        if (bud.resident > bud.set.budget && frames >= evict_idle_until)
+        {
+            stream_evict(bud.resident - bud.set.budget);
+            if (bud.resident > bud.set.budget) stream_shrink(bud.resident - bud.set.budget);
+        }
+        loader.take(stream_done);
+        uint64_t up = 0;
+        while (!stream_done.empty() && (up < bud.set.upload_cap || stream_done.front().r.first))
+        {
+            texstream::Done d = std::move(stream_done.front());
+            stream_done.pop_front();
+            auto it = tex.find(d.r.id);
+            Tex* t = it != tex.end() && it->second->st.uid == d.r.uid ? it->second.get() : nullptr;
+            if (!t) { ++bud.dropped; continue; }            // destroyed meanwhile (its reservation went then)
+            bud.pending -= t->st.pending;
+            t->st.pending = 0;
+            t->st.in_flight = false;
+            if (!d.ok || d.r.top == t->st.res || d.r.top > t->st.tail) { ++bud.dropped; continue; }
+            const bool shrink = d.r.top > t->st.res;
+            uint64_t bytes = fill_chain(t, *t->st.pk, *t->st.c, d.r.top, d.data.data());
+            bud.resident = bud.resident - t->st.bytes + bytes;
+            t->st.bytes = bytes;
+            t->st.res = d.r.top;
+            if (t->st.res < t->st.tail) stream_grown.insert(t->id); else stream_grown.erase(t->id);
+            ++bud.swaps; bud.swap_bytes += bytes; up += bytes;
+            bud.shrinks += shrink;
+        }
+        if (stream_asks.empty()) return;
+        // what the asks need at full size; short of room: send the oldest unused textures back to their tails
+        uint64_t need = 0;
+        for (uint32_t id : stream_asks)
+        {
+            auto it = tex.find(id);
+            if (it == tex.end() || !it->second->st.pk) continue;
+            const texstream::State& st = it->second->st;
+            if (!st.in_flight && st.res > st.target()) need += texstream::chain_bytes(*st.pk, *st.c, st.target()) - st.bytes;
+        }
+        if (need > bud.room() && frames >= evict_idle_until) stream_evict(need - bud.room());
+        if (need > bud.room()) stream_shrink(need - bud.room());
+        for (uint32_t id : stream_asks)
+        {
+            auto it = tex.find(id);
+            if (it == tex.end() || !it->second->st.pk) continue;
+            texstream::State& st = it->second->st;
+            st.asked = false;
+            if (st.in_flight || st.res <= st.target()) continue;
+            uint32_t top = bud.fit(st, bud.room());
+            if (top >= st.res) continue;                    // no room now: asked again when drawn again
+            uint64_t total = texstream::chain_bytes(*st.pk, *st.c, top);
+            st.pending = total - st.bytes;
+            bud.pending += st.pending;
+            st.in_flight = true;
+            loader.push({id, st.uid, st.pk, st.c, top, total});
+            ++bud.requests;
+            bud.partial += top > st.target();
+        }
+        stream_asks.clear();
+    }
+
+    // free at least `need` bytes: textures not drawn for min_age frames back to their tails, least recently drawn first
+    // still short after the evictions: textures resident above what they show shrink to it (read like a growth;
+    // the memory comes back when the reads land), the largest savings first
+    void stream_shrink(uint64_t need)
+    {
+        std::vector<std::pair<uint64_t, Tex*>> over;
+        for (uint32_t id : stream_grown)
+        {
+            auto it = tex.find(id);
+            if (it == tex.end()) continue;
+            Tex* t = it->second.get();
+            uint32_t to = t->st.target();
+            if (t->st.in_flight || to <= t->st.res) continue;
+            over.push_back({t->st.bytes - texstream::chain_bytes(*t->st.pk, *t->st.c, to), t});
+        }
+        std::sort(over.begin(), over.end(), [](const std::pair<uint64_t, Tex*>& a, const std::pair<uint64_t, Tex*>& b) { return a.first > b.first; });
+        uint64_t freed = 0;
+        int n = 0;
+        for (auto& o : over)
+        {
+            if (freed >= need || n >= 32) break;
+            texstream::State& st = o.second->st;
+            uint32_t to = st.target();
+            st.in_flight = true;
+            loader.push({o.second->id, st.uid, st.pk, st.c, to, texstream::chain_bytes(*st.pk, *st.c, to)});
+            freed += o.first; ++n;
+        }
+    }
+
+    void stream_evict(uint64_t need)
+    {
+        std::vector<std::pair<uint32_t, Tex*>> old;
+        for (uint32_t id : stream_grown)
+        {
+            auto it = tex.find(id);
+            if (it == tex.end()) continue;
+            Tex* t = it->second.get();
+            if (!t->st.in_flight && t->st.last_used + bud.set.min_age <= frames) old.push_back({t->st.last_used, t});
+        }
+        if (old.empty()) { evict_idle_until = frames + 8; return; }
+        std::sort(old.begin(), old.end(), [](const std::pair<uint32_t, Tex*>& a, const std::pair<uint32_t, Tex*>& b) { return a.first < b.first; });
+        uint64_t freed = 0;
+        int n = 0;
+        for (auto& o : old)                                 // back to the tail: a read like any shrink (no waiting here)
+        {
+            if (freed >= need || n >= 64) break;
+            texstream::State& st = o.second->st;
+            uint64_t tb = texstream::chain_bytes(*st.pk, *st.c, st.tail);
+            st.in_flight = true;
+            loader.push({o.second->id, st.uid, st.pk, st.c, st.tail, tb});
+            freed += st.bytes - tb;
+            ++bud.evictions; ++n;
+        }
+        evict_idle_until = frames + 2;                      // the memory comes back when the reads land
     }
 
     // DXT/ATI level (or block-aligned part) -> the texture's ETC2 storage: from a pack when it has the level, else
@@ -546,6 +799,7 @@ struct Gles
         const texpack::Entry* e = nullptr;
         const Pack* pk = nullptr;
         uint64_t h = whole ? texpack::hash(data, need) : 0;
+        if (whole && !t->gl && level == 0 && t->kind == 0 && build_from_chain(t, target, h, lw, lh, data, need)) return;
         if (whole) e = find(h, lw, lh, t->cfmt, &pk);
         std::vector<uint8_t> rgba;
         auto decoded = [&]() -> std::vector<uint8_t>& {
@@ -616,7 +870,7 @@ struct Gles
     {
         { auto it0 = tex.find(w[0]); if (it0 != tex.end()) it0->second->uploaded_frame = frames; }
         auto it = tex.find(w[0]);
-        if (it == tex.end() || (!it->second->gl && !it->second->deferred)) return;
+        if (it == tex.end() || (!it->second->gl && !it->second->deferred) || it->second->chained) return;
         Tex* t = it->second.get();
         uint32_t face = w[1], level = w[2], x = w[3], y = w[4], ww = w[5], hh = w[6], row = w[7], rows = w[8];
         const uint8_t* data = (const uint8_t*)(w + 9);
@@ -696,6 +950,12 @@ struct Gles
         auto t = tex.find(id);
         if (t != tex.end())
         {
+            if (t->second->st.pk)
+            {
+                bud.resident -= t->second->st.bytes;
+                bud.pending -= t->second->st.pending;
+                stream_grown.erase(id);
+            }
             if (t->second->gl)
             {
                 for (int u = 0; u < 32; ++u) if (unit_tex[u] == t->second->gl) unit_tex[u] = 0;
@@ -785,9 +1045,13 @@ struct Gles
     {
         uint32_t id = w[0], stage = w[1] & 0xff, n = w[7];
         const bool water = (w[1] & 0x100) != 0;          // a water surface pixel shader (pal_d3d9_shader_package)
+        const bool trivial = (w[1] & 0x200) != 0;        // FNV_PS_TRIV: draw this pixel shader's family trivially
+        const bool flat = (w[1] & 0x400) != 0;           // shader quality Low: the s1 normal map becomes the flat normal
         char sha[48];
         snprintf(sha, sizeof sha, "%08x%08x%08x%08x%08x", w[2], w[3], w[4], w[5], w[6]);
         destroy(id);
+        if (trivial) strcat(sha, "t");
+        if (flat) strcat(sha, "f");
         auto found = by_sha.find(sha);
         if (found != by_sha.end()) { shaders[id] = found->second; return; }
         auto s = std::make_shared<Shader>();
@@ -798,6 +1062,11 @@ struct Gles
         // preset's, the see-through water showed distant LOD and streaks beneath it). =0: the game's transparency.
         static const bool opaque = !getenv("FNV_WATER_OPAQUE") || atoi(getenv("FNV_WATER_OPAQUE"));
         if (s->ok && water && opaque) d3dbc_force_opaque(s->info);
+        if (s->ok && flat)
+            for (size_t k; (k = s->info.glsl.find("texture(s1, (t0).xy)")) != std::string::npos;)
+                s->info.glsl.replace(k, 20, "vec4(0.5, 0.5, 1.0, 1.0)");
+        if (s->ok && trivial)
+            s->info.glsl = "#version 300 es\nprecision mediump float;\nlayout(location = 0) out vec4 frag_0;\nvoid main() { frag_0 = vec4(0.5); }\n";
         if (!s->ok) glog("[gfx] shader %s (%s) not translated: %s\n", sha, stage ? "ps" : "vs", s->info.error.c_str());
         by_sha[sha] = s;
         shaders[id] = s;
@@ -860,7 +1129,7 @@ struct Gles
         if (d == tex.end() || !d->second->gl || !d->second->f.depth) return;
         const Tex& dt = *d->second;
         uint32_t W = (dt.gw + 3) / 4, H = (dt.gh + 3) / 4;
-        if (dt.gw < 256 || W > PalHiZ::kMaxW || H > PalHiZ::kMaxH) return;
+        if (dt.gw < 160 || W > PalHiZ::kMaxW || H > PalHiZ::kMaxH) return;
         occ_done = frames;
         if (!occ_prog && !occ_init()) { g_pal_occlusion = false; return; }
         occ_collect();
@@ -1132,6 +1401,15 @@ struct Gles
             size_t b = fsrc.find("    bool pass = ");
             if (b != std::string::npos) fsrc.erase(b, fsrc.find('\n', b) + 1 - b);
         }
+        if (pc_vis)                                      // FNV_PC_VIS: blend the draw's debug tint (OP_DBG_TINT) in
+        {
+            size_t a = fsrc.find("    frag_0 = oC0;"), u = fsrc.find("layout(location = 0) out vec4 frag_0;");
+            if (a != std::string::npos && u != std::string::npos)
+            {
+                fsrc.replace(a, 17, "    frag_0 = vec4(mix(oC0.rgb, u_dbg_tint.rgb, u_dbg_tint.a), oC0.a);");
+                fsrc.insert(u, "uniform mediump vec4 u_dbg_tint;\n");
+            }
+        }
         if (debug_mode & 128)                            // FNV_GFX_DEBUG 128: trivial pixel shader, all else kept
             fsrc = "#version 300 es\nprecision mediump float;\nlayout(location = 0) out vec4 frag_0;\nvoid main() { frag_0 = vec4(0.5); }\n";
         if (debug_mode & 4096)                           // 4096: a pixel shader that only reads the same varyings
@@ -1290,6 +1568,8 @@ struct Gles
         pr->bgra = glGetUniformLocation(prog, "u_bgra");
         pr->afunc = glGetUniformLocation(prog, "u_alpha_func");
         pr->aref = glGetUniformLocation(prog, "u_alpha_ref");
+        pr->fcs = glGetUniformLocation(prog, "u_fcs");
+        pr->tint = glGetUniformLocation(prog, "u_dbg_tint");
         for (auto& s : pr->ps->info.samplers)
         {
             GLint loc = glGetUniformLocation(prog, ("s" + std::to_string(s.reg)).c_str());
@@ -1309,24 +1589,34 @@ struct Gles
         std::vector<uint32_t> key;
         uint32_t w = 0, h = 0;
         int ncolor = 0;
+        cur_sx = cur_sy = 1.f;
         for (int i = 0; i < 4; ++i)
         {
-            auto it = tex.find(rt[i].id);
+            const uint32_t id = map_id(rt[i].id);
+            auto it = tex.find(id);
             if (!rt[i].id || it == tex.end() || !it->second->gl || it->second->f.depth || !it->second->f.renderable)
             {
                 key.push_back(0); key.push_back(0); key.push_back(0);
                 continue;
             }
             Tex* t = it->second.get();
-            key.push_back(rt[i].id); key.push_back(rt[i].face); key.push_back(rt[i].level);
-            if (!w) { w = t->gw >> rt[i].level; h = t->gh >> rt[i].level; if (!w) w = 1; if (!h) h = 1; }
+            key.push_back(id); key.push_back(rt[i].face); key.push_back(rt[i].level);
+            if (!w)
+            {
+                w = t->gw >> rt[i].level; h = t->gh >> rt[i].level; if (!w) w = 1; if (!h) h = 1;
+                if (t->gw != t->w >> t->skip) { cur_sx = (float)t->gw / t->w; cur_sy = (float)t->gh / t->h; }
+            }
             ncolor = i + 1;
         }
         auto dt = tex.find(ds);
         bool depth = ds && dt != tex.end() && dt->second->gl && dt->second->f.depth;
         key.push_back(depth ? ds : 0); key.push_back(0); key.push_back(0);
         if (!ncolor && !depth) return false;
-        if (!w && depth) { w = dt->second->gw; h = dt->second->gh; }
+        if (!w && depth)
+        {
+            w = dt->second->gw; h = dt->second->gh;
+            if (dt->second->gw != dt->second->w) { cur_sx = (float)dt->second->gw / dt->second->w; cur_sy = (float)dt->second->gh / dt->second->h; }
+        }
         *out_w = w; *out_h = h;
         GLuint fbo;
         auto f = fbos.find(key);
@@ -1360,6 +1650,7 @@ struct Gles
                         glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8, w, h);
                     }
                     glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, rb);
+                    sub_depth_fbos.insert(fbo);
                 }
                 else glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_TEXTURE_2D, d->gl, 0);
             }
@@ -1375,6 +1666,16 @@ struct Gles
             cur_fbo = fbo;
         }
         if (cur_fbo != fbo) { glBindFramebuffer(GL_FRAMEBUFFER, fbo); cur_fbo = fbo; }
+        if (ui_depth_clear && ui_phase && sub_depth_fbos.count(fbo))
+        {                                   // the interface over a scaled depth surface: a native one, cleared once
+            ui_depth_clear = false;
+            set_enable(GL_SCISSOR_TEST, 0, gs.scissor);
+            if (gs.depth_write != 1) { glDepthMask(GL_TRUE); gs.depth_write = 1; }
+            glStencilMask(0xff); gs.st_valid = false;
+            glClearDepthf(1.f); glClearStencil(0);
+            glClear(GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
+        }
+        if (key.size() >= 3 && key[0] == 1) bb_fbo = fbo;   // back-buffer FBO: present discards its depth/stencil at frame end
         return true;
     }
 
@@ -1510,6 +1811,7 @@ struct Gles
         }
         // viewport (D3D top-left coordinates work directly: see the file comment) and scissor
         int32_t vp[4] = {viewport[0], viewport[1], viewport[2], viewport[3]};
+        if (cur_sx != 1.f || cur_sy != 1.f) scale_rect(vp, true);
         if (memcmp(vp, gs.vp, sizeof vp)) { glViewport(vp[0], vp[1], vp[2], vp[3]); memcpy(gs.vp, vp, sizeof vp); }
         if (gs.zr[0] != zmin || gs.zr[1] != zmax) { glDepthRangef(zmin, zmax); gs.zr[0] = zmin; gs.zr[1] = zmax; }
         int sc = rs[RS_SCISSORTESTENABLE] && !(debug_mode & 4) ? 1 : 0;
@@ -1520,6 +1822,7 @@ struct Gles
             int32_t r[4] = {scissor[0], scissor[1], scissor[2] - scissor[0], scissor[3] - scissor[1]};
             if (r[2] < 0) r[2] = 0;
             if (r[3] < 0) r[3] = 0;
+            if (cur_sx != 1.f || cur_sy != 1.f) scale_rect(r, true);
             if (memcmp(r, gs.sc, sizeof r)) { glScissor(r[0], r[1], r[2], r[3]); memcpy(gs.sc, r, sizeof r); }
         }
         (void)tw; (void)th;
@@ -1659,6 +1962,17 @@ struct Gles
         int afunc = rs[RS_ALPHATESTENABLE] ? (int)rs[RS_ALPHAFUNC] : 8;
         if (pr->afunc >= 0 && pr->afunc_val != afunc) { glUniform1i(pr->afunc, afunc); pr->afunc_val = afunc; }
         if (pr->aref >= 0 && pr->aref_val != aref) { glUniform1f(pr->aref, aref); pr->aref_val = aref; }
+        if (pr->tint >= 0 && pr->tint_val != dbg_tint)
+        {
+            glUniform4f(pr->tint, (dbg_tint & 0xff) / 255.f, ((dbg_tint >> 8) & 0xff) / 255.f, ((dbg_tint >> 16) & 0xff) / 255.f,
+                        (dbg_tint >> 24) / 255.f);
+            pr->tint_val = dbg_tint;
+        }
+        if (pr->fcs >= 0 && (pr->fcs_val[0] != 1.f / cur_sx || pr->fcs_val[1] != 1.f / cur_sy))
+        {                                   // vPos in the target's D3D pixels (scaled world targets)
+            pr->fcs_val[0] = 1.f / cur_sx; pr->fcs_val[1] = 1.f / cur_sy;
+            glUniform2f(pr->fcs, pr->fcs_val[0], pr->fcs_val[1]);
+        }
 
         // textures
         for (int pass = 0; pass < 2; ++pass)
@@ -1678,6 +1992,13 @@ struct Gles
                     for (auto& r : rt) bound |= r.id == it->first;
                     bound |= ds == it->first;
                     if (!bound) { g = it->second->gl; depth = it->second->f.depth; }
+                    texstream::State& st = it->second->st;
+                    if (st.pk)
+                    {
+                        st.last_used = frames;
+                        st.note(tex_need, frames, bud.set.min_age);
+                        if (!st.asked && !st.in_flight && st.res > st.target()) { st.asked = true; stream_asks.push_back(it->first); }
+                    }
                 }
                 if (!(gfx_exp & 2) || !unit_tex[unit]) bind_unit(unit, want, g);
                 GLuint smp = sampler_for(stage, depth);
@@ -1741,6 +2062,13 @@ struct Gles
 
         GLenum mode = prim_mode(prim);
         if (debug_mode & 64) { ++draws; return; }       // FNV_GFX_DEBUG 64: everything but the draw call itself
+        // 8192: the first half of every triangle list / strip only (same draws and state): what triangle count costs,
+        // the most mesh decimation could save
+        if (debug_mode & 8192)
+        {
+            if (mode == GL_TRIANGLES && count >= 6) count = count / 6 * 3;
+            else if (mode == GL_TRIANGLE_STRIP && count >= 6) count /= 2;
+        }
         if (debug_mode & 32) glEnable(GL_RASTERIZER_DISCARD);   // 32: vertex work only
         // 2048: every draw of frame FNV_GFX_DEBUG_FRAME in an occlusion query; present() reports the draws (and their
         // indices) that produced no visible sample: what occlusion culling could save, at least (draw order, not the
@@ -1856,6 +2184,7 @@ struct Gles
         }
         set_enable(GL_SCISSOR_TEST, 1, gs.scissor);
         int32_t r[4] = {x, y, cw, ch};
+        if (cur_sx != 1.f || cur_sy != 1.f) scale_rect(r, true);
         if (memcmp(r, gs.sc, sizeof r)) { glScissor(x, y, cw, ch); memcpy(gs.sc, r, sizeof r); }
         glClear(mask);
     }
@@ -1870,7 +2199,7 @@ struct Gles
     void stretch(const uint32_t* w)
     {
         if (debug_mode && frames == dbg_frame) glog("[gfx] stretch %u -> %u (filter %u)\n", w[0], w[7], w[14]);
-        auto s = tex.find(w[0]), d = tex.find(w[7]);
+        auto s = tex.find(map_id(w[0])), d = tex.find(map_id(w[7]));
         if (s == tex.end() || d == tex.end() || !s->second->gl || !d->second->gl) return;
         Tex* st = s->second.get(); Tex* dt = d->second.get();
         if (st->f.depth != dt->f.depth) return;
@@ -1878,8 +2207,8 @@ struct Gles
         int32_t sw = (int32_t)(st->gw >> sl ? st->gw >> sl : 1), sh = (int32_t)(st->gh >> sl ? st->gh >> sl : 1);
         int32_t dw = (int32_t)(dt->gw >> dl ? dt->gw >> dl : 1), dh = (int32_t)(dt->gh >> dl ? dt->gh >> dl : 1);
         int32_t sr[4] = {0, 0, sw, sh}, dr[4] = {0, 0, dw, dh};
-        if ((int32_t)w[5] != -1 && w[5]) { sr[0] = w[3]; sr[1] = w[4]; sr[2] = w[5]; sr[3] = w[6]; }
-        if ((int32_t)w[12] != -1 && w[12]) { dr[0] = w[10]; dr[1] = w[11]; dr[2] = w[12]; dr[3] = w[13]; }
+        if ((int32_t)w[5] != -1 && w[5]) { sr[0] = w[3]; sr[1] = w[4]; sr[2] = w[5]; sr[3] = w[6]; scale_tex_rect(st, sr); }
+        if ((int32_t)w[12] != -1 && w[12]) { dr[0] = w[10]; dr[1] = w[11]; dr[2] = w[12]; dr[3] = w[13]; scale_tex_rect(dt, dr); }
         glBindFramebuffer(GL_READ_FRAMEBUFFER, read_fbo);
         attach(GL_READ_FRAMEBUFFER, st, w[1], sl);
         glBindFramebuffer(GL_DRAW_FRAMEBUFFER, draw_fbo);
@@ -1894,13 +2223,14 @@ struct Gles
 
     void color_fill(const uint32_t* w)
     {
-        auto it = tex.find(w[0]);
+        auto it = tex.find(map_id(w[0]));
         if (it == tex.end() || !it->second->gl || it->second->f.depth) return;
         Tex* t = it->second.get();
         glBindFramebuffer(GL_DRAW_FRAMEBUFFER, draw_fbo);
         attach(GL_DRAW_FRAMEBUFFER, t, w[1], w[2]);
         int32_t l = (int32_t)w[3], tp = (int32_t)w[4], r = (int32_t)w[5], b = (int32_t)w[6];
         if (l == -1 && r == -1) { l = 0; tp = 0; r = (int32_t)t->gw; b = (int32_t)t->gh; }
+        else { int32_t q[4] = {l, tp, r, b}; scale_tex_rect(t, q); l = q[0]; tp = q[1]; r = q[2]; b = q[3]; }
         set_enable(GL_SCISSOR_TEST, 1, gs.scissor);
         glScissor(l, tp, r - l, b - tp);
         gs.sc[0] = -1;
@@ -1912,12 +2242,140 @@ struct Gles
         cur_fbo = ~0u;
     }
 
-    void resize(uint32_t w, uint32_t h)
+    // rect: x, y, w, h (or l, t, r, b: the same scaling) in the bound target's D3D pixels -> GL pixels
+    void scale_rect(int32_t* r, bool) const
     {
+        for (int i = 0; i < 4; ++i) r[i] = (int32_t)((float)r[i] * (i & 1 ? cur_sy : cur_sx) + 0.5f);
+    }
+    void scale_tex_rect(const Tex* t, int32_t* r) const
+    {
+        if (!t->w || !t->h || t->chained || (t->gw == t->w >> t->skip && t->gh == t->h >> t->skip)) return;
+        const float sx = (float)t->gw / t->w, sy = (float)t->gh / t->h;
+        for (int i = 0; i < 4; ++i) r[i] = (int32_t)((float)r[i] * (i & 1 ? sy : sx) + 0.5f);
+    }
+    // OP_UI_BEGIN: the world is done; upscale it into the native back buffer, the interface draws there
+    void ui_begin()
+    {
+        if (!world_w || ui_phase) return;
+        upscale_world();
+        ui_phase = true;
+        ui_depth_clear = true;
+        ++st_ui_begin;
+    }
+    // Settings > Display "Anti-aliasing" (fnv_fxaa(), default FXAA): the world -> native upscale as one full-screen pass with FXAA (the compact 9-tap variant with
+    // an edge-contrast early-out, so flat texture detail is left alone); the interface drawn after it stays sharp.
+    GLuint fx_prog = 0, fx_vao = 0, fx_smp = 0;
+    GLint fx_rcp = -1;
+    bool fx_failed = false;
+    bool fx_init()
+    {
+        static const char* vsrc = "#version 300 es\nvoid main() { gl_Position = vec4(float(gl_VertexID == 1) * 4.0 - 1.0, "
+                                  "float(gl_VertexID == 2) * 4.0 - 1.0, 0.0, 1.0); }\n";
+        static const char* fsrc =
+            "#version 300 es\nprecision mediump float;\nuniform mediump sampler2D t;\nuniform highp vec4 r; // xy 1/src size, zw 1/dst size\n"
+            "out vec4 o;\n"
+            "void main() {\n"
+            "  highp vec2 uv = gl_FragCoord.xy * r.zw; highp vec2 p = r.xy;\n"
+            "  vec3 M = texture(t, uv).rgb;\n"
+            "  vec3 L = vec3(0.299, 0.587, 0.114);\n"
+            "  float nw = dot(texture(t, uv + vec2(-p.x, -p.y)).rgb, L), ne = dot(texture(t, uv + vec2(p.x, -p.y)).rgb, L);\n"
+            "  float sw = dot(texture(t, uv + vec2(-p.x, p.y)).rgb, L), se = dot(texture(t, uv + vec2(p.x, p.y)).rgb, L);\n"
+            "  float m = dot(M, L);\n"
+            "  float lo = min(m, min(min(nw, ne), min(sw, se))), hi = max(m, max(max(nw, ne), max(sw, se)));\n"
+            "  if (hi - lo < max(0.0312, hi * 0.125)) { o = vec4(M, 1.0); return; }\n"
+            "  vec2 dir = vec2(-((nw + ne) - (sw + se)), (nw + sw) - (ne + se));\n"
+            "  float red = max((nw + ne + sw + se) * 0.03125, 0.0078125);\n"
+            "  float rcpmin = 1.0 / (min(abs(dir.x), abs(dir.y)) + red);\n"
+            "  highp vec2 d = clamp(dir * rcpmin, vec2(-8.0), vec2(8.0)) * p;\n"
+            "  vec3 a = 0.5 * (texture(t, uv + d * (1.0 / 3.0 - 0.5)).rgb + texture(t, uv + d * (2.0 / 3.0 - 0.5)).rgb);\n"
+            "  vec3 b = a * 0.5 + 0.25 * (texture(t, uv - d * 0.5).rgb + texture(t, uv + d * 0.5).rgb);\n"
+            "  float lb = dot(b, L);\n"
+            "  o = vec4((lb < lo || lb > hi) ? a : b, 1.0);\n}\n";
+        GLuint vs = compile(GL_VERTEX_SHADER, vsrc), fs = compile(GL_FRAGMENT_SHADER, fsrc);
+        if (!vs || !fs) return false;
+        fx_prog = glCreateProgram();
+        glAttachShader(fx_prog, vs); glAttachShader(fx_prog, fs);
+        glLinkProgram(fx_prog);
+        glDeleteShader(vs); glDeleteShader(fs);
+        GLint ok = 0;
+        glGetProgramiv(fx_prog, GL_LINK_STATUS, &ok);
+        if (!ok) { glog("[gfx] FXAA: program failed to link\n"); glDeleteProgram(fx_prog); fx_prog = 0; return false; }
+        glUseProgram(fx_prog);
+        glUniform1i(glGetUniformLocation(fx_prog, "t"), 0);
+        fx_rcp = glGetUniformLocation(fx_prog, "r");
+        cur_prog = fx_prog;
+        glGenVertexArrays(1, &fx_vao);
+        glGenSamplers(1, &fx_smp);
+        glSamplerParameteri(fx_smp, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glSamplerParameteri(fx_smp, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glSamplerParameteri(fx_smp, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glSamplerParameteri(fx_smp, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        glog("[gfx] FXAA on the world upscale\n");
+        return true;
+    }
+    bool fx_upscale(const Tex& st, const Tex& dt)
+    {
+        if (fx_failed) return false;
+        if (!fx_prog && !fx_init()) { fx_failed = true; return false; }
+        glBindFramebuffer(GL_FRAMEBUFFER, draw_fbo);
+        attach(GL_FRAMEBUFFER, const_cast<Tex*>(&dt), 0, 0);
+        cur_fbo = ~0u;
+        glViewport(0, 0, (GLint)dt.gw, (GLint)dt.gh);
+        gs.vp[0] = -1;
+        set_enable(GL_DEPTH_TEST, 0, gs.depth_test);
+        set_enable(GL_BLEND, 0, gs.blend);
+        set_enable(GL_SCISSOR_TEST, 0, gs.scissor);
+        set_enable(GL_CULL_FACE, 0, gs.cull);
+        set_enable(GL_STENCIL_TEST, 0, gs.stencil);
+        if (gs.cmask != 15) { glColorMask(1, 1, 1, 1); gs.cmask = 15; }
+        glUseProgram(fx_prog);
+        cur_prog = fx_prog;
+        glUniform4f(fx_rcp, 1.0f / st.gw, 1.0f / st.gh, 1.0f / dt.gw, 1.0f / dt.gh);
+        active_unit(0);
+        glBindTexture(GL_TEXTURE_2D, st.gl);
+        glBindSampler(0, fx_smp);
+        unit_target[0] = GL_TEXTURE_2D; unit_tex[0] = st.gl; unit_smp[0] = fx_smp;   // the binding cache, kept exact
+        glBindVertexArray(fx_vao);
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+        glBindVertexArray(vao);
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        cur_fbo = ~0u;
+        return true;
+    }
+    void upscale_world()
+    {
+        auto s = tex.find(kWorldBB), d = tex.find(1);
+        if (s == tex.end() || d == tex.end() || !s->second->gl || !d->second->gl) return;
+        if (fnv_fxaa() && fx_upscale(*s->second, *d->second)) return;
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, read_fbo);
+        attach(GL_READ_FRAMEBUFFER, s->second.get(), 0, 0);
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, draw_fbo);
+        attach(GL_DRAW_FRAMEBUFFER, d->second.get(), 0, 0);
+        set_enable(GL_SCISSOR_TEST, 0, gs.scissor);
+        if (gs.cmask != 15) { glColorMask(1, 1, 1, 1); gs.cmask = 15; }
+        glBlitFramebuffer(0, 0, (GLint)s->second->gw, (GLint)s->second->gh, 0, 0, (GLint)d->second->gw, (GLint)d->second->gh,
+                          GL_COLOR_BUFFER_BIT, GL_LINEAR);
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        cur_fbo = ~0u;
+    }
+    void resize(uint32_t w, uint32_t h, uint32_t ww = 0, uint32_t wh = 0)
+    {
+        if (const char* e = getenv("FNV_WORLD_RES")) { ww = (uint32_t)atoi(e); const char* x = strchr(e, 'x'); wh = x ? (uint32_t)atoi(x + 1) : 0; }
+        if (!ww || !wh || ww >= w || wh >= h) ww = wh = 0;
         auto it = tex.find(1);
-        if (it != tex.end() && it->second->w == w && it->second->h == h) return;
+        if (it != tex.end() && it->second->w == w && it->second->h == h && ww == world_w && wh == world_h) return;
+        world_w = 0; world_h = 0;               // the back buffer and its stand-in are made unscaled / at the world size
+        bb_dw = w; bb_dh = h;
         uint32_t c[8] = {1, 3, 22, w, h, 1, 1, 1};
         create_texture(c);
+        world_w = ww; world_h = wh;
+        if (world_w)
+        {
+            uint32_t cw[8] = {kWorldBB, 3, 22, w, h, 1, 1, 1};
+            create_texture(cw);
+            glog("[gfx] world %ux%u under a native %ux%u interface\n", world_w, world_h, w, h);
+        }
+        ui_phase = false;
         viewport[0] = 0; viewport[1] = 0; viewport[2] = (int32_t)w; viewport[3] = (int32_t)h;
         glog("[gfx] back buffer %ux%u\n", w, h);
     }
@@ -1943,11 +2401,14 @@ struct Gles
                  (unsigned long long)kv.second.hidden_idx, kv.second.idx ? 100.0 * kv.second.hidden_idx / kv.second.idx : 0.0);
         occ_q.clear();
     }
+
     void present()
     {
         if (!occ_q.empty()) report_occlusion();
         if (g_pal_occlusion) { occ_capture(); occ_collect(); ds_draws.clear(); }
         collect_programs();
+        if (world_w && !ui_phase) upscale_world();   // no interface this frame (loading screens): the world alone
+        ui_phase = false;
         auto it = tex.find(1);
         if (it != tex.end() && it->second->gl)
         {
@@ -1965,6 +2426,12 @@ struct Gles
             glClear(GL_COLOR_BUFFER_BIT);
             glBlitFramebuffer(0, 0, bb->gw, bb->gh, x0, y0 + dh, x0 + dw, y0, GL_COLOR_BUFFER_BIT, GL_LINEAR);
             draw_overlay();
+            if (gfx_inv && bb_fbo)   // depth/stencil is cleared next frame; discard it now so the tiled GPU skips the store
+            {
+                glBindFramebuffer(GL_FRAMEBUFFER, bb_fbo);
+                GLenum atts[1] = {GL_DEPTH_STENCIL_ATTACHMENT};
+                glInvalidateFramebuffer(GL_FRAMEBUFFER, 1, atts);
+            }
             glBindFramebuffer(GL_FRAMEBUFFER, 0);
             cur_fbo = ~0u;
         }
@@ -1974,13 +2441,22 @@ struct Gles
                 glog("[gfx]   ... %llu vertices/indices\n", (unsigned long long)dbg_prims[kv.first]);
         frame_fence();
         ++frames;
+        stream_frame();
         snap();
         if (frames % 300 == 1)
             glog("[gfx] frame %u: %u draws, skipped %u fixed-function, %u no program, %u other; %zu textures, %zu programs; "
-                 "texture levels from packs %u, encoded here %u (%.0f ms); programs from cache %u, compiled %u (%.0f ms)\n",
+                 "texture levels from packs %u, encoded here %u (%.0f ms), textures from mip chains %u (%.1f MB); programs from "
+                 "cache %u, compiled %u (%.0f ms)\n",
                  frames, draws, skipped_ff, skipped_prog, skipped_other, tex.size(), programs.size(), pack_hits, pack_misses, encode_ms,
+                 chain_textures, chain_bytes / 1e6,
                  cache_hits, cache_misses, compile_ms);
         if (frames % 300 == 1) log_gpu_memory();
+        if (frames % 300 == 1 && bud.set.on && bud.next_uid > 1)
+            glog("[gfx] texture streaming: %.1f of %.0f MB resident, %.1f MB in flight; %llu reads (%llu short of the wanted size), "
+                 "%llu swaps (%.1f MB), %llu evictions, %llu shrinks, %llu dropped, %llu new; loader %.0f ms for %.1f MB\n",
+                 bud.resident / 1048576.0, bud.set.budget / 1048576.0, bud.pending / 1048576.0, (unsigned long long)bud.requests,
+                 (unsigned long long)bud.partial, (unsigned long long)bud.swaps, bud.swap_bytes / 1048576.0,
+                 (unsigned long long)bud.evictions, (unsigned long long)bud.shrinks, (unsigned long long)bud.dropped, (unsigned long long)bud.firsts, loader.read_ms(), loader.read_bytes() / 1048576.0);
         if (frames % 300 == 1 && frames > 1)
         {
             glog("[gfx] per frame: attributes set %.0f, reused %.0f; constant registers sent %.0f (%.0f full uploads)\n",
@@ -1988,6 +2464,7 @@ struct Gles
             st_attr_set = st_attr_skip = st_const_regs = st_const_full = 0;
         }
         if (frames % 300 == 1 && skipped_pending_total) glog("[gfx] draws skipped waiting for programs so far: %u\n", skipped_pending_total);
+        if (frames % 300 == 1 && g_pal_occlusion) glog("[gfx] occlusion maps taken before the transparent passes: %u of %u frames\n", st_occ_mark, frames);
         skipped_pending_total += skipped_pending; skipped_pending = 0;
         draws = skipped_ff = skipped_prog = skipped_other = 0;
     }
@@ -2057,18 +2534,21 @@ struct Gles
         if (ov_text != ov_drawn)
         {
             ov_drawn = ov_text;
-            int n = (int)ov_text.size();
+            bool hot = ov_text[0] == '\x01';                               // thermal throttling: red text
+            const char* txt = ov_text.c_str() + hot;
+            int n = (int)ov_text.size() - hot;
+            uint32_t ink = hot ? 0xff3030ffu : 0xffffffffu;                       // RGBA bytes
             ov_w = (n * 6 + 3) * scale; ov_h = 11 * scale;
-            std::vector<uint32_t> px((size_t)ov_w * ov_h, 0xff000000u);      // opaque black box, white text
+            std::vector<uint32_t> px((size_t)ov_w * ov_h, 0xff000000u);      // opaque black box, white (or red) text
             for (int i = 0; i < n; ++i)
             {
-                const uint8_t* g = glyph(ov_text[i]);
+                const uint8_t* g = glyph(txt[i]);
                 for (int y = 0; y < 7; ++y)
                     for (int x = 0; x < 5; ++x)
                         if (g[y] >> (4 - x) & 1)
                             for (int sy = 0; sy < scale; ++sy)
                                 for (int sx = 0; sx < scale; ++sx)
-                                    px[(size_t)((2 + y) * scale + sy) * ov_w + (2 + i * 6 + x) * scale + sx] = 0xffffffffu;
+                                    px[(size_t)((2 + y) * scale + sy) * ov_w + (2 + i * 6 + x) * scale + sx] = ink;
             }
             if (!ov_tex) glGenTextures(1, &ov_tex);
             active_unit(0);
@@ -2157,6 +2637,35 @@ struct Gles
     double fr_upload_ms = 0, fr_read_ms = 0, fr_draw_ms = 0, fr_other_ms = 0, fr_start = 0;
     uint64_t fr_read_bytes = 0;
     uint32_t fr_uploads = 0;
+    // FNV_GFX_OPSTAT=1: renderer time per command type (packet_ incl. the driver calls it makes), logged every 300
+    // frames: which D3D9 commands cost the renderer thread (the driver keeps no frame pointers, so perf cannot say)
+    const bool opstat = getenv("FNV_GFX_OPSTAT") && atoi(getenv("FNV_GFX_OPSTAT"));
+    double op_ms[40] = {};
+    uint64_t op_n[40] = {};
+    uint32_t op_frames = 0;
+    void opstat_add(uint32_t op, double dt)
+    {
+        uint32_t i = op < 40 ? op : 39;
+        op_ms[i] += dt; ++op_n[i];
+        if (op != OP_PRESENT || ++op_frames < 300) return;
+        static const char* const names[40] = {"wrap", "create_texture", "destroy", "upload_texture", "create_buffer", "upload_buffer",
+            "create_shader", "create_decl", "render_state", "sampler_state", "set_texture", "set_shader", "shader_const", "set_stream",
+            "set_indices", "set_decl", "set_fvf", "set_target", "set_depth", "viewport", "scissor", "clear", "draw", "draw_indexed",
+            "draw_up", "draw_indexed_up", "stretch", "present", "stream_freq", "color_fill", "tex_stage_state", "resize",
+            "set_transform", "shader_const_i", "shader_const_b", "read_buffer", "occ_mark", "?", "?", "other"};
+        int idx[40];
+        for (int k = 0; k < 40; ++k) idx[k] = k;
+        std::sort(idx, idx + 40, [&](int a, int b) { return op_ms[a] > op_ms[b]; });
+        double tot = 0;
+        for (int k = 0; k < 40; ++k) tot += op_ms[k];
+        char b[600];
+        int len = snprintf(b, sizeof b, "[gfx] per frame by command (%.1f ms total):", tot / op_frames);
+        for (int k = 0; k < 12 && op_ms[idx[k]] > 0 && len < (int)sizeof b - 60; ++k)
+            len += snprintf(b + len, sizeof b - len, " %s %.2f ms/%.0f", names[idx[k]], op_ms[idx[k]] / op_frames, (double)op_n[idx[k]] / op_frames);
+        snprintf(b + len, sizeof b - len, "\n");
+        glog("%s", b);
+        memset(op_ms, 0, sizeof op_ms); memset(op_n, 0, sizeof op_n); op_frames = 0;
+    }
     void packet(uint32_t op, const uint32_t* w, uint32_t bytes)
     {
         bool tracing = (debug_mode & 512) && (frames == dbg_frame || (dbg_last && frames >= dbg_frame && frames <= dbg_last));
@@ -2172,6 +2681,7 @@ struct Gles
             if (g >= 0.3) glog("[trace]   ^ %.2f ms\n", g);
         }
         double dt = gfx_now_ms() - t0;
+        if (opstat) opstat_add(op, dt);
         if (op == OP_UPLOAD_TEXTURE) { fr_upload_ms += dt; ++fr_uploads; }
         else if (op == OP_DRAW || op == OP_DRAW_INDEXED || op == OP_DRAW_UP || op == OP_DRAW_INDEXED_UP)
         {
@@ -2328,7 +2838,21 @@ struct Gles
         case OP_DRAW: case OP_DRAW_INDEXED: case OP_DRAW_UP: case OP_DRAW_INDEXED_UP: draw(op, w, bytes); break;
         case OP_STRETCH: stretch(w); break;
         case OP_COLOR_FILL: color_fill(w); break;
-        case OP_RESIZE: resize(w[0], w[1]); break;
+        case OP_OCC_MARK:   // the main view's opaque geometry is done: take the occlusion map before the transparent
+            {               // passes, so depth-writing glass does not occlude what is behind it (FNV_OCC_MARK=0: off)
+                static const bool on = !getenv("FNV_OCC_MARK") || atoi(getenv("FNV_OCC_MARK"));
+                if (on && g_pal_occlusion && occ_done != frames)
+                {
+                    uint32_t before = occ_done;
+                    occ_capture();
+                    if (occ_done != before) ++st_occ_mark;
+                }
+            }
+            break;
+        case OP_RESIZE: resize(w[0], w[1], bytes >= 16 ? w[2] : 0, bytes >= 16 ? w[3] : 0); break;
+        case OP_UI_BEGIN: ui_begin(); break;
+        case OP_TEX_NEED: tex_need = w[0]; break;
+        case OP_DBG_TINT: dbg_tint = w[0]; break;
         case OP_PRESENT: case OP_TEX_STAGE_STATE: case OP_SET_TRANSFORM: break;
         default: warn("unknown packet " + std::to_string(op)); break;
         }
@@ -2341,6 +2865,7 @@ Gles* gles_create(int w, int h)
     g->win_w = w;
     g->win_h = h;
     g->init();
+    glog("[gfx] static buffer arenas %s\n", g->suballoc ? "on" : "off (Mali blob default; FNV_GFX_SUBALLOC=1 forces them)");
     return g;
 }
 void gles_packet(Gles* g, uint32_t op, const uint32_t* p, uint32_t bytes) { g->packet(op, p, bytes); }
