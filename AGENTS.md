@@ -1266,7 +1266,8 @@ as the memory GC, which only ran on allocation failure. Findings:
 - **Vulkan on both device profiles** (`T_GFX_API=vulkan`); the code's default is Vulkan where the Mali blob's ICD
   exists, GLES otherwise. `FNV_GFX_DEBUG=64` skips draw calls in both backends (CPU-only measurements).
 - Native-resolution interface with a lower world resolution (menu Resolution), FXAA option, Strip Draw Distance
-  option, texture streaming code (`gfx_stream.h`, off unless enabled), worker repacking of skinned meshes
+  option, texture streaming code (`gfx_stream.h`; the synced texpack writes mip chains by default, so play.sh sets
+  `FNV_TEX_STREAM=0` until streaming is validated), worker repacking of skinned meshes
   (`FNV_PACK_MT`), and the diagnostics used for the above (`FNV_PCULL_LOG`, `FNV_PCULL_DIAG`, `FNV_MOVE_TRACE`,
   `FNV_SUBMIT_AUDIT`).
 - ArkOS: the ports entry falls back to a system unit (`T_DETACH_FALLBACK`) when there is no user systemd manager.
