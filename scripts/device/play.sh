@@ -16,6 +16,8 @@ sleep 2
 # keep the previous session's log (a crash's evidence would otherwise be overwritten by the next start)
 [ -f play.log ] && mv -f play.log play.log.1; [ -f play.out ] && mv -f play.out play.out.1
 eval "export $T_VIDEO_ENV"
+# started as a system unit with no login session, the user's runtime folder may not exist
+[ -n "$XDG_RUNTIME_DIR" ] && [ ! -d "$XDG_RUNTIME_DIR" ] && { XDG_RUNTIME_DIR=/tmp/fnv-xdg-$(id -u); mkdir -p -m 700 "$XDG_RUNTIME_DIR"; }
 export FNV_GFX_API=${FNV_GFX_API:-${T_GFX_API:-gles}}
 for db in $T_PAD_DBS; do [ -f "$db" ] && export SDL_GAMECONTROLLERCONFIG_FILE="$db" && break; done
 chmod +x ./fnv_a64gfx 2>/dev/null   # in case the copy (network share, exFAT) dropped the execute bit

@@ -16,6 +16,7 @@ assignments only (no bash features, no commands run at load time).
 | `T_FRONTEND_STOP`, `T_FRONTEND_START` | Commands that stop the frontend before the game and start it afterwards (it holds RAM, and on a console display the screen). Empty: leave it running. |
 | `T_DETACH` | Command prefix that runs `play.sh` away from the frontend (so stopping the frontend does not stop the game), such as `systemd-run --unit=fnv-play --collect`. Empty: the ports entry runs `play.sh` directly. |
 | `T_DETACH_RESET` | Run before `T_DETACH` (clears a failed unit of the same name). Optional. |
+| `T_DETACH_FALLBACK`, `T_DETACH_FALLBACK_RESET` | Used when `T_DETACH` fails, such as a `systemd-run --user` with no user systemd manager (no login session). Optional. |
 | `T_VIDEO_ENV` | Environment for SDL's display: `SDL_VIDEODRIVER=wayland` with the compositor's `XDG_RUNTIME_DIR`/`WAYLAND_DISPLAY`, or `SDL_VIDEODRIVER=kmsdrm` on a console. Expanded on the device, so `$(id -u)` works. |
 | `T_GFX_API` | Default renderer: `gles` or `vulkan` (`FNV_GFX_API` set by the user wins). |
 | `T_VK_LIBPATH` | Extra library folders added after `T_GLIBC` when the renderer is Vulkan (where the Vulkan driver lives). |

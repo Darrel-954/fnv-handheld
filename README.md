@@ -3,10 +3,10 @@
 **This port was vibecoded: it was written with AI assistance, mainly by Claude (Anthropic), with some secondary work
 by Qwen 4 A3B.**
 
-A native port of Fallout: New Vegas to ARM Linux handhelds running ROCKNIX. It runs as a **static recompilation**:
-your copy of `FalloutNV.exe` is translated to C++ on your PC and compiled for the handheld. Windows, Direct3D 9,
-DirectSound and the rest are replaced by a small platform layer (SDL2, OpenGL ES 3, the system's audio). It uses no
-emulator and no Wine on the device.
+A native port of Fallout: New Vegas to ARM Linux handhelds running ROCKNIX or ArkOS. It runs as a **static
+recompilation**: your copy of `FalloutNV.exe` is translated to C++ on your PC and compiled for the handheld. Windows,
+Direct3D 9, DirectSound and the rest are replaced by a small platform layer (SDL2, OpenGL ES 3 or Vulkan, the system's
+audio). It uses no emulator and no Wine on the device.
 
 **This repository contains no part of the game.** You need your own Steam copy of Fallout: New Vegas. A script turns it
 into a folder you copy to the SD card. Everything it generates stays on your machine.
@@ -205,7 +205,7 @@ Two things make the clone different:
   launches with its libraries first — the whole glibc family (libc, libm, libpthread, ...) must stay 2.42-consistent.
 - **Display and front end.** The console display means SDL uses the `kmsdrm` video driver, and EmulationStation
   (`emulationstation.service`) holds the DRM master, so it is stopped around the run and the game runs in its own
-  systemd user unit.
+  systemd unit.
 
 ### Installing on a clone
 
@@ -229,8 +229,11 @@ The launcher (`fnv/play.sh` and the ports entry) reads the ArkOS profile (`fnv/t
   runtime (the system's own programs keep the system glibc).
 - `SDL_GAMECONTROLLERCONFIG_FILE` — points at ArkOS's PortMaster game-controller database so the "GO-Super Gamepad"
   maps correctly (A/B and Start/Select). Without it the pad comes up with swapped buttons.
-- The ports entry runs the game with `systemd-run --user` in its own unit, because EmulationStation is stopped around
-  the run and would otherwise take a plain child process down with it.
+- The ports entry runs the game in its own systemd unit, because EmulationStation is stopped around the run and would
+  otherwise take a plain child process down with it. It uses a user unit (`systemd-run --user`) when the user has a
+  systemd manager, which on ArkOS exists only while someone is logged in (over ssh, for example); otherwise a system
+  unit that runs as the same user (`sudo systemd-run --uid`, ArkOS's user has passwordless sudo). Without this
+  fallback the game would not start from the menu after a reboot.
 - Graphics default to **Vulkan** here, with the system's multiarch folders (where the blob's Vulkan driver is) added
   after the `/opt` glibc. On the clone it is 3-32% faster than GLES (the RK3326's CPU pays more per GLES draw). Set
   `FNV_GFX_API=gles` to use GLES.
@@ -289,8 +292,9 @@ were solved.
   - `recomp/port/recomp/`: the runtime and platform layer.
     - `host_linux*.cpp`: process, window, input
     - `gfx_gles.cpp` and `gfx_d3dbc.cpp`: D3D9 → GLES 3, with a shader translator
-    - `gfx_vk.cpp` and `gfx_vk_glsl.cpp`: D3D9 → Vulkan, reusing the translator's output. It is the default when the
-      Mali blob's Vulkan driver is installed; otherwise GLES is used. `FNV_GFX_API=gles` or `vulkan` picks one. The
+    - `gfx_vk.cpp` and `gfx_vk_glsl.cpp`: D3D9 → Vulkan, reusing the translator's output. Each device profile picks
+      the renderer (`T_GFX_API` in `setup/targets/`): Vulkan on the R36S clone, GLES on the RG35XX Pro.
+      `FNV_GFX_API=gles` or `vulkan` overrides it; without the Mali blob's Vulkan driver the port uses GLES. The
       first visit to an area stutters while shaders and pipelines compile; they are cached in `vkshaders/`.
     - `pal_*.cpp`: Win32, DirectSound, DirectShow and XInput emulation
     - `fnv_hooks.cpp`: game-specific fixes and the added menu options
