@@ -14,7 +14,7 @@ into a folder you copy to the SD card. Everything it generates stays on your mac
 | | |
 | --- | --- |
 | Tested device | Anbernic RG35XX Pro (Allwinner H700, Mali-G31, 1 GB RAM), ROCKNIX with its 64-bit userland |
-| Graphics driver | Mali blob (full speed, needs a custom ROCKNIX build, see below) or Mesa Panfrost (stock ROCKNIX, same binary, roughly half the frame rate) |
+| Graphics driver | Mali blob (full speed, needs a custom ROCKNIX build, see "Graphics driver" below) or Mesa Panfrost (stock ROCKNIX, same binary, roughly half the frame rate) |
 | Frame rate (Mali blob) | 20-30 fps outdoors at 640x480 with the built-in low preset, ~24 in busy interiors, ~29 on the Strip |
 | Content | Base game and all DLC (Dead Money, Honest Hearts, Old World Blues, Lonesome Road, Gun Runners' Arsenal, Courier's Stash), sound, voices, music, radio, controller with rumble |
 | Missing | Video playback (Bink intro videos are skipped). Mods are untested (plugins only, no script extenders). |
@@ -22,48 +22,13 @@ into a folder you copy to the SD card. Everything it generates stays on your mac
 **R36S clones** (Rockchip RK3326, ArkOS) are also supported, with the same build script: it asks which device and
 distribution you have (see **R36S clones** below).
 
-## Use the Mali blob driver for playable frame rates
-
-The game runs best on Arm's **Mali blob** GPU driver. Stock ROCKNIX images for the H700 ship only the open-source
-Mesa **Panfrost** driver. The port runs on Panfrost too (one binary works with either driver, nothing to choose at
-build time), but at roughly half the frame rate:
-
-| Scene (same device, same build) | Panfrost | Mali blob |
-| --- | --- | --- |
-| Goodsprings, facing a building | 11.8 fps | 21.6 fps |
-| Prospector Saloon (interior) | 9.3 fps | 24.4 fps |
-| Open Mojave | 16.6 fps | 26.3 fps |
-
-ROCKNIX already ships the blob for other devices with the same GPU, but on the H700 it does not work out of the box:
-the kernel driver never takes the GPU out of reset, the blob uses AFBC framebuffer compression that the H700's
-Mali-G31 lacks, and the display can only show window buffers in contiguous memory.
-**[rocknix-h700-mali](https://github.com/Darrel-954/rocknix-h700-mali)** fixes all three. It builds a complete ROCKNIX image for H700
-devices with:
-- the Mali blob as the default GPU driver, with OpenGL ES 3.2 and Vulkan;
-- Panfrost still available through the GPU driver option in ROCKNIX's settings (and a reboot).
-
-To use the blob, **install a ROCKNIX image from that project**:
-- **Ready-made images** are on its [Releases page](https://github.com/Darrel-954/rocknix-h700-mali/releases/latest):
-  a fresh-install image (`.img.gz`) in DDR3 and DDR4 variants, plus a `.tar` that updates an existing ROCKNIX
-  install and keeps your settings and games. Its README explains which variant your device needs and how to install
-  it ("Installing the result").
-- Or **build the image yourself** with its `build.sh`: it compiles all of ROCKNIX from source, so plan for several
-  hours and about 80 GB of disk space.
-
-Then install this port as described below. This port was developed and measured on such an image. Keep zram swap
-enabled with either driver (see Memory below).
-
-**If you stay on Panfrost**, the GPU is the limit, so the settings that reduce its work help most (Settings > Display,
-measured in Goodsprings): **Draw Distance** Medium 13.6 fps, **Near 16.9**; **Resolution** 480x360 13.6 fps, 400x300
-15.2, **320x240 16.6**.
-
-Other H700 devices (RG35XX Plus/H/SP/2024, RG40XX, RG CubeXX, RG34XX) should work the same, but only the Pro has been
-tested. The game folder takes about 11 GB on the games partition.
-
 ## Installing: three steps
 
 The port is installed like other PortMaster-style ports, except that you build its files yourself from your own copy
 of the game. Nothing is downloaded to or installed on the device automatically.
+
+The game folder takes about 11 GB on the games partition. Other H700 devices (RG35XX Plus/H/SP/2024, RG40XX,
+RG CubeXX, RG34XX) should work like the RG35XX Pro, but only the Pro has been tested.
 
 1. **Build on your PC.** Run `./build.sh` (Linux) or `build.bat` (Windows, see [WINDOWS.md](WINDOWS.md)). It asks
    which device and distribution you have, then where your Steam copy of Fallout: New Vegas is installed, and writes
@@ -169,7 +134,17 @@ the first time while the shader cache fills.
 To update the port later: back up `roms/ports/fnv/docs/` (your settings and saves), replace the two items, then put
 `docs/` back.
 
-### Controls and settings
+### Graphics driver (H700): Mali blob or Panfrost
+
+Stock ROCKNIX for the H700 ships only the Mesa **Panfrost** driver. The port runs on it, but at about half the frame
+rate (Prospector Saloon 9.3 vs 24.4 fps). For full speed, install a ROCKNIX image from
+**[rocknix-h700-mali](https://github.com/Darrel-954/rocknix-h700-mali)**: it makes Arm's **Mali blob** the default
+driver and keeps Panfrost selectable in ROCKNIX's settings. Ready-made images (DDR3 and DDR4, or a `.tar` that updates
+an existing install and keeps your games) are on its
+[Releases page](https://github.com/Darrel-954/rocknix-h700-mali/releases/latest). The same build works with either
+driver. If you stay on Panfrost, lower **Draw Distance** (Near) and **Resolution** (320x240) in Settings > Display.
+
+## Controls and settings
 
 - The game's own controller support is used: prompts, analog movement and rumble. The face buttons follow the labels
   printed on the device.
@@ -195,7 +170,7 @@ To update the port later: back up `roms/ports/fnv/docs/` (your settings and save
   setting in the menu.
 - Log files: `fnv/play.log` and `fnv/play.out`.
 
-### Memory
+## Memory
 
 The game is tight on a 1 GB device: ROCKNIX's zram swap must stay enabled. The port starts the game's own memory
 cleanup at 700 MB and stops EmulationStation while you play (it restarts when you quit).
