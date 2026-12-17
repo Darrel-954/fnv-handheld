@@ -576,12 +576,20 @@ bool fnv_linux_frontend_enabled() { return !getenv("FNV_HEADLESS"); }
 // Texture Size Small (iTexMipMapSkip 2) = the 32 MB texture streaming budget (fnv_hooks.cpp texpool; it no longer drops
 // mips): no swap pressure on the H700 in the user's play session (2026-12-16, Large reached 337 MB swap). A player's
 // own menu choice wins (not a "!" key).
+// The Display sliders the preset did not set fell back to the engine's built-in (high-end) values on a fresh install
+// (no FalloutPrefs.ini; user report 2026-12-17): now the stock Low profile's values (low.ini) for specular/light/
+// shadow fade, decals, depth of field, radial blur, anisotropy, transparency/water multisampling and water blur;
+// grass fade 3000 (Medium: Low's 0 removes the grass the preset keeps sparse). Menu keys, so a player's choice wins.
 const char kLowPreset[] =
     "bImageSpaceEffects:Display=1;bUseRefractionShader:Display=0;bUseWaterRefractions:Water=0;bUseBlurShader:BlurShader=0;"
     "uGridsToLoad:General=3;bUseWaterReflections:Water=0;bDoActorShadows:Display=0;bDoCanopyShadowPass:Display=0;"
     "bDoTallGrassEffect:Display=0;iMinGrassSize:Grass=400;fLODFadeOutMultObjects:LOD=2;fLODFadeOutMultItems:LOD=1;"
     "fLODFadeOutMultActors:LOD=3;iSize W:Display=480;iSize H:Display=360;bUse Joystick:Controls=1;"
-    "!iWaterReflectWidth:Water=256;!iWaterReflectHeight:Water=256;iTexMipMapSkip:Display=2";
+    "!iWaterReflectWidth:Water=256;!iWaterReflectHeight:Water=256;iTexMipMapSkip:Display=2;"
+    "fSpecularLODStartFade:Display=200;fLightLODStartFade:Display=200;fShadowLODStartFade:Display=100;"
+    "fGrassStartFadeDistance:Grass=3000;iMaxDecalsPerFrame:Display=2;bDoDepthOfField:Imagespace=0;"
+    "iRadialBlurLevel:Imagespace=0;iMaxAnisotropy:Display=1;bTransparencyMultisampling:Display=0;"
+    "iWaterMultisamples:Display=1;bUseWaterReflectionBlur:Water=0;iWaterBlurAmount:Water=0;b30GrassVS:Grass=0";
 
 void fnv_linux_frontend_start()
 {
