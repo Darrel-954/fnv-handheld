@@ -21,3 +21,11 @@ assignments only (no bash features, no commands run at load time).
 | `T_GFX_API` | Default renderer: `gles` or `vulkan` (`FNV_GFX_API` set by the user wins). |
 | `T_VK_LIBPATH` | Extra library folders added after `T_GLIBC` when the renderer is Vulkan (where the Vulkan driver lives). |
 | `T_PAD_DBS` | SDL game-controller databases tried in order; the first that exists is used. Empty: the built-in mapping. |
+
+## Starting settings
+
+`<device>-<distro>.settings/` (optional) holds the settings a new install starts with, copied by `build.sh` into
+`fnv/docs/My Games/FalloutNV/`: `FalloutPrefs.ini.port` (the game's settings as saved from its menus; the port reads
+it ahead of the low graphics preset) and `port.ini` (the port's Settings > Display options). They are copies of the
+files on the tested device. An installed game keeps its own: `--deploy` never overwrites `docs/`.
+

@@ -150,7 +150,7 @@ driver. If you stay on Panfrost, lower **Draw Distance** (Near) and **Resolution
   printed on the device.
 - **Quit**: from the game's menu, or hold the Menu/guide button for 2 seconds.
 - **Settings > Display** has options added by the port:
-  - **Image Space**: post-processing; "menus only" by default.
+  - **Image Space**: post-processing: on, or menus only.
   - **Interior Lighting**: Fast or Full. Fast caps the lights per object and gives +40% in lit interiors.
   - **Draw Distance**: Full, Far, Medium, Near or Very Near. Very Near (5000 units) culls the most geometry and is the
     biggest frame-rate win on the weakest GPUs.
@@ -164,10 +164,16 @@ driver. If you stay on Panfrost, lower **Draw Distance** (Near) and **Resolution
   - **Anti-aliasing**: FXAA (default) or Off.
   - **Texture Size** (the game's own option): the size of the streamed-texture pool, Small 32 MB (default), Medium
     64 MB or Large 96 MB. It applies at once. On a 1 GB device keep Small: Large made the RG35XX Pro swap.
-- Settings and the port's options are saved in `fnv/docs/My Games/FalloutNV/` (`Fallout.ini`, `port.ini`). Saves are
-  in `Saves/` there.
-- A built-in low graphics preset (480x360 internal resolution, short draw distances) is applied unless you change a
-  setting in the menu.
+- **Starting settings**: a new install starts with the settings used on the tested device of its profile
+  (`setup/targets/<profile>.settings/`):
+  - RG35XX Pro: Draw Distance Near, Strip Draw Distance High, FPS Cap 30, FPS counter on, Interior Lighting Fast,
+    Resolution 480x360, Image Space on.
+  - R36S clone: Draw Distance Very Near, Strip Draw Distance Low, FPS Cap 20, Image Space on, and a shorter object
+    fade, fewer decals, no depth of field and no anisotropic filtering.
+  - Both: Texture Size Small, short specular and light fades, grass fade 0.
+  A built-in low graphics preset fills in anything not set there.
+- Settings and the port's options are saved in `fnv/docs/My Games/FalloutNV/` (`FalloutPrefs.ini`, `port.ini`). Saves
+  are in `Saves/` there. Updating the port keeps them (see step 3).
 - Log files: `fnv/play.log` and `fnv/play.out`.
 
 ## Memory

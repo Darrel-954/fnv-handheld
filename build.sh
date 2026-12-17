@@ -320,6 +320,12 @@ for f in "$GAME"/Data/*; do
   esac
 done
 copy work/textures2.etc2pack "$F/textures.etc2pack"
+# the target's starting settings (the game's saved settings and the port's options, as on the tested device): a new
+# install starts with them; an installed game keeps its own (--deploy never overwrites docs/, a manual update
+# restores the backed-up docs/)
+if [ -d "$TD/$TARGET.settings" ]; then
+  cp -f "$TD/$TARGET.settings/FalloutPrefs.ini.port" "$TD/$TARGET.settings/port.ini" "$F/docs/My Games/FalloutNV/"
+fi
 P="$F/docs/FalloutNV/plugins.txt"
 if [ ! -f "$P" ]; then
   : > "$P"
