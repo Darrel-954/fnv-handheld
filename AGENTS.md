@@ -29,7 +29,7 @@ left" below. History reads top to bottom; later sections supersede earlier numbe
 ## R36S clone (RK3326 / ArkOS) support and 2026-12-12 work
 
 The port now also runs on an **R36S clone**: ArkOS (Ubuntu 19.10 base, kernel 5.10-arkos4clone), Rockchip **RK3326**
-(4x Cortex-A53), **Mali-G31 MP2** on the same blob driver as the RG35XX Pro (`libmali-bifrost-g31-rxp0-gbm`, release
+(4x Cortex-A35), **Mali-G31 MP2** on the same blob driver as the RG35XX Pro (`libmali-bifrost-g31-rxp0-gbm`, release
 `g29p1-12eac0 / rk_so_ver 5`), 977 MB RAM + 1 GB zram, a **DRM/KMS console** display (EmulationStation runs on tty1 via
 `/usr/bin/emulationstation/emulationstation.sh`; there is no X or Wayland server). Two card slots: `/roms` (mmcblk0,
 system + roms) and an optional faster `/roms2` (mmcblk1, 239 GB exFAT) -- the game was installed under
@@ -134,7 +134,7 @@ the 5-value Draw Distance option registers and frames present, no crash.
 | --- | --- | --- |
 | Build PC | local | Arch, 16 threads, clang 23, mingw-w64, Wine. |
 | Device | `root@<device>` | RG35XX Pro: Allwinner H700, 4x Cortex-A53 at 1.42 GHz max, 975 MB RAM + 1 GB zram swap, Mali-G31 (blob driver, GLES 3.2; Vulkan blob 64-bit only), 640x480. ROCKNIX (64-bit kernel 7.2, 64-bit userland plus 32-bit libraries in `/usr/lib32`), Sway + EmulationStation. `perf` with A53 counters is available. The port is in `/storage/roms/ports/fnv` (exFAT: case-insensitive, about 46 GB free). |
-| Device (R36S clone) | `ark@<device>` | R36S-style clone: Rockchip RK3326, 4x Cortex-A53, Mali-G31 MP2 (blob), 977 MB RAM + 1 GB zram, DRM/KMS console (EmulationStation on tty1, no X/Wayland). ArkOS (Ubuntu 19.10 base); `ark` has passwordless sudo, is in video/input (not render). System glibc 2.30 vs the binary's 2.42 -> run against `/opt/glibc-2.42/64`. Game in `/roms2/ports/fnv` (or `/roms/ports/fnv`). See "R36S clone" above. |
+| Device (R36S clone) | `ark@<device>` | R36S-style clone: Rockchip RK3326, 4x Cortex-A35, Mali-G31 MP2 (blob), 977 MB RAM + 1 GB zram, DRM/KMS console (EmulationStation on tty1, no X/Wayland). ArkOS (Ubuntu 19.10 base); `ark` has passwordless sudo, is in video/input (not render). System glibc 2.30 vs the binary's 2.42 -> run against `/opt/glibc-2.42/64`. Game in `/roms2/ports/fnv` (or `/roms/ports/fnv`). See "R36S clone" above. |
 | Bench PC | `<user>@<bench-pc>` | Ryzen 5 1600X, Ubuntu 26.04, no sudo, no 32-bit userland (so i686 builds link `-static`). Holds the device's data set in `~/fnv-bench`. Slower than the build PC, so CPU wins show more clearly. |
 
 ## Layout (`<repo>`)

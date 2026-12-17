@@ -194,7 +194,7 @@ cleanup at 700 MB and stops EmulationStation while you play (it restarts when yo
 
 ## R36S clones (RK3326 / ArkOS)
 
-The port also runs on **R36S-style clones**: Rockchip **RK3326** (4x Cortex-A53), **Mali-G31 MP2** on the same Arm blob
+The port also runs on **R36S-style clones**: Rockchip **RK3326** (4x Cortex-A35), **Mali-G31 MP2** on the same Arm blob
 driver as the RG35XX Pro, 1 GB RAM, running **ArkOS** (or a derivative) with EmulationStation on a DRM/KMS console —
 there is no X or Wayland server. This install path is separate from the ROCKNIX flow above and never touches it.
 
