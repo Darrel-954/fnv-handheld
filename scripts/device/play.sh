@@ -19,8 +19,6 @@ eval "export $T_VIDEO_ENV"
 # started as a system unit with no login session, the user's runtime folder may not exist
 [ -n "$XDG_RUNTIME_DIR" ] && [ ! -d "$XDG_RUNTIME_DIR" ] && { XDG_RUNTIME_DIR=/tmp/fnv-xdg-$(id -u); mkdir -p -m 700 "$XDG_RUNTIME_DIR"; }
 export FNV_GFX_API=${FNV_GFX_API:-${T_GFX_API:-gles}}
-# texture streaming (mip chains under a memory budget, gfx_stream.h) is still being tested: off unless asked for
-export FNV_TEX_STREAM=${FNV_TEX_STREAM:-0}
 for db in $T_PAD_DBS; do [ -f "$db" ] && export SDL_GAMECONTROLLERCONFIG_FILE="$db" && break; done
 chmod +x ./fnv_a64gfx 2>/dev/null   # in case the copy (network share, exFAT) dropped the execute bit
 # an older system glibc: the whole glibc family (libc, libm, libpthread, ...) from the newer runtime the binary is

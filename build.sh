@@ -273,16 +273,30 @@ for b in "Fallout - Textures.bsa" "Fallout - Textures2.bsa" "Update.bsa" \
          "TribalPack - Main.bsa"; do
   [ -f "$GAME/Data/$b" ] && BSAS+=("$GAME/Data/$b")
 done
-if [ ! -f work/textures.etc2pack ]; then
-  step "ETC2 texture pack (20-60 min)"
+# Texture streaming: the pack keeps every level up to 1024 px as mip chains (version 2), and the base game's texture
+# archives keep only the small levels of the textures the renderer can find a chain for (stream list); the renderer
+# streams the rest from the pack into a pool the size of Settings > Display > Texture Size (Small 32 MB by default).
+# (work/textures.etc2pack, from builds before 2026-12-17, is the old version-1 pack and is no longer used.)
+if [ ! -f work/textures2.etc2pack ] || [ ! -f work/stream-list.txt ]; then
+  step "ETC2 texture pack with mip chains (20-60 min)"
   OUT="$R/work/texpack-tool" sh recomp/tools/texpack/build.sh
-  work/texpack-tool/texpack --out work/textures.etc2pack.part --jobs "$JOBS" "${BSAS[@]}"
-  mv work/textures.etc2pack.part work/textures.etc2pack
+  work/texpack-tool/texpack --out work/textures2.etc2pack.part --skip 0 --max 1024 --keymax 64 \
+    --stream-list work/stream-list.txt.part --jobs "$JOBS" "${BSAS[@]}"
+  mv work/stream-list.txt.part work/stream-list.txt
+  mv work/textures2.etc2pack.part work/textures2.etc2pack
+  rm -rf work/mobile_s
 fi
 if [ ! -f "work/mobile/Fallout - Sound.bsa" ]; then
-  step "shrunk texture and sound archives"
-  venv/bin/python -B recomp/tools/mobile_archives.py --game "$GAME" --cap 256 --out work/mobile.part
+  step "shrunk sound archive"
+  venv/bin/python -B recomp/tools/mobile_archives.py --game "$GAME" --cap 256 --only "Fallout - Sound.bsa" --out work/mobile.part
   rm -rf work/mobile && mv work/mobile.part work/mobile
+fi
+if [ ! -f "work/mobile_s/Fallout - Textures2.bsa" ]; then
+  step "streamed texture archives"
+  venv/bin/python -B recomp/tools/mobile_archives.py --game "$GAME" --cap 256 \
+    --only "Fallout - Textures.bsa,Fallout - Textures2.bsa" --stream-list work/stream-list.txt --stream-cap 64 \
+    --out work/mobile_s.part
+  rm -rf work/mobile_s && mv work/mobile_s.part work/mobile_s
 fi
 
 # ---- 5. the ports folder --------------------------------------------------------------------------------------------
@@ -300,11 +314,12 @@ for f in "$GAME"/Data/*; do
   n=$(basename "$f")
   case "$n" in
     Video|*.txt) ;;                                           # Bink videos are not supported
-    "Fallout - Textures.bsa"|"Fallout - Textures2.bsa"|"Fallout - Sound.bsa") copy "work/mobile/$n" "$F/Data/$n" ;;
+    "Fallout - Textures.bsa"|"Fallout - Textures2.bsa") copy "work/mobile_s/$n" "$F/Data/$n" ;;
+    "Fallout - Sound.bsa") copy "work/mobile/$n" "$F/Data/$n" ;;
     *) if [ -d "$f" ]; then cp -rf --reflink=auto "$f" "$F/Data/"; else copy "$f" "$F/Data/$n"; fi ;;
   esac
 done
-copy work/textures.etc2pack "$F/textures.etc2pack"
+copy work/textures2.etc2pack "$F/textures.etc2pack"
 P="$F/docs/FalloutNV/plugins.txt"
 if [ ! -f "$P" ]; then
   : > "$P"

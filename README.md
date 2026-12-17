@@ -58,7 +58,7 @@ measured in Goodsprings): **Draw Distance** Medium 13.6 fps, **Near 16.9**; **Re
 15.2, **320x240 16.6**.
 
 Other H700 devices (RG35XX Plus/H/SP/2024, RG40XX, RG CubeXX, RG34XX) should work the same, but only the Pro has been
-tested. The game folder takes about 9 GB on the games partition.
+tested. The game folder takes about 11 GB on the games partition.
 
 ## Installing: three steps
 
@@ -122,13 +122,15 @@ The steps:
 2. Copies `FalloutNV.exe` into `game/` and removes the Steam DRM wrapper from the copy with Steamless. Your Steam
    install is only read, never modified.
 3. Recompiles the exe to C++ (`recomp/out/`) and compiles it for the handheld's ARM CPU.
-4. Converts every texture to ETC2, a format the handheld's GPU reads natively (`work/textures.etc2pack`, 1.8 GB). It
-   also makes smaller copies of the base game's texture and sound archives (`work/mobile/`) so the game fits in 1 GB
-   of RAM.
+4. Converts every texture to ETC2, a format the handheld's GPU reads natively, with all its mipmap levels up to
+   1024 px (`work/textures2.etc2pack`, about 4.2 GB). The game then **streams textures**: each one starts at a small
+   size and the renderer loads the larger levels the camera needs from this pack, into a memory pool of fixed size
+   (Settings > Display > Texture Size). It also makes cut-down copies of the base game's texture archives (only the
+   small levels, `work/mobile_s/`) and a smaller sound archive (`work/mobile/`), so the game fits in 1 GB of RAM.
 5. Writes `output/`:
    - `output/Fallout New Vegas.sh`: the entry in the Ports menu.
    - `output/fnv/`: the game folder: the binary, your game data, the texture pack, the launcher script and
-     `target.conf` (the chosen profile, read by the launcher) (8.5 GB).
+     `target.conf` (the chosen profile, read by the launcher) (about 11 GB).
 
 Options: a second argument sets another output folder; `--deploy USER@HOST` copies the result to the device over ssh
 instead of by hand (into the profile's ports folder; it never overwrites `fnv/docs/`, your settings and saves); `FNV_JOBS=4 ./build.sh` limits the compile jobs;
@@ -150,7 +152,7 @@ output/Fallout New Vegas.sh   ->  roms/ports/Fallout New Vegas.sh
 output/fnv/                   ->  roms/ports/fnv/
 ```
 
-The folder must be named `fnv`, next to the `.sh` file. The copy is about 9 GB, so check the free space first.
+The folder must be named `fnv`, next to the `.sh` file. The copy is about 11 GB, so check the free space first.
 
 - **Games on a second SD card** (exFAT): put the card in your PC and copy with your file manager. This works on
   Windows, macOS and Linux.
@@ -185,6 +187,8 @@ To update the port later: back up `roms/ports/fnv/docs/` (your settings and save
     the screen; menus, the HUD and text stay at the screen's full 640x480. It takes effect the next time the game
     starts.
   - **Anti-aliasing**: FXAA (default) or Off.
+  - **Texture Size** (the game's own option): the size of the streamed-texture pool, Small 32 MB (default), Medium
+    64 MB or Large 96 MB. It applies at once. On a 1 GB device keep Small: Large made the RG35XX Pro swap.
 - Settings and the port's options are saved in `fnv/docs/My Games/FalloutNV/` (`Fallout.ini`, `port.ini`). Saves are
   in `Saves/` there.
 - A built-in low graphics preset (480x360 internal resolution, short draw distances) is applied unless you change a
