@@ -2103,6 +2103,27 @@ struct Gles
         static const bool finish = getenv("FNV_GFX_FINISH") != nullptr;   // diagnosis: each draw's own GPU time
         if (finish) glFinish();
         if (debug_mode && frames == dbg_frame) { auto& c = dbg_targets[rt[0].id]; c.first++; c.second = tw * 10000 + th; dbg_prims[rt[0].id] += count; }
+        static const int is_lo = getenv("FNV_IS_LOG") ? atoi(getenv("FNV_IS_LOG")) : -1;
+        bool bloom_tx = false;
+        for (int u = 0; u < 4 && !bloom_tx; ++u) if (stage_tex[u] >= 1125 && stage_tex[u] <= 1130) bloom_tx = true;
+        if (is_lo >= 0 && (bloom_tx || (rt[0].id != 1 && vs >= 960)))
+        {
+            auto islt = tex.find(map_id(rt[0].id));
+            glog("[isl] draw %u: rt %u d3d %ux%u gl %ux%u vp %d,%d %dx%d vs %u ps %u tx %u %u %u %u "
+                 "vc0 %.5f %.5f vc1 %.5f %.5f vc2 %.5f %.5f vc3 %.5f %.5f | pc0 %.5f %.5f pc1 %.5f %.5f "
+                 "pc2 %.5f %.5f pc3 %.5f %.5f pc4 %.5f %.5f "
+                 "pc5 %.5f %.5f pc6 %.5f %.5f pc7 %.5f %.5f pc8 %.5f %.5f pc9 %.5f %.5f pc10 %.5f %.5f pc11 %.5f %.5f "
+                 "pc12 %.5f %.5f pc13 %.5f %.5f pc14 %.5f %.5f pc15 %.5f %.5f pc16 %.5f %.5f pc17 %.5f %.5f\n",
+                 draws, rt[0].id, islt != tex.end() ? islt->second->w : 0, islt != tex.end() ? islt->second->h : 0,
+                 tw, th, viewport[0], viewport[1], viewport[2], viewport[3], vs, ps,
+                 stage_tex[0], stage_tex[1], stage_tex[2], stage_tex[3],
+                 vsc[0], vsc[1], vsc[4], vsc[5], vsc[8], vsc[9], vsc[12], vsc[13],
+                 psc[0], psc[1], psc[4], psc[5],
+                 psc[8], psc[9], psc[12], psc[13], psc[16], psc[17], psc[20], psc[21], psc[24], psc[25],
+                 psc[28], psc[29], psc[32], psc[33], psc[36], psc[37], psc[40], psc[41],
+                 psc[44], psc[45], psc[48], psc[49], psc[52], psc[53], psc[56], psc[57],
+                 psc[60], psc[61], psc[64], psc[65], psc[68], psc[69]);
+        }
         if ((debug_mode & 1) && frames == dbg_frame && (rt[0].id == 1 || draws <= 3))
             glog("[gfx] draw %u: op %u prim %u count %u rt %u/%u ds %u target %ux%u vp %d,%d %dx%d z %.2f-%.2f cmask %u blend %u vs %u ps %u\n",
                  draws, op, prim, count, rt[0].id, rt[1].id, ds, tw, th, viewport[0], viewport[1], viewport[2], viewport[3],
@@ -2362,6 +2383,9 @@ struct Gles
     {
         if (const char* e = getenv("FNV_WORLD_RES")) { ww = (uint32_t)atoi(e); const char* x = strchr(e, 'x'); wh = x ? (uint32_t)atoi(x + 1) : 0; }
         if (!ww || !wh || ww >= w || wh >= h) ww = wh = 0;
+        // native-resolution AA: with no world downscale the FXAA pass would have nowhere to run, so route the world draws
+        // through the stand-in at back-buffer size and let upscale_world's FXAA copy do the smoothing (applies at start-up)
+        if (!ww && fnv_fxaa()) { ww = w; wh = h; }
         auto it = tex.find(1);
         if (it != tex.end() && it->second->w == w && it->second->h == h && ww == world_w && wh == world_h) return;
         world_w = 0; world_h = 0;               // the back buffer and its stand-in are made unscaled / at the world size
@@ -2402,8 +2426,56 @@ struct Gles
         occ_q.clear();
     }
 
+    // FNV_IS_DUMP=<frame>: write every 2D colour render target's contents at that frame to /tmp/isdump_<id>_<w>x<h>.bin
+    // (4 x u32 header: id, w, h, half-float flag; then the pixels) -- for finding which image-space stage displaces content
+    void dump_is_targets()
+    {
+        for (auto& kv : tex)
+        {
+            Tex* t = kv.second.get();
+            if (!t || !t->gl || t->f.depth || !t->render || t->kind == 1) continue;
+            if (t->gw > 640 || t->gh > 480) continue;
+            GLuint fbo;
+            glGenFramebuffers(1, &fbo);
+            glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+            glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, t->gl, 0);
+            if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
+            {
+                glDeleteFramebuffers(1, &fbo);
+                continue;
+            }
+            bool half = t->f.type == GL_HALF_FLOAT;
+            std::vector<uint16_t> hx;
+            std::vector<uint8_t> bx;
+            if (half)
+            {
+                hx.resize((size_t)t->gw * t->gh * 4);
+                glReadPixels(0, 0, t->gw, t->gh, GL_RGBA, GL_HALF_FLOAT, hx.data());
+            }
+            else
+            {
+                bx.resize((size_t)t->gw * t->gh * 4);
+                glReadPixels(0, 0, t->gw, t->gh, GL_RGBA, GL_UNSIGNED_BYTE, bx.data());
+            }
+            char path[128];
+            snprintf(path, sizeof path, "/tmp/isdump_%u_%dx%d.bin", kv.first, t->gw, t->gh);
+            if (FILE* f = fopen(path, "wb"))
+            {
+                uint32_t hdr[4] = {kv.first, t->gw, t->gh, (uint32_t)(half ? 1 : 0)};
+                fwrite(hdr, 4, 4, f);
+                if (half) fwrite(hx.data(), 2, hx.size(), f); else fwrite(bx.data(), 1, bx.size(), f);
+                fclose(f);
+            }
+            glog("[isd] dumped %u: %dx%d %s\n", kv.first, t->gw, t->gh, half ? "half" : "byte");
+            cur_fbo = ~0u;
+            glDeleteFramebuffers(1, &fbo);
+        }
+    }
+
     void present()
     {
+        static const int is_dump = getenv("FNV_IS_DUMP") ? atoi(getenv("FNV_IS_DUMP")) : -1;
+        if (is_dump >= 0 && frames == is_dump) dump_is_targets();
         if (!occ_q.empty()) report_occlusion();
         if (g_pal_occlusion) { occ_capture(); occ_collect(); ds_draws.clear(); }
         collect_programs();

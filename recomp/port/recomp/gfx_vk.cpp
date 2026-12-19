@@ -2792,6 +2792,9 @@ struct Vk
     {
         if (const char* e = getenv("FNV_WORLD_RES")) { ww = (uint32_t)atoi(e); const char* x = strchr(e, 'x'); wh = x ? (uint32_t)atoi(x + 1) : 0; }
         if (!ww || !wh || ww >= w || wh >= h) ww = wh = 0;
+        // native-resolution AA: with no world downscale the FXAA pass would have nowhere to run, so route the world draws
+        // through the stand-in at back-buffer size and let the upscale pass's FXAA copy do the smoothing (applies at start-up)
+        if (!ww && fnv_fxaa()) { ww = w; wh = h; }
         auto it = tex.find(1);
         if (it != tex.end() && it->second->w == w && it->second->h == h && ww == world_w && wh == world_h) return;
         close_pass();

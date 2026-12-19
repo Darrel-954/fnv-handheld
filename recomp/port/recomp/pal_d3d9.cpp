@@ -1358,6 +1358,13 @@ void set_shader(FnvCpu& s, uint32_t stage)
     Device* d = D(s);
     (stage ? d->ps : d->vs) = A(1);
     emit(OP_SET_SHADER, {stage, A(1) ? ((Shader*)com_host(A(1)))->id : 0});
+    if (g_ps_stats && stage && A(1))
+    {
+        Shader* sh = (Shader*)com_host(A(1));
+        static std::set<uint32_t> named;
+        if (named.insert(sh->id).second)
+            fnv_host_log((std::string("[psname] ") + std::to_string(sh->id) + " " + (sh->name ? *sh->name : "?") + "\n").c_str());
+    }
 }
 void dv_SetVertexShader(FnvCpu& s) { set_shader(s, 0); RET(0, 2); }
 void dv_SetPixelShader(FnvCpu& s) { set_shader(s, 1); RET(0, 2); }
