@@ -34,6 +34,9 @@ build)
   tar -C "$R" --exclude=./.git --exclude=./output --exclude=./dist --exclude=./dl --exclude=./game --exclude=./work \
       --exclude=./toolchains --exclude=./venv --exclude=./wineprefix --exclude=./fnv_decomp \
       --exclude='./sysroot-*' --exclude=./recomp/out -cf - . | tar -C "$B" -xf -
+  # a Windows editor or PowerShell (Set-Content) may have rewritten scripts with CRLF endings, which bash cannot
+  # run; .gitattributes keeps git checkouts clean, this also covers hand-patching on the Windows side
+  find "$B" -name '*.sh' -exec sed -i 's/\r$//' {} +
   echo "building in $B (WSL); output: $OUT"
   exec bash "$B/build.sh" "$GAME" "$OUT"
   ;;

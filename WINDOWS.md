@@ -114,6 +114,7 @@ copy over Wi-Fi instead, still by hand:
 | `wsl --install` fails with 0x80370102 or mentions virtualization | Turn on virtualization in the BIOS/UEFI (see "What you need"). |
 | "Steamless produced no output" | Your antivirus may have removed `Steamless.CLI.exe` from `%TEMP%\fnv-steamless`. Allow it and run `build.bat` again. Steamless also needs the .NET Framework 4.x, which Windows 10 and 11 include. |
 | "FalloutNV.exe is not the Steam 1.4.0.525 exe" | Verify the game files in Steam. Patched exes (4GB patcher, mod tools) are not supported. |
+| `bad interpreter`, or bash choking on a line ending (`set -euo pipefail\r`) | The scripts were edited with a Windows tool (PowerShell `Set-Content`, Notepad). Run `sed -i 's/\r$//' build.sh setup/*.sh`, or re-check them out with git: `.gitattributes` keeps every script LF. |
 | "this WSL distribution has no apt-get" | Your default WSL distribution is not Debian-based. Install Ubuntu (step 1) and make it the default: `wsl --set-default Ubuntu`. |
 | The window closes at once | Run `build.bat` from a command prompt to see the message. |
 
