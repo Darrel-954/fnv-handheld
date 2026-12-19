@@ -323,7 +323,13 @@ cp -f scripts/device/play.sh "$F/play.sh"
 cp -f "$TD/$TARGET.sh" "$F/target.conf"   # read by play.sh and the ports entry on the device
 cp -f "scripts/device/Fallout New Vegas.sh" "$OUT/Fallout New Vegas.sh"
 chmod +x "$F/fnv_a64gfx" "$F/play.sh" "$OUT/Fallout New Vegas.sh"
-[ -n "$T_GLIBC" ] && sh "$R/setup/fetch_glibc.sh" "$TC_DIR/aarch64-none-linux-gnu" "$F"
+if [ -n "$T_GLIBC" ]; then
+  sh "$R/setup/fetch_glibc.sh" "$TC_DIR/aarch64-none-linux-gnu" "$F"
+else
+  # a target without the bundle must not inherit one from an earlier run's output folder: play.sh would otherwise
+  # start the game through it even though the distribution has its own runtime
+  rm -rf "$F/glibc"
+fi
 copy() { cp -f --reflink=auto "$1" "$2"; }
 for f in "$GAME"/Data/*; do
   n=$(basename "$f")
