@@ -3008,6 +3008,25 @@ int fnv_fps_cap()
 // Native interface (default; port.ini ui=scaled or FNV_UI_NATIVE=0 off): the game runs at 640x480 (menus, HUD, text
 // native) and the option sets the world's resolution only (g_pal_world_w/h -> OP_RESIZE: the GLES renderer draws the
 // world into scaled targets and upscales it under the interface).
+// On-screen notice for a setting that applies at the next start, in the base game's own style: the same call shape as
+// StartMenu_SaveSettings' restart-required dialog (0x007d6d70 -> ShowButtonDialog -> Interface_CreateMessageMenu
+// 0x00703e80 -> a queued MessageMenu, the DLC-warning mechanism pal_start.cpp auto-dismisses): text, icon 0, title 0,
+// callback 0, first-button result 0, warning context 0x12, opacity/width 0.0f, the button label (the game's own is
+// g_011d38b8; "OK" here), trailing 0. The text buffers live in this file's .bss/.rodata -- guest-readable, below
+// 4 GB. fnv_guest_call handles either calling convention (it restores esp) and runs on the game thread.
+static void res_notice(FnvCpu& s, const char* what)
+{
+    static char msg[160];
+    snprintf(msg, sizeof msg, "%s -- applies at the next start.", what);
+    static const char kLabel[] = "OK";
+    FnvCpu c = s;
+    const uint32_t args[10] = {(uint32_t)(uintptr_t)msg, 0, 0, 0, 0, 0x12, 0, 0, (uint32_t)(uintptr_t)kLabel, 0};
+    fnv_guest_call(c, 0x00703e80u, args, 10);
+    char b[224];
+    snprintf(b, sizeof b, "[settings] message box raised: %s\n", msg);
+    fnv_host_log(b);
+}
+
 namespace resopt {
 const int kW[] = {640, 480, 400, 320}, kH[] = {480, 360, 300, 240};
 const char* const kNames[] = {"640x480", "480x360", "400x300", "320x240"};
@@ -3039,6 +3058,9 @@ void callback(FnvCpu& s)   // cdecl(option); value 0 = 640x480 .. 3 = 320x240
             char b[96];
             snprintf(b, sizeof b, "[settings] resolution %s (applies at the next start)\n", kNames[want]);
             fnv_host_log(b);
+            char what[48];
+            snprintf(what, sizeof what, "Resolution %s", kNames[want]);
+            res_notice(s, what);   // tell the player on screen; the change still applies at the next start
         }
     }
     else
@@ -3596,6 +3618,19 @@ void f_00868850(FnvCpu& s)
         for (int i = 1; i < drain; ++i) { FnvCpu c = saved; f_00868850_orig(c); }
 
     const double now = fnv_host_elapsed();
+    // FNV_MSGTEST: fire a resolution-style message box every 20 s while in the world with no menu up -- testing the
+    // notice path without navigating Settings
+    static const bool msgtest = getenv("FNV_MSGTEST") && *getenv("FNV_MSGTEST");
+    if (msgtest && !loading)
+    {
+        static double next_msg = 0.0;
+        const uint32_t player = M32(0x011dea3cu);
+        if (player && M32(player + 0x40u) && !M32(0x011daac0u) && now >= next_msg)
+        {
+            next_msg = now + 20.0;
+            res_notice(s, "Resolution test");
+        }
+    }
     static double last_purge = 0.0, last_census = 0.0;
     if (purg_secs > 0 && !loading && now - last_purge >= purg_secs)
     {

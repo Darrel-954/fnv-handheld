@@ -1306,6 +1306,11 @@ as the memory GC, which only ran on allocation failure. Findings:
 - **Launcher: command ring 32 -> 16 MB** (`FNV_RING_MB`, in `scripts/device/play.sh`): the ring is zero-filled at
   startup so all of it is resident; ~15-16 MB less rss+swap, validated with no cost (two interleaved porch pairs, a
   full travel route, and a Strip A/B with identical fps).
+- **Resolution option: on-screen notice.** Changing Settings > Display > Resolution now raises the base game's
+  restart-style dialog (the same call shape as StartMenu_SaveSettings' ShowButtonDialog ->
+  `Interface_CreateMessageMenu` 0x00703e80: text, warning context 0x12, button label) reading "Resolution <name> --
+  applies at the next start."; the change itself still applies at the next start. `FNV_MSGTEST` fires it in-world for
+  testing without menu navigation.
 - Test harness: `FNV_WALK=<max>` auto-walks while the stick sits at its rest point (manual steering still works);
   input-script steps gained a hold-key form (`ms:H<hex>`).
 - Verified: `FNV_SKIP_DATA=1 ./build.sh --device rg35xxpro --distro rocknix` lifts and builds cleanly with the PGO
