@@ -92,12 +92,14 @@ TARGET="$DEV-$DISTRO"
 T_GLIBC=; T_PORTS_DIRS=
 . "$TD/$TARGET.sh"
 echo "target: $T_DEVICE_NAME, $T_DISTRO_NAME"
-# the binary: one build per glibc (the default links against the toolchain's 2.42; an older distribution's newer
-# runtime elsewhere gets its own dynamic linker and rpath, in its own build folder)
+# the binary: one build per glibc (the default links against the toolchain's 2.42; a target whose distribution may
+# lack that runtime gets its own build folder and carries the runtime in the game folder under $ORIGIN/glibc, so it
+# runs on distros without /opt/glibc-2.42 -- dArkOSen-style debloats included)
 VARIANT=a64gfx; LDF=
 if [ -n "$T_GLIBC" ]; then
   VARIANT=a64gfx_$(printf '%s' "$T_GLIBC" | cksum | cut -d' ' -f1)
-  LDF="-Wl,--dynamic-linker=$T_GLIBC/ld-linux-aarch64.so.1 -Wl,-rpath,$T_GLIBC"
+  # libstdc++ static: its soname needs a versioned real name + symlink, and SD-card filesystems (exFAT/FAT32) have no symlinks
+  LDF='-static-libstdc++ -Wl,--dynamic-linker=$ORIGIN/glibc/lib/ld-linux-aarch64.so.1 -Wl,-rpath,$ORIGIN/glibc/lib:$ORIGIN/glibc/lib64'
 fi
 
 find_game() {   # the game in any Steam library on this PC (native, ~/.steam or Flatpak Steam)
@@ -309,6 +311,7 @@ cp -f scripts/device/play.sh "$F/play.sh"
 cp -f "$TD/$TARGET.sh" "$F/target.conf"   # read by play.sh and the ports entry on the device
 cp -f "scripts/device/Fallout New Vegas.sh" "$OUT/Fallout New Vegas.sh"
 chmod +x "$F/fnv_a64gfx" "$F/play.sh" "$OUT/Fallout New Vegas.sh"
+[ -n "$T_GLIBC" ] && sh "$R/setup/fetch_glibc.sh" "$TC_DIR/aarch64-none-linux-gnu" "$F"
 copy() { cp -f --reflink=auto "$1" "$2"; }
 for f in "$GAME"/Data/*; do
   n=$(basename "$f")
@@ -349,7 +352,8 @@ if [ -n "$DEPLOY" ]; then
   $SSH "$DEPLOY" "mkdir -p '$DEPLOY_PATH/fnv'" || die "cannot create $DEPLOY_PATH/fnv on $DEPLOY"
   RS="rsync -rt --no-perms --no-o --no-g --partial -e"
   # binary and launcher first (small), then the bulk data; --partial so an interrupted copy resumes
-  $RS "$SSH" "$F/fnv_a64gfx" "$F/play.sh" "$F/target.conf" "$DEPLOY:$DEPLOY_PATH/fnv/"
+  GLIB=; [ -d "$F/glibc" ] && GLIB="$F/glibc/"
+  $RS "$SSH" "$F/fnv_a64gfx" "$F/play.sh" "$F/target.conf" $GLIB "$DEPLOY:$DEPLOY_PATH/fnv/"
   $RS "$SSH" "$OUT/Fallout New Vegas.sh" "$DEPLOY:$DEPLOY_PATH/"
   $RS "$SSH" --ignore-existing "$F/docs" "$DEPLOY:$DEPLOY_PATH/fnv/"   # never overwrites saves or settings
   $RS "$SSH" "$F/Data" "$F/textures.etc2pack" "$F/FalloutNV.exe" "$F/Fallout_default.ini" "$DEPLOY:$DEPLOY_PATH/fnv/"

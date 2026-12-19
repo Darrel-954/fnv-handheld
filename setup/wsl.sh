@@ -13,7 +13,7 @@ linpath() { case "$1" in [A-Za-z]:*|\\\\*) wslpath -a "$1" ;; *) printf '%s\n' "
 
 case "${1:-}" in
 deps)
-  PKGS="clang lld llvm python3 python3-venv git curl unzip xz-utils zlib1g-dev"
+  PKGS="clang lld llvm python3 python3-venv git curl unzip xz-utils zlib1g-dev gcc-mingw-w64-i686"
   command -v apt-get >/dev/null ||
     die "this WSL distribution has no apt-get: install Ubuntu (wsl --install -d Ubuntu) or these packages: $PKGS"
   missing=

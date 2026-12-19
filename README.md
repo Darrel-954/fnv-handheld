@@ -189,9 +189,12 @@ there is no X or Wayland server. This install path is separate from the ROCKNIX 
 
 Two things make the clone different:
 
-- **glibc.** ArkOS ships glibc 2.30, but the port's binary is built against the Arm toolchain's glibc 2.42. These
-  clones carry a compatible runtime under `/opt/glibc-2.42/64`, so the installer builds a variant linked against it and
-  launches with its libraries first — the whole glibc family (libc, libm, libpthread, ...) must stay 2.42-consistent.
+- **glibc.** ArkOS ships glibc 2.30, but the port's binary is built against the Arm toolchain's glibc 2.42. The build
+  therefore bundles that runtime in the game folder (`fnv/glibc/`, reached through `$ORIGIN`), so the game runs on any
+  aarch64 distribution — including debloated ones like dArkOSen that ship no `/opt/glibc-2.42`. On ArkOS proper the
+  existing `/opt/glibc-2.42/64` still wins via the launcher's library path; either way the whole glibc family (libc,
+  libm, libpthread, ...) stays 2.42-consistent. The bundled files are unmodified glibc 2.42; the C++ runtime is linked statically so nothing in the bundle
+  needs symlinks (SD-card filesystems have none). See `setup/glibc-NOTICE.md` for the licensing.
 - **Display and front end.** The console display means SDL uses the `kmsdrm` video driver, and EmulationStation
   (`emulationstation.service`) holds the DRM master, so it is stopped around the run and the game runs in its own
   systemd unit.

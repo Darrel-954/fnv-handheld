@@ -1026,10 +1026,20 @@ int main(int argc, char** argv)
     // arena [0x40000000, 0xa7000000) stays free. Env-guarded against a loop; if execv fails we carry on (rare).
     if (!getenv("FNV_NOASLR"))
     {
-        setenv("FNV_NOASLR", "1", 1);
-        unsigned long cur = personality(0xffffffffUL);
-        if (cur != (unsigned long)-1) personality(cur | ADDR_NO_RANDOMIZE);
-        execv("/proc/self/exe", argv);
+        // when started through the bundled loader (distros without /opt), /proc/self/exe is that loader: re-execing
+        // would launch the loader as a program again, which parses the game's options as its own. The binary is
+        // ET_EXEC at a fixed address, so brk is already deterministic there; skip the re-exec in that case.
+        char self[4096];
+        ssize_t n = readlink("/proc/self/exe", self, sizeof(self) - 1);
+        int via_loader = 0;
+        if (n > 0) { self[n] = 0; const char* base = strrchr(self, '/'); via_loader = base && !strncmp(base + 1, "ld-", 3); }
+        if (!via_loader)
+        {
+            setenv("FNV_NOASLR", "1", 1);
+            unsigned long cur = personality(0xffffffffUL);
+            if (cur != (unsigned long)-1) personality(cur | ADDR_NO_RANDOMIZE);
+            execv("/proc/self/exe", argv);
+        }
     }
 #endif
     const char* exe = nullptr;

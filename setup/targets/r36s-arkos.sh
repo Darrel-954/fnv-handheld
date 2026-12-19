@@ -3,7 +3,8 @@
 # ports entry) reads on the device. Plain sh assignments only. setup/targets/README.md explains every variable.
 T_DEVICE_NAME="R36S clone (Rockchip RK3326)"
 T_DISTRO_NAME="ArkOS"
-T_GLIBC="/opt/glibc-2.42/64/lib"            # ArkOS's glibc is 2.30: the binary is linked against this 2.42 runtime
+T_GLIBC="/opt/glibc-2.42/64/lib"            # ArkOS's glibc is 2.30: the binary links against a bundled 2.42 runtime
+                                            # (fnv/glibc/, reached via $ORIGIN); /opt still wins when present
 T_PORTS_DIRS="/roms2/ports /roms/ports"     # second card first
 T_FRONTEND_STOP="sudo systemctl stop emulationstation.service"   # it holds the DRM master and RAM
 T_FRONTEND_START="sudo systemctl start emulationstation.service"

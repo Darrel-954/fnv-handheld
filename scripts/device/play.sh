@@ -26,11 +26,22 @@ chmod +x ./fnv_a64gfx 2>/dev/null   # in case the copy (network share, exFAT) dr
 # programs (systemctl, sudo, ...) cannot run with that glibc.
 LP=$T_GLIBC
 [ "$FNV_GFX_API" = vulkan ] && [ -n "$T_VK_LIBPATH" ] && LP=${LP:+$LP:}$T_VK_LIBPATH
+if [ -d "$D/glibc/lib64" ]; then
+  # the bundled 2.42 runtime goes first: system libraries (SDL/EGL) pull in libpthread and friends from the system
+  # glibc, and a 2.30 libpthread against a 2.42 libc dies on GLIBC_PRIVATE symbols
+  LP="$D/glibc/lib64:$D/glibc/lib${LP:+:$LP}"
+fi
 [ -n "$LP" ] && LP=$LP${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH} || LP=${LD_LIBRARY_PATH:-}
 # Command ring 32 -> 16 MB: the ring is zero-filled at startup, so all of it is resident; 16 MB saves ~15-16 MB of
 # rss+swap with no measured cost (porch pairs, a full travel route, and a Strip A/B -- fps identical, 2026-12-18).
 # FNV_RING_MB=32 reverts.
 export FNV_RING_MB=${FNV_RING_MB:-16}
+# the kernel does not expand $ORIGIN in PT_INTERP, so on distros without /opt/glibc-2.42 the binary cannot be
+# exec'd directly: go through the bundled loader (its RUNPATH still resolves libc from glibc/). The bundled and
+# /opt runtimes are the same 2.42, so using the bundle everywhere keeps one source of truth.
+if [ -x ./glibc/lib/ld-linux-aarch64.so.1 ]; then
+  LD_LIBRARY_PATH=$LP exec ./glibc/lib/ld-linux-aarch64.so.1 ./fnv_a64gfx --exe "$D/FalloutNV.exe" --docs "$D/docs" --log "$D/play.log" >"$D/play.out" 2>&1
+fi
 LD_LIBRARY_PATH=$LP ./fnv_a64gfx --exe "$D/FalloutNV.exe" --docs "$D/docs" --log "$D/play.log" >"$D/play.out" 2>&1
 [ -n "$T_FRONTEND_START" ] && eval "$T_FRONTEND_START" 2>/dev/null
 exit 0
