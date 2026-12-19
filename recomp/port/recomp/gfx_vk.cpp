@@ -234,9 +234,55 @@ struct Block
     VkDeviceSize size = 0, top = 0, live = 0;
     uint32_t type = 0;
     bool dedicated = false;
+    bool dying = false;                   // empty and queued for reap(): alloc skips it, reap frees it
+    uint32_t gen = 0;                     // bumped whenever the slot is reused: stale Range indices detect it
     std::map<VkDeviceSize, std::pair<VkDeviceSize, uint64_t>> holes;   // offset -> (size, serial it was freed in)
 };
+// allocator experiment gates (all off by default now: none survived validation, see AGENTS.md 2026-12-18;
+// set FNV_VK_ALLOC to replay them): bit0 best-fit holes, bit1 reclaim empty shared blocks, bit2 per-buffer
+// recycle, bit3 hole serial = last draw frame, bit4 dedicated exact-size blocks for pool 1,
+// bit5 rename rotation ring (reuse the buffer's own matured released ranges -- measured inert 2026-12-18:
+// released holes are coalesced or stolen before the owner returns), bit6 menu-open buffer pooling,
+// bit7 private reservation ring: renames cycle per-buffer standby slots detached from the hole map, so
+// nothing coalesces or steals them (takes precedence over bit5 when on),
+// bit8 create-side reservation: dead buffer ranges are held per size (detached from the hole map) and handed
+// back to same-size creates once their last draw finished -- menu open/close cycles stop consuming the hole field,
+// bit9 size-class rounding: buffer allocations round up to power-of-2 classes and the reserve/hole keys follow.
+// Tested 2026-12-18 (r9ab.sh, H700 route teleport A/B): the keying works (3226 distinct sizes -> 91 classes,
+// noent misses -70%) but total misses barely move -- they shift to "young" (the maturity gate: the GPU must
+// finish drawing from a range before it can be reused is the binding constraint, not size diversity), hits are
+// +103/20000, and the ~25% internal waste (+21.5 MB live) makes blocks open sooner (+8 MB committed). Net
+// negative; kept gated off.
+static int g_vk_alloc = getenv("FNV_VK_ALLOC") ? atoi(getenv("FNV_VK_ALLOC")) : 384;   // bit7|bit8: validated 2026-12-18, eliminates the menu-churn ratchet
+static const bool g_vk_attr = getenv("FNV_VK_ATTR") != nullptr;
+static const int kPrivSlots = 3;   // bit7: slots per renaming buffer: the active one + up to kPrivSlots-1 private standbys
+static const int kReservePerSize = 256;                 // bit8: dead ranges kept per buffer size, oldest evicted first (was 64; clone has 46 distinct sizes)
+static const VkDeviceSize kReserveMaxBytes = 32 << 20;  // bit8: global soft cap; past it the largest list drains to the holes
+static uint32_t g_block_gen = 0;
 struct Range { int pool = -1, block = -1; VkDeviceSize off = 0, size = 0; };
+// Size-class rounding: round buffer allocations up to power-of-2 classes so the reserve and shared holes
+// match across cell boundaries. World exploration creates diverse one-off sizes that never repeat exactly;
+// rounding to classes makes them repeat (28000 and 30000 both become 32768), dramatically improving reserve
+// hit rates and reducing block opens. Trade-off: ~25% internal waste per allocation, but saves far more in
+// committed driver memory (unswappable) from fewer blocks. Only applies to the shared path (< 1 MB);
+// larger allocations get dedicated blocks where rounding is irrelevant.
+static uint32_t round_size(uint32_t s)
+{
+    if (!s || !(g_vk_alloc & 512)) return s;   // bit9 off: exact sizes (pre-rounding behaviour); 0 stays 0
+    if (s <= 256) return 256;
+    if (s <= 512) return 512;
+    if (s <= 1024) return 1024;
+    if (s <= 2048) return 2048;
+    if (s <= 4096) return 4096;
+    if (s <= 8192) return 8192;
+    if (s <= 16384) return 16384;
+    if (s <= 32768) return 32768;
+    if (s <= 65536) return 65536;
+    if (s <= 131072) return 131072;
+    if (s <= 262144) return 262144;
+    if (s <= 524288) return 524288;
+    return s;   // > 512 KB: dedicated-block territory, no rounding needed
+}
 
 struct Tex
 {
@@ -264,6 +310,10 @@ struct Buf
 {
     uint32_t id = 0, size = 0, kind = 0, usage = 0;
     Range r;
+    Range prev;                       // range the last rename released: recycle candidate for the next one
+    uint32_t prev_gen = 0;            // gen of prev's block slot when it was released
+    std::vector<std::pair<Range, uint32_t>> ring;   // bit5: released ranges kept for rename reuse, oldest first
+    std::vector<std::pair<Range, uint64_t>> priv;   // bit7: privately reserved standby slots (never in the hole map), oldest first; second = last-draw serial snapshot
     uint32_t vlo = ~0u, vhi = 0;    // bytes written since the range was allocated
     uint64_t used = ~0ull;          // serial of the last frame that drew from it (stage 4)
 };
@@ -351,8 +401,24 @@ struct Vk
     VkFormat depth_fmt = VK_FORMAT_D24_UNORM_S8_UINT;
 
     // memory pools: 0 images (device-local), 1 buffers (host-visible, coherent)
-    struct Pool { std::vector<Block> blocks; VkDeviceSize block_size; bool buffers; uint32_t buf_type; VkDeviceSize live = 0; };
+    struct Pool { std::vector<Block> blocks; VkDeviceSize block_size; bool buffers; uint32_t buf_type; VkDeviceSize live = 0, committed = 0; };
     Pool pools[2];
+    uint64_t pa_create = 0, pa_rename = 0, pf_reap_buf = 0;   // FNV_VK_ATTR=1: per-site pool-1 counters
+    uint64_t pa_ring_hit = 0, pa_ring_miss = 0, pa_pool_hit = 0, pa_pool_miss = 0;
+    uint64_t pa_priv_hit = 0, pa_priv_miss = 0, pa_priv_over = 0, pa_priv_flush = 0;   // bit7: claim hit/miss, list-full overflow, destroy flush
+    uint64_t pa_res_hit = 0, pa_res_miss = 0, pa_res_evict = 0;   // bit8: create claim hit/miss, cap eviction back to the holes
+    uint64_t pa_res_push = 0, pa_res_noent = 0, pa_res_young = 0; // bit8 diagnostics: pushes; misses with no entry for the size vs entries too young
+    struct ResSizeStat { uint64_t push = 0, hit = 0, evict = 0; VkDeviceSize bytes_push = 0, bytes_hit = 0; };
+    std::map<uint32_t, ResSizeStat> res_stats;   // bit8: per-size churn, for the attr histogram
+    std::map<uint32_t, std::pair<uint64_t, VkDeviceSize>> alloc_hist;   // diagnostics: shared buffer alloc size -> (count, bytes)
+    uint64_t nb_ded = 0, nb_bump = 0; VkDeviceSize ded_bytes = 0;       // pool-1 block opens: dedicated (>1MB) vs bump exhaustion
+    uint64_t ca_create = 0, ca_rename = 0; VkDeviceSize ca_create_b = 0, ca_rename_b = 0;   // shared allocs by caller
+    // block-state diagnostics: at the moment a pool-1 block opens, what did the existing blocks look like?
+    uint64_t bs_room = 0, bs_matured = 0, bs_young = 0, bs_holes = 0;   // sums across shared blocks at each open
+    uint64_t bs_open_n = 0;                                             // how many opens we sampled (first 8)
+    std::map<uint32_t, std::vector<std::pair<Range, uint64_t>>> buf_reserve;   // bit8: dead buffer ranges by size, oldest first; second = last-draw serial snapshot
+    VkDeviceSize reserve_bytes = 0;
+    std::map<uint32_t, std::vector<std::pair<Range, uint32_t>>> buf_pool;   // bit6: dead buffer ranges by size
     std::vector<Doomed> doomed;
 
     std::unordered_map<uint32_t, std::unique_ptr<Tex>> tex;     // id 1: the back buffer
@@ -692,10 +758,12 @@ struct Vk
             if (!ok(vkMapMemory(dev, b.mem, 0, VK_WHOLE_SIZE, 0, &p), "vkMapMemory")) return -1;
             b.map = (uint8_t*)p;
         }
+        pl.committed += ai.allocationSize;
         // reuse a dead slot (a freed dedicated block) so Range::block indices stay small
         for (size_t i = 0; i < pl.blocks.size(); ++i)
-            if (!pl.blocks[i].mem && !pl.blocks[i].size) { pl.blocks[i] = std::move(b); return (int)i; }
+            if (!pl.blocks[i].mem && !pl.blocks[i].size) { pl.blocks[i] = std::move(b); pl.blocks[i].gen = ++g_block_gen; return (int)i; }
         pl.blocks.push_back(std::move(b));
+        pl.blocks.back().gen = ++g_block_gen;
         return (int)pl.blocks.size() - 1;
     }
     Range alloc(int p, VkDeviceSize size, VkDeviceSize align, uint32_t type_bits)
@@ -709,6 +777,7 @@ struct Vk
         if (type == ~0u) type = mem_type(type_bits, 0);
         if (size > pl.block_size / 4)                               // big: a block of its own
         {
+            if (p == 1) { ++nb_ded; ded_bytes += size; }
             r.block = new_block(p, size, type, true);
             if (r.block < 0) return r;
             pl.blocks[r.block].top = size; pl.blocks[r.block].live = size;
@@ -717,10 +786,43 @@ struct Vk
             return r;
         }
         size = (size + 15) & ~(VkDeviceSize)15;
+        if (g_vk_alloc & 1)
+        {
+            // best fit among matured holes first: first-fit-in-creation-order fragments badly under churn
+            // (menu render targets interleaved with variable-size mip images shred the bump space)
+            int bb = -1; VkDeviceSize bho = 0, bhsz = 0;
+            for (size_t i = 0; i < pl.blocks.size(); ++i)
+            {
+                Block& b = pl.blocks[i];
+                if (!b.mem || b.dedicated || b.dying || b.type != type) continue;
+                for (auto h = b.holes.begin(); h != b.holes.end(); ++h)
+                {
+                    VkDeviceSize ho = h->first, hs = h->second.first;
+                    uint64_t hf = h->second.second;
+                    VkDeviceSize o = (ho + align - 1) & ~(align - 1);
+                    if (hf >= frames_done || o + size > ho + hs) continue;
+                    if (bb < 0 || hs < bhsz) { bb = (int)i; bho = ho; bhsz = hs; }
+                }
+            }
+            if (bb >= 0)
+            {
+                Block& b = pl.blocks[bb];
+                auto h = b.holes.find(bho);
+                VkDeviceSize ho = bho, hs = bhsz;
+                uint64_t hf = h->second.second;
+                VkDeviceSize o = (ho + align - 1) & ~(align - 1);
+                b.holes.erase(h);
+                if (o > ho) b.holes[ho] = {o - ho, hf};
+                if (o + size < ho + hs) b.holes[o + size] = {ho + hs - (o + size), hf};
+                b.live += size; pl.live += size;
+                r.block = bb; r.off = o; r.size = size;
+                return r;
+            }
+        }
         for (size_t i = 0; i < pl.blocks.size(); ++i)
         {
             Block& b = pl.blocks[i];
-            if (!b.mem || b.dedicated || b.type != type) continue;
+            if (!b.mem || b.dedicated || b.dying || b.type != type) continue;
             for (auto h = b.holes.begin(); h != b.holes.end(); ++h)
             {
                 VkDeviceSize ho = h->first, hs = h->second.first;
@@ -743,6 +845,27 @@ struct Vk
                 return r;
             }
         }
+        if (p == 1)
+        {
+            ++nb_bump;
+            if (g_vk_attr && bs_open_n < 8)   // sample the first 8 opens: what did existing blocks look like?
+            {
+                ++bs_open_n;
+                VkDeviceSize room = 0, mat = 0, yng = 0; uint64_t hn = 0;
+                for (auto& b : pl.blocks)
+                {
+                    if (!b.mem || b.dedicated || b.dying || b.type != type) continue;
+                    VkDeviceSize r = (b.top + 15) & ~(VkDeviceSize)15;
+                    if (r < b.size) room += b.size - r;
+                    for (auto& h : b.holes) { ++hn; if (h.second.second < frames_done) mat += h.second.first; else yng += h.second.first; }
+                }
+                bs_room += room; bs_matured += mat; bs_young += yng; bs_holes += hn;
+                vlog("[vk] block-open #%llu: size %llu, room %llu, matured holes %llu (%llu bytes), young %llu (%llu bytes), %llu holes in %zu blocks\n",
+                     (unsigned long long)bs_open_n, (unsigned long long)size, (unsigned long long)room,
+                     (unsigned long long)(mat ? 1 : 0), (unsigned long long)mat, (unsigned long long)(yng ? 1 : 0),
+                     (unsigned long long)yng, (unsigned long long)hn, pl.blocks.size());
+            }
+        }
         int bi = new_block(p, pl.block_size, type, false);
         if (bi < 0) return r;
         Block& b = pl.blocks[bi];
@@ -750,7 +873,7 @@ struct Vk
         r.block = bi; r.off = 0; r.size = size;
         return r;
     }
-    void release(Range& r)                                  // the GPU may still use it in frames up to `serial`
+    void release(Range& r, uint64_t last_draw = ~0ull)      // the GPU may still use it in frames up to `serial`
     {
         if (r.block < 0) return;
         Pool& pl = pools[r.pool];
@@ -758,7 +881,10 @@ struct Vk
         pl.live -= r.size;
         if (b.dedicated) { doomed.push_back({serial, VK_NULL_HANDLE, VK_NULL_HANDLE, r.pool, r.block}); r.block = -1; return; }
         VkDeviceSize off = r.off, sz = r.size;
+        // the gate only has to outlive the frames that drew from the range, not the release frame: a range whose
+        // last draw already completed is reusable at once (alloc-before-free churn otherwise taxes every rename/swap)
         uint64_t f = serial;
+        if ((g_vk_alloc & 8) && last_draw != ~0ull) f = std::min(serial, last_draw);
         b.live -= sz;
         auto next = b.holes.lower_bound(off);
         if (next != b.holes.end() && next->first == off + sz) { sz += next->second.first; f = std::max(f, next->second.second); b.holes.erase(next); }
@@ -769,7 +895,89 @@ struct Vk
             if (prev->first + prev->second.first == off) { off = prev->first; sz += prev->second.first; f = std::max(f, prev->second.second); b.holes.erase(prev); }
         }
         b.holes[off] = {sz, f};
+        // an empty shared block is never needed again: queue it for reap so committed memory comes back
+        if ((g_vk_alloc & 2) && b.live == 0 && !b.dying) { b.dying = true; doomed.push_back({serial, VK_NULL_HANDLE, VK_NULL_HANDLE, r.pool, r.block}); }
         r.block = -1;
+    }
+    // a rename releases the old range and allocates the new one in the same instant: the freed hole matures ~2
+    // frames later, too late for this buffer's next write, so every rename in a churn burst burns fresh space.
+    // Keep the just-released range per buffer and claim it directly once matured (same block generation, exact size).
+    Range recycle(Buf& b)
+    {
+        Range r;
+        if (!(g_vk_alloc & 4) || b.prev.block < 0 || !b.prev_gen) return r;
+        Pool& pl = pools[1];
+        if ((size_t)b.prev.block >= pl.blocks.size()) return r;
+        Block& bl = pl.blocks[b.prev.block];
+        if (bl.gen != b.prev_gen || !bl.mem || bl.dying) return r;
+        auto h = bl.holes.find(b.prev.off);
+        if (h == bl.holes.end() || h->second.first != b.prev.size || h->second.second >= frames_done) return r;
+        bl.holes.erase(h);
+        bl.live += b.prev.size; pl.live += b.prev.size;
+        r = b.prev;
+        b.prev = Range(); b.prev_gen = 0;
+        return r;
+    }
+    // claim a released range's hole when it is still intact (same block generation, exact size) and matured
+    bool claim_hole(Range& r, uint32_t gen)
+    {
+        Pool& pl = pools[r.pool];
+        if (r.block < 0 || (size_t)r.block >= pl.blocks.size()) return false;
+        Block& b = pl.blocks[r.block];
+        if (b.gen != gen || !b.mem || b.dying) return false;
+        auto h = b.holes.find(r.off);
+        if (h == b.holes.end() || h->second.first != r.size || h->second.second >= frames_done) return false;
+        b.holes.erase(h);
+        b.live += r.size; pl.live += r.size;
+        return true;
+    }
+    // GLES handed every D3D buffer to the driver individually and never fragmented under rename churn; mirror that
+    // for pool 1 when gated: exact-size dedicated blocks, freed wholesale by reap (suballocation stays images-only)
+    Range alloc_buf(uint32_t size)
+    {
+        auto& ah = alloc_hist[size]; ah.first++; ah.second += size;   // diagnostics: what the shared path is asked for
+        if (g_vk_alloc & 16)
+        {
+            Range r; r.pool = 1;
+            r.block = new_block(1, size, pools[1].buf_type, true);
+            if (r.block >= 0)
+            {
+                Block& b = pools[1].blocks[r.block];
+                b.top = b.live = size; pools[1].live += size;
+                r.off = 0; r.size = size;
+                return r;
+            }
+        }
+        return alloc(1, round_size(size), 16, 0);   // bit9: class-rounded, so holes and reserve entries are shared across the whole class
+    }
+    // bit8: a dead range leaves the buffer and waits in the reserve; it goes back to the shared holes only on
+    // cap pressure (oldest first) -- while it waits nothing can coalesce or steal it
+    void reserve_drop(uint32_t size, std::vector<std::pair<Range, uint64_t>>& lst, size_t i)
+    {
+        reserve_bytes -= lst[i].first.size;
+        release(lst[i].first, lst[i].second);
+        lst.erase(lst.begin() + i);
+        ++pa_res_evict;
+        res_stats[size].evict++;
+    }
+    void reserve_push(uint32_t size, Range r, uint64_t used)
+    {
+        if (r.block < 0) return;
+        auto& lst = buf_reserve[size];
+        lst.push_back({r, used});
+        reserve_bytes += r.size;
+        ++pa_res_push;
+        res_stats[size].push++;
+        res_stats[size].bytes_push += r.size;
+        while (lst.size() > (size_t)kReservePerSize) reserve_drop(size, lst, 0);
+        if (reserve_bytes > kReserveMaxBytes)   // global cap: drain the largest list oldest-first until under it
+            for (;;)
+            {
+                uint32_t big_key = 0; std::vector<std::pair<Range, uint64_t>>* big = nullptr; size_t big_n = 0;
+                for (auto& kv : buf_reserve) if (kv.second.size() > big_n) { big_n = kv.second.size(); big = &kv.second; big_key = kv.first; }
+                if (!big || big->empty() || reserve_bytes <= kReserveMaxBytes) break;
+                reserve_drop(big_key, *big, 0);
+            }
     }
     uint8_t* ptr(const Range& r) { return pools[r.pool].blocks[r.block].map + r.off; }
     VkBuffer vkbuf(const Range& r) { return pools[r.pool].blocks[r.block].buf; }
@@ -787,6 +995,8 @@ struct Vk
             if (d.block >= 0)
             {
                 Block& b = pools[d.pool].blocks[d.block];
+                if (d.pool == 1) ++pf_reap_buf;
+                pools[d.pool].committed -= b.size;
                 if (b.buf) vkDestroyBuffer(dev, b.buf, nullptr);
                 vkFreeMemory(dev, b.mem, nullptr);
                 b = Block();                                // dead slot
@@ -1326,7 +1536,33 @@ struct Vk
         auto b = std::make_unique<Buf>();
         b->id = w[0]; b->size = w[1]; b->kind = w[2];
         b->usage = bytes >= 16 ? w[3] : 0x200;
-        b->r = alloc(1, b->size, 16, 0);
+        if (g_vk_alloc & 256)
+        {
+            // bit8: a same-size dead range whose last draw finished is handed straight back -- menu re-opens
+            // re-consume their own ranges instead of competing for young holes in the shared field;
+            // bit9: the list is class-keyed, so any logical size in the class can claim it (must cover this buffer)
+            const uint32_t cls = round_size(b->size);
+            auto rf = buf_reserve.find(cls);
+            if (rf != buf_reserve.end())
+                for (size_t i = 0; i < rf->second.size(); ++i)
+                    if (rf->second[i].second == ~0ull || rf->second[i].second < frames_done)
+                    {
+                        Range& r = rf->second[i].first;
+                        if (r.block >= 0 && r.size >= b->size && (size_t)r.block < pools[1].blocks.size() && pools[1].blocks[r.block].mem)
+                        { b->r = r; reserve_bytes -= r.size; rf->second.erase(rf->second.begin() + i); ++pa_res_hit; res_stats[cls].hit++; res_stats[cls].bytes_hit += r.size; break; }
+                    }
+            if (b->r.block < 0) { ++pa_res_miss; if (rf == buf_reserve.end()) ++pa_res_noent; else ++pa_res_young; }
+        }
+        else if (g_vk_alloc & 64)
+        {
+            auto pf = buf_pool.find(round_size(b->size));
+            if (pf != buf_pool.end())
+                for (size_t i = 0; i < pf->second.size(); ++i)
+                    if (claim_hole(pf->second[i].first, pf->second[i].second)) { b->r = pf->second[i].first; pf->second.erase(pf->second.begin() + i); ++pa_pool_hit; break; }
+            if (b->r.block < 0) ++pa_pool_miss;
+        }
+        if (b->r.block < 0) { ++ca_create; ca_create_b += b->size; b->r = alloc_buf(b->size); }
+        if (b->r.block >= 0) ++pa_create;
         bufs[b->id] = std::move(b);
     }
     void upload_buffer(const uint32_t* w, uint32_t bytes)
@@ -1343,15 +1579,44 @@ struct Vk
         // (D3D's DISCARD/wrap-around of a ring), the old contents copied so partial updates keep the rest
         if (off < b.vhi && off + size > b.vlo && b.used != ~0ull && b.used >= frames_done)
         {
-            Range nr = alloc(1, b.size, 16, 0);
+            Range nr;
+            const bool priv_on = (g_vk_alloc & 128) != 0;
+            if (priv_on)
+                for (size_t i = 0; i < b.priv.size() && nr.block < 0; ++i)
+                    if (b.priv[i].second < frames_done) { nr = b.priv[i].first; b.priv.erase(b.priv.begin() + i); ++pa_priv_hit; }
+            if (priv_on && nr.block < 0) ++pa_priv_miss;
+            const bool ring_on = !priv_on && (g_vk_alloc & 32) != 0;
+            if (ring_on)
+                for (size_t i = 0; i < b.ring.size() && nr.block < 0; ++i)
+                    if (claim_hole(b.ring[i].first, b.ring[i].second)) { nr = b.ring[i].first; b.ring.erase(b.ring.begin() + i); ++pa_ring_hit; }
+            if (ring_on && nr.block < 0) ++pa_ring_miss;
+            if (nr.block < 0) nr = recycle(b);
+            if (nr.block < 0) { ++ca_rename; ca_rename_b += b.size; nr = alloc_buf(b.size); }
             if (nr.block >= 0)
             {
-                memcpy(ptr(nr), ptr(b.r), b.size);
-                release(b.r);
+                Range old = b.r;
+                uint64_t old_used = b.used;
+                memcpy(ptr(nr), ptr(old), b.size);
+                if (priv_on)
+                {
+                    // the retired slot stays privately owned: never in the hole map, so nothing coalesces or steals
+                    // it; it becomes claimable once the frame that drew from it has finished. A full list overflows
+                    // to the shared holes as before.
+                    if ((int)b.priv.size() < kPrivSlots - 1) b.priv.push_back({old, old_used});
+                    else { release(old, old_used); ++pa_priv_over; }
+                }
+                else
+                {
+                    uint32_t og = old.block >= 0 && (size_t)old.block < pools[1].blocks.size() ? pools[1].blocks[old.block].gen : 0;
+                    release(old, b.used);
+                    if (g_vk_alloc & 4) { b.prev = old; b.prev_gen = og; }
+                    if (ring_on) { b.ring.push_back({old, og}); if (b.ring.size() > 4) b.ring.erase(b.ring.begin()); }
+                }
                 b.r = nr;
                 b.vlo = ~0u; b.vhi = 0;
                 b.used = ~0ull;
                 ++renames;
+                ++pa_rename;
             }
         }
         memcpy(ptr(b.r) + off, w + 3, size);
@@ -1386,7 +1651,23 @@ struct Vk
         auto b = bufs.find(id);
         if (b != bufs.end())
         {
-            release(b->second->r);
+            const bool res_on = (g_vk_alloc & 256) != 0;
+            for (size_t i = 0; i < b->second->priv.size(); ++i)
+            {
+                if (res_on) reserve_push(round_size(b->second->size), b->second->priv[i].first, b->second->priv[i].second);
+                else release(b->second->priv[i].first, b->second->priv[i].second);
+                ++pa_priv_flush;
+            }
+            b->second->priv.clear();
+            if (res_on) reserve_push(round_size(b->second->size), b->second->r, b->second->used);
+            else if (g_vk_alloc & 64 && b->second->r.block >= 0)
+            {
+                uint32_t g = pools[1].blocks[b->second->r.block].gen;
+                auto& lst = buf_pool[round_size(b->second->size)];
+                lst.push_back({b->second->r, g});
+                if (lst.size() > 32) lst.erase(lst.begin());
+            }
+            else release(b->second->r, b->second->used);
             bufs.erase(b);
         }
         shaders.erase(id);          // (the Shader itself stays in by_sha with its programs)
@@ -1515,7 +1796,7 @@ struct Vk
             }
         }
         if (x->img) doomed.push_back(std::move(d));
-        release(x->mem);
+        release(x->mem, x->used);
         x->img = VK_NULL_HANDLE;
     }
 
@@ -2869,7 +3150,8 @@ void Vk::present()
     }
     if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR) make_swapchain();
     ++serial;
-    if (serial % 300 == 0)
+    static const int stat_every = g_vk_attr ? 60 : 300;
+    if (serial % stat_every == 0)
     {
         size_t live_tex = 0;
         for (auto& kv : tex) live_tex += kv.second->img != VK_NULL_HANDLE;
@@ -2878,12 +3160,11 @@ void Vk::present()
              (unsigned long long)serial, (unsigned long long)draws, (unsigned long long)drawn, (unsigned long long)skip_ff,
              (unsigned long long)skip_prog, (unsigned long long)skip_other, (unsigned long long)pass_begins,
              (unsigned long long)pass_breaks, pipelines.size(), pipe_ms, (unsigned long long)clears, (unsigned long long)clears_partial);
-        vlog("[vk] %zu textures in %.1f MB "
-             "(%zu blocks), %zu buffers in %.1f MB (%zu blocks); uploads %llu (%.1f MB, %llu in-frame), buffer renames %llu; "
+        vlog("[vk] %zu textures in %.1f MB (%zu blocks, %.1f MB committed), %zu buffers in %.1f MB (%zu blocks, %.1f MB committed); uploads %llu (%.1f MB, %llu in-frame), buffer renames %llu; "
              "pack %llu hits, %llu encoded (%.0f ms), textures from mip chains %llu (%.1f MB); shaders %llu compiled (%.0f ms), %llu from cache, %llu failed; programs %llu, "
              "%llu unusable\n",
-             live_tex, pools[0].live / 1048576.0, pools[0].blocks.size(), bufs.size(), pools[1].live / 1048576.0,
-             pools[1].blocks.size(), (unsigned long long)uploads, upload_bytes / 1048576.0, (unsigned long long)inline_uploads,
+             live_tex, pools[0].live / 1048576.0, pools[0].blocks.size(), pools[0].committed / 1048576.0, bufs.size(), pools[1].live / 1048576.0,
+             pools[1].blocks.size(), pools[1].committed / 1048576.0, (unsigned long long)uploads, upload_bytes / 1048576.0, (unsigned long long)inline_uploads,
              (unsigned long long)renames, (unsigned long long)pack_hits, (unsigned long long)pack_misses, encode_ms,
              (unsigned long long)chain_textures, chain_bytes / 1048576.0, (unsigned long long)sh_compiled, sh_ms, (unsigned long long)sh_cached,
              (unsigned long long)sh_failed, (unsigned long long)prog_ok, (unsigned long long)prog_bad);
@@ -2894,6 +3175,82 @@ void Vk::present()
                  (unsigned long long)bud.partial, (unsigned long long)bud.swaps, bud.swap_bytes / 1048576.0,
                  (unsigned long long)bud.evictions, (unsigned long long)bud.shrinks, (unsigned long long)bud.dropped, (unsigned long long)bud.firsts, loader.read_ms(), loader.read_bytes() / 1048576.0);
         if (rt_linear) vlog("[vk] colour render targets: %u linear, %u optimal (format without linear support)\n", rt_linear_n, rt_optimal_n);
+        {
+            size_t sh_glsl = 0;
+            for (auto& kv : by_sha) sh_glsl += kv.second->info.glsl.size();
+            vlog("[vk] shader cache: %zu entries, %.2f MB GLSL\n", by_sha.size(), sh_glsl / 1048576.0);
+        }
+        if (g_vk_attr)
+        {
+            size_t priv_n = 0; VkDeviceSize priv_b = 0;
+            for (auto& kv : bufs) for (auto& ps : kv.second->priv) { ++priv_n; priv_b += ps.first.size; }
+            size_t res_n = 0;
+            for (auto& kv : buf_reserve) res_n += kv.second.size();
+            vlog("[vk] attr: buf create %llu, renames %llu, reaped %llu; ring %llu/%llu, pool %llu/%llu, priv %llu/%llu (+%llu over, %llu flush, held %zu slots %.1f MB), res %llu/%llu (+%llu push, +%llu evict, miss noent/young %llu/%llu, held %zu in %zu sizes %.1f MB); p1 %.1f MB committed, %.1f MB live\n",
+                 (unsigned long long)pa_create, (unsigned long long)pa_rename, (unsigned long long)pf_reap_buf,
+                 (unsigned long long)pa_ring_hit, (unsigned long long)pa_ring_miss,
+                 (unsigned long long)pa_pool_hit, (unsigned long long)pa_pool_miss,
+                 (unsigned long long)pa_priv_hit, (unsigned long long)pa_priv_miss,
+                 (unsigned long long)pa_priv_over, (unsigned long long)pa_priv_flush, priv_n, (double)(priv_b / 1048576.0),
+                 (unsigned long long)pa_res_hit, (unsigned long long)pa_res_miss,
+                 (unsigned long long)pa_res_push, (unsigned long long)pa_res_evict,
+                 (unsigned long long)pa_res_noent, (unsigned long long)pa_res_young,
+                 res_n, buf_reserve.size(), (double)(reserve_bytes / 1048576.0),
+                 pools[1].committed / 1048576.0, pools[1].live / 1048576.0);
+            std::vector<std::pair<uint64_t, uint32_t>> top;   // (pushes, size): top 8 by pushes, selection-sorted
+            for (auto& kv : res_stats) if (kv.second.push) top.push_back({kv.second.push, kv.first});
+            for (size_t i = 0; i < 8 && i < top.size(); ++i)
+            {
+                size_t m = i;
+                for (size_t j = i + 1; j < top.size(); ++j) if (top[j].first > top[m].first) m = j;
+                if (m != i) { auto t = top[i]; top[i] = top[m]; top[m] = t; }
+            }
+            std::string hs;
+            for (size_t i = 0; i < 8 && i < top.size(); ++i)
+            {
+                ResSizeStat& st = res_stats[top[i].second];
+                hs += " " + std::to_string(top[i].second) + ":" + std::to_string(st.push) + "/" + std::to_string(st.hit) + "/" + std::to_string(st.evict) + "(" + std::to_string((unsigned)(st.bytes_push >> 20)) + "M)";
+            }
+            vlog("[vk] res sizes (push/hit/evict MB):%s\n", hs.c_str());
+            vlog("[vk] blocks: ded %llu (%.1f MB), bump-open %llu; shared allocs create %llu (%.1f MB) / rename %llu (%.1f MB)\n",
+                 (unsigned long long)nb_ded, (double)(ded_bytes / 1048576.0), (unsigned long long)nb_bump,
+                 (unsigned long long)ca_create, (double)(ca_create_b / 1048576.0),
+                 (unsigned long long)ca_rename, (double)(ca_rename_b / 1048576.0));
+            std::vector<std::pair<VkDeviceSize, uint32_t>> at;   // (bytes, size): top 8 shared allocs by bytes
+            for (auto& kv : alloc_hist) at.push_back({kv.second.second, kv.first});
+            for (size_t i = 0; i < 8 && i < at.size(); ++i)
+            {
+                size_t m = i;
+                for (size_t j = i + 1; j < at.size(); ++j) if (at[j].first > at[m].first) m = j;
+                if (m != i) { auto t = at[i]; at[i] = at[m]; at[m] = t; }
+            }
+            std::string as;
+            for (size_t i = 0; i < 8 && i < at.size(); ++i)
+            {
+                auto& e = alloc_hist[at[i].second];
+                as += " " + std::to_string(at[i].second) + ":" + std::to_string(e.first) + "/" + std::to_string((unsigned)(e.second >> 20)) + "M";
+            }
+            vlog("[vk] alloc sizes (count MB):%s\n", as.c_str());
+            // per-block state summary for pool 1: where is the committed memory?
+            {
+                VkDeviceSize tot_room = 0, tot_mat = 0, tot_yng = 0, tot_live = 0; uint64_t tot_hn = 0; size_t nb = 0;
+                VkDeviceSize min_top = ~0ull, max_top = 0;
+                for (auto& b : pools[1].blocks)
+                {
+                    if (!b.mem || b.dedicated || b.dying) continue;
+                    ++nb; tot_live += b.live;
+                    VkDeviceSize r = (b.top + 15) & ~(VkDeviceSize)15;
+                    if (r < b.size) tot_room += b.size - r;
+                    if (b.top < min_top) min_top = b.top;
+                    if (b.top > max_top) max_top = b.top;
+                    for (auto& h : b.holes) { ++tot_hn; if (h.second.second < frames_done) tot_mat += h.second.first; else tot_yng += h.second.first; }
+                }
+                vlog("[vk] p1 blocks: %zu shared, live %.1f MB, bump room %.1f MB, holes %llu (%.1f MB matured / %.1f MB young), top range [%llu..%llu]\n",
+                     nb, (double)(tot_live / 1048576.0), (double)(tot_room / 1048576.0),
+                     (unsigned long long)tot_hn, (double)(tot_mat / 1048576.0), (double)(tot_yng / 1048576.0),
+                     (unsigned long long)min_top, (unsigned long long)max_top);
+            }
+        }
     }
     if (serial % 600 == 0) save_pipeline_cache();
     begin_frame();
@@ -2976,9 +3333,13 @@ Vk* vk_create(SDL_Window* win, int window_w, int window_h)
         vkCreateSemaphore(v->dev, &sci, nullptr, &f.acquired);
         vkCreateSemaphore(v->dev, &sci, nullptr, &f.rendered);
     }
-    // memory pools: images in 16 MB device-local blocks; buffers (and upload staging) in 4 MB host-visible blocks
+    // memory pools: images in 16 MB device-local blocks; buffers (and upload staging) in host-visible blocks.
+    // Buffer block size: 4 MB default; FNV_VK_BLOCK_MB overrides (clone cold-start transient benefits from larger
+    // blocks -- fewer bump-exhaustion events per menu-toggle burst, less committed growth before reserve warms up).
     v->pools[0].block_size = 16u << 20; v->pools[0].buffers = false;
-    v->pools[1].block_size = 4u << 20; v->pools[1].buffers = true;
+    { const char* bm = getenv("FNV_VK_BLOCK_MB"); uint32_t mb = bm ? (uint32_t)atoi(bm) : 4; if (mb < 1) mb = 1; if (mb > 64) mb = 64;
+      v->pools[1].block_size = (VkDeviceSize)mb << 20; }
+    v->pools[1].buffers = true;
     {
         VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
         bi.size = 65536;

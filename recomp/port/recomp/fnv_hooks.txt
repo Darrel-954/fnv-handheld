@@ -83,3 +83,4 @@
 00697810   # NavMesh::TestPointOnTriangle: FNV_MOVE_TRACE result near the Strip gate (passthrough)
 0069d370   # NavMeshGrid::GetTriangleData: FNV_MOVE_TRACE grid lookup near the Strip gate (passthrough)
 00b66520   # ApplyRenderMode (draw submission): FNV_SUBMIT_AUDIT write audit (passthrough)
+00868850   # GarbageCollector::Update: FNV_GC_DRAIN extra drains, FNV_TEXPURGE palette purge, FNV_MEM_CENSUS arena census (working-set reclaim driver)

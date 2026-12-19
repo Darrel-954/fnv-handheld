@@ -269,8 +269,22 @@ void poll_pad()
     uint32_t lt = SDL_GameControllerGetAxis(g_pad, SDL_CONTROLLER_AXIS_TRIGGERLEFT) >> 7;
     uint32_t rt = SDL_GameControllerGetAxis(g_pad, SDL_CONTROLLER_AXIS_TRIGGERRIGHT) >> 7;
     buttons |= (lt > 255 ? 255 : lt) << 16 | (rt > 255 ? 255 : rt) << 24;
-    uint32_t left = (uint16_t)axis(SDL_CONTROLLER_AXIS_LEFTX, false) | (uint32_t)(uint16_t)axis(SDL_CONTROLLER_AXIS_LEFTY, true) << 16;
+    int16_t lx = axis(SDL_CONTROLLER_AXIS_LEFTX, false);
+    int16_t ly = axis(SDL_CONTROLLER_AXIS_LEFTY, true);
+    uint32_t left = (uint16_t)lx | (uint32_t)(uint16_t)ly << 16;
     uint32_t right = (uint16_t)axis(SDL_CONTROLLER_AXIS_RIGHTX, false) | (uint32_t)(uint16_t)axis(SDL_CONTROLLER_AXIS_RIGHTY, true) << 16;
+    if (const char* fw = getenv("FNV_WALK"))   // auto-walk: forward while the stick sits at its rest point, so manual steering still works
+    {
+        static int16_t rx = 0, ry = 0; static bool cal = false;
+        if (!cal) { rx = lx; ry = ly; cal = true; }   // the stick is idle at start-up: that reading is its rest point
+        int v = atoi(fw); if (v <= 0 || v > 32767) v = 32767;
+        int dx = lx - rx, dy = ly - ry; if (dx < 0) dx = -dx; if (dy < 0) dy = -dy;
+        bool ovr = dx < 8000 && dy < 8000;
+        if (ovr) left = (uint32_t)(uint16_t)v << 16;
+        static uint32_t wn = 0;
+        if ((wn++ % 120) == 0)
+            glog("[walk] pad=%d lx=%d ly=%d rest=%d,%d ovr=%d left=%08x\n", (int)(g_pad != 0), (int)lx, (int)ly, (int)rx, (int)ry, (int)ovr, left);
+    }
     fnv_gamepad(1, buttons, left, right);
     uint32_t r = g_rumble.exchange(0xffffffffu);
     if (r != 0xffffffffu) SDL_GameControllerRumble(g_pad, r & 0xffff, r >> 16, (r ? 1000 : 0));   // the game re-sends while it lasts

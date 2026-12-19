@@ -144,6 +144,11 @@ void pal_input_script(const char* script)
                 g_pad_script_buttons = 0;
                 continue;
             }
+            if (step[colon + 1] == 'H')                  // "ms:H<hex>": press a key and hold it (never released) - unattended walk tests with FNV_PAD=0
+            {
+                pal_input_key((int)strtol(step.c_str() + colon + 2, nullptr, 16), true);
+                continue;
+            }
             int dik = (int)strtol(step.c_str() + colon + 1, nullptr, 16);
             pal_input_key(dik, true);
             std::this_thread::sleep_for(std::chrono::milliseconds(150));

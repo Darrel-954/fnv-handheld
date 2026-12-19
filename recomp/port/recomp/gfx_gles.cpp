@@ -2444,12 +2444,16 @@ struct Gles
         stream_frame();
         snap();
         if (frames % 300 == 1)
+        {
+            size_t sh_glsl = 0;
+            for (auto& kv : by_sha) sh_glsl += kv.second->info.glsl.size();
             glog("[gfx] frame %u: %u draws, skipped %u fixed-function, %u no program, %u other; %zu textures, %zu programs; "
                  "texture levels from packs %u, encoded here %u (%.0f ms), textures from mip chains %u (%.1f MB); programs from "
-                 "cache %u, compiled %u (%.0f ms)\n",
+                 "cache %u, compiled %u (%.0f ms); shader cache %zu entries (%.2f MB GLSL)\n",
                  frames, draws, skipped_ff, skipped_prog, skipped_other, tex.size(), programs.size(), pack_hits, pack_misses, encode_ms,
                  chain_textures, chain_bytes / 1e6,
-                 cache_hits, cache_misses, compile_ms);
+                 cache_hits, cache_misses, compile_ms, by_sha.size(), sh_glsl / 1048576.0);
+        }
         if (frames % 300 == 1) log_gpu_memory();
         if (frames % 300 == 1 && bud.set.on && bud.next_uid > 1)
             glog("[gfx] texture streaming: %.1f of %.0f MB resident, %.1f MB in flight; %llu reads (%llu short of the wanted size), "

@@ -3499,33 +3499,183 @@ void f_00b66520(FnvCpu& s)
 // MemoryManager_GetMainThreadMemoryProblemPassSignal (thiscall, ecx = the MemoryManager): the per-frame driver runs
 // ProcessMemoryProblem passes 0..signal whenever the signal at +0x134 is >0 - pass 5 drops the oldest buffered cell and
 // pass 6 frees unused pool pages. Nothing sets the signal in this port (allocations never fail, so the game's own
-// low-memory path never fires) and the guest BMEM pool therefore only grows. The status thread raises
-// g_fnv_mem_pressure from the kernel's view of memory (host_linux.cpp MemPressure: PSI, else MemAvailable and swap;
-// FNV_MEM_GC_MB=<n> the old fixed rss+swap rule); this hook then asks the game to run its own reclaim, at most about
-// every 100 frames while the pressure lasts.
+// low-memory path never fires) and the guest BMEM pool therefore only grows. Two triggers ask the game to run its own
+// reclaim, both wall-clock gated (the old 100-present-frame gate could not re-fire during a stall -- that is why the
+// 2026-12-13 thrash ran ~12 s before reclaim kicked in):
+//   - kernel pressure (g_fnv_mem_pressure from host_linux.cpp MemPressure: PSI, else MemAvailable and swap;
+//     FNV_MEM_GC_MB=<n> the old fixed rss+swap rule): at most every FNV_MEM_GC_SECS seconds (default 6);
+//   - soft floor (proactive retention control, 2026-12-18): with no kernel pressure, when this process's rss+swap is
+//     over FNV_MEM_SOFT_MB (default 650), at most every FNV_MEM_EVERY seconds (default 45; 0 disables) -- reclaim
+//     starts before the kernel reaches thrash-level PSI instead of after. The porch baseline (~620 MB rss+swap) stays
+//     under the floor, so healthy play reclaims nothing.
+// Why not a background GC thread on an idle core: the engine's passes are main-thread gated inside ProcessMemoryProblem
+// (decomp src/fallout/misc/appmemory.cpp -- passes 0/5/6 `if (mainThread) ... else break`, passes 2/4 take engine
+// locks), the pools are intrusive BMEM addressed by raw guest pointers with no safe points, and pool structures already
+// race (the 2026-12-16 clone MemoryPool_SortFreeBlockList corruption). A worker-thread GC would skip every pass that
+// frees memory or corrupt the lists; reclaim stays on the game's serialized path, only its scheduling changed.
 volatile bool g_fnv_mem_pressure = false;
+uint32_t g_fnv_mem_manager = 0;   // the MemoryManager (thiscall ecx), captured in f_00878110 for census GetHeapStats calls
+double fnv_host_elapsed();                    // host_linux.cpp: steady seconds since start
+void fnv_host_mem_kb(long* rss, long* swap);  // host_linux.cpp: this process's rss and swap (KB)
 void f_00878110_orig(FnvCpu& s);
 void f_00878110(FnvCpu& s)
 {
+    if (!g_fnv_mem_manager) g_fnv_mem_manager = s.ecx;   // thiscall: ecx is the MemoryManager (census heap stats)
     // Not while a loading screen exists (LoadingMenu singleton 0x011da0c0, cleared at 0x00788967): the loading-menu
     // thread (LoadingMenu::Update, guest return 0x0078d557) crashed twice right after a reclaim burst.
-    if (g_fnv_mem_pressure && !M32(0x011da0c0u))
+    if (!M32(0x011da0c0u))
     {
-        static uint64_t last_gc = ~0ull;
-        if (last_gc == ~0ull || g_present_count - last_gc > 100)
+        static const double gc_secs = getenv("FNV_MEM_GC_SECS") ? atof(getenv("FNV_MEM_GC_SECS")) : 6.0;
+        static const double every_secs = getenv("FNV_MEM_EVERY") ? atof(getenv("FNV_MEM_EVERY")) : 45.0;
+        static const long soft_mb = getenv("FNV_MEM_SOFT_MB") ? atol(getenv("FNV_MEM_SOFT_MB")) : 650;
+        const double now = fnv_host_elapsed();
+        static double last_gc = 0.0, last_check = 0.0;
+        bool fire = false;
+        char why[96] = "";
+        if (g_fnv_mem_pressure)
         {
-            last_gc = g_present_count;
+            if (now - last_gc >= gc_secs) { fire = true; snprintf(why, sizeof why, "kernel pressure"); }
+        }
+        else if (every_secs > 0 && now - last_gc >= every_secs && now - last_check >= 1.0)
+        {
+            last_check = now;
+            long rss, swap;
+            fnv_host_mem_kb(&rss, &swap);
+            const long tot = (rss + swap) >> 10;
+            if (tot > soft_mb) { fire = true; snprintf(why, sizeof why, "soft floor: rss+swap %ld MB over %ld MB", tot, soft_mb); }
+        }
+        if (fire)
+        {
+            last_gc = now;
             M32(s.ecx + 0x134) = 6;
-            static int nlog;
+            static int nlog_p, nlog_f;
+            int& nlog = g_fnv_mem_pressure ? nlog_p : nlog_f;
             if (nlog++ < 12)
             {
-                char b[112];
-                snprintf(b, sizeof b, "[mem] gc: memory pressure, signal 6 (game reclaim: drop oldest cell, free unused pool pages)\n");
+                char b[192];
+                snprintf(b, sizeof b, "[mem] gc: %s, signal 6 (game reclaim: drop oldest cell, free unused pool pages)\n", why);
                 fnv_host_log(b);
             }
         }
     }
     f_00878110_orig(s);
+}
+
+// ---- working-set reclaim driver (hook on GarbageCollector::Update 0x00868850, 2026-12-18) --------------------------
+// Update runs once per frame from Main_OnIdle (main.cpp:8248), outside any critical section. Its else-if chain
+// processes ONE queue per call and deletes multiplier*10 (refs/objects), *20 (queued refs, early stop on actors/
+// targeted) or *5 (navmesh DecRef) items; the multiplier is 2 only via WasLastCheckedMemLevelCloseToLow (0x00878360,
+// reads the MemoryLevelManager singleton, dormant on PC). A cell-drop burst therefore leaves hundreds of refs pending
+// for tens of frames -- retaining their memory AND keeping pool pages non-empty so ProcessMemoryProblem pass 6
+// (FreeUnusedPagesForAllPools) cannot decommit them. Three env-gated levers ride this hook:
+//   FNV_GC_DRAIN=k: k-1 extra Update calls per frame (fresh FnvCpu copies through f_00868850_orig -- never re-dispatch
+//     through the hook), converting deferred deletes into emptyable pool pages. Skipped while a loading screen exists.
+//   FNV_TEXPURGE_SECS=n + FNV_TEXPURGE_N=m (default m=64): every n seconds set DAT_011a95fc (MaxTexturesToPurge) to m,
+//     call BSTexturePalette::PurgeUnusedTextures (0x00a61cd0, cdecl: drops palette entries whose NiTexture refcount is
+//     2 -- CPU pixel data + GPU uploads), restore the budget. The engine's own per-frame purge only runs when
+//     IsPartiallyPurged (DAT_011f4461), which nothing in the attributed source ever sets; BeginMemoryFree raises the
+//     budget to 0x7FFFFFFF for world transitions only.
+//   FNV_MEM_CENSUS=<secs>: every that many seconds log the arena split -- pool committed bytes (allocated-page counts
+//     << 12 summed over DAT_011f67b8's pools; +0x40 block size, +0x48 page-count array, +0x4C pages, +0x50 reserve,
+//     +0x58 allocated pages), how much sits in FULLY EMPTY committed pages (count 0 -- what pass 6 can free vs what one
+//     live block pins; FreePage restores 0xFFFF on decommit so 0 is unambiguous), the purge budget/flag state and
+//     rss/swap. Read-only guest-memory walk.
+void f_00868850_orig(FnvCpu& s);
+void f_00868850(FnvCpu& s)
+{
+    static const int drain = getenv("FNV_GC_DRAIN") ? atoi(getenv("FNV_GC_DRAIN")) : 1;
+    static const double purg_secs = getenv("FNV_TEXPURGE_SECS") ? atof(getenv("FNV_TEXPURGE_SECS")) : 0.0;
+    static const uint32_t purg_n = getenv("FNV_TEXPURGE_N") ? (uint32_t)atoi(getenv("FNV_TEXPURGE_N")) : 64;
+    static const double census_secs = getenv("FNV_MEM_CENSUS") ? atof(getenv("FNV_MEM_CENSUS")) : 0.0;
+
+    const FnvCpu saved = s;
+    f_00868850_orig(s);
+
+    const bool loading = M32(0x011da0c0u) != 0;
+    if (drain > 1 && !loading)
+        for (int i = 1; i < drain; ++i) { FnvCpu c = saved; f_00868850_orig(c); }
+
+    const double now = fnv_host_elapsed();
+    static double last_purge = 0.0, last_census = 0.0;
+    if (purg_secs > 0 && !loading && now - last_purge >= purg_secs)
+    {
+        last_purge = now;
+        const uint32_t budget = M32(0x011a95fcu);
+        M32(0x011a95fcu) = purg_n;
+        fnv_guest_call(s, 0x00a61cd0u, nullptr, 0);
+        M32(0x011a95fcu) = budget;
+        static int npurg = 0;
+        ++npurg;
+        long prs, psw;
+        fnv_host_mem_kb(&prs, &psw);
+        char pb[160];
+        snprintf(pb, sizeof pb, "[mem] purge #%d: budget %u->%u, rss %ld MB swap %ld MB\n",
+                 npurg, budget, purg_n, prs >> 10, psw >> 10);
+        fnv_host_log(pb);
+    }
+    if (census_secs > 0 && now - last_census >= census_secs)
+    {
+        last_census = now;
+        uint64_t committed = 0, empty = 0, reserved = 0;
+        uint32_t top_bs = 0, top_comm = 0, top_empty = 0;
+        int npools = 0;
+        uint32_t seen[64]; int nseen = 0;
+        for (uint32_t i = 0; i < 256 && nseen < 64; ++i)
+        {
+            const uint32_t p = M32(0x011f67b8u + 4u * i);
+            if (!p || p < 0x00400000u || p >= 0xf7000000u) continue;
+            bool dup = false;
+            for (int j = 0; j < nseen; ++j) if (seen[j] == p) { dup = true; break; }
+            if (dup) continue;
+            seen[nseen++] = p;
+            const uint32_t bs = M32(p + 0x40u);
+            const uint32_t npages = M32(p + 0x4cu);
+            const uint32_t apages = M32(p + 0x58u);
+            committed += (uint64_t)apages << 12;
+            reserved += M32(p + 0x50u);
+            uint32_t epages = 0;
+            const uint32_t counts = M32(p + 0x48u);
+            if (counts >= 0x00400000u && counts < 0xf7000000u && npages && npages <= 65536)
+                for (uint32_t k = 0; k < npages; ++k)
+                    if (*(const uint16_t*)(uintptr_t)(counts + 2u * k) == 0) ++epages;
+            empty += (uint64_t)epages << 12;
+            if ((uint64_t)apages << 12 > top_comm) { top_comm = apages << 12; top_bs = bs; top_empty = epages << 12; }
+            ++npools;
+        }
+        long rss, swap;
+        fnv_host_mem_kb(&rss, &swap);
+        // Heap committed/allocated/free via MemoryManager::GetHeapStats(index, full=0, stats) 0x00aa4710 (thiscall,
+        // ecx = the manager captured in f_00878110; index 0..2 = ppHeaps: main 200 MB reserve / 85 MB commit floor,
+        // shared small 1.5 MB, context-23 64 MB / 2 MB -- the returned iMemHeapSize validates the mapping).
+        // MemoryHeapStats: pName@0, iMemHeapSize@4, iCurrentSize (committed)@8, iMemAllocated@12, iNumBlocks@16,
+        // iNumFreeBlocks@20, iFreeSize@24. The stats buffer lives in this file's .bss (the binary links at 0x20000000:
+        // guest-accessible, below 4 GB). Returns 0 when the index has no heap.
+        char heaps[192];
+        heaps[0] = 0;
+        int hn = 0;
+        if (g_fnv_mem_manager)
+        {
+            static uint32_t stats[3][16];
+            for (int h = 0; h < 3; ++h)
+            {
+                FnvCpu c = s;
+                c.ecx = g_fnv_mem_manager;
+                const uint32_t args[3] = {(uint32_t)h, 0, (uint32_t)(uintptr_t)&stats[h][0]};
+                if (!fnv_guest_call(c, 0x00aa4710u, args, 3)) continue;
+                hn += snprintf(heaps + hn, sizeof heaps - (size_t)hn, "%sh%d: reserve %.0f committed %.0f allocated %.0f free %.0f MB",
+                               h ? "; " : "", h, stats[h][1] / 1048576.0, stats[h][2] / 1048576.0,
+                               (int32_t)stats[h][3] / 1048576.0, (int32_t)stats[h][6] / 1048576.0);
+            }
+        }
+        char b[512];
+        snprintf(b, sizeof b,
+                 "[mem] census: pools %d, committed %.1f MB (%.1f MB in fully empty pages), reserve %.0f MB; top pool bs %u: "
+                 "%.1f MB committed, %.1f MB empty; purge budget %u, partially-purged %u; %s; rss %ld MB, swap %ld MB\n",
+                 npools, committed / 1048576.0, empty / 1048576.0, reserved / 1048576.0, top_bs,
+                 top_comm / 1048576.0, top_empty / 1048576.0, M32(0x011a95fcu), (unsigned)M8(0x011f4461u),
+                 heaps[0] ? heaps : "heaps n/a", rss >> 10, swap >> 10);
+        fnv_host_log(b);
+    }
 }
 
 namespace packmt { extern thread_local bool worker; extern std::atomic<uint64_t> st_unexpected; }   // FNV_PACK_MT, below

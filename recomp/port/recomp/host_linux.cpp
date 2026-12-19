@@ -266,6 +266,10 @@ uint32_t galloc(uint32_t size) { return map_aligned(size, 65536); }
 uint32_t fnv_host_low_map(uint32_t size) { return map_aligned(size, 65536); }
 void fnv_host_low_unmap(uint32_t addr, uint32_t size) { guest_release(addr, size); }
 #endif
+// external-linkage wrappers for the port hooks (fnv_hooks.cpp): elapsed() and mem_kb() live in the anonymous
+// namespace above, and clang elides their out-of-line copies when every use inside this TU is inlined
+double fnv_host_elapsed() { return elapsed(); }
+void fnv_host_mem_kb(long* rss, long* swap) { mem_kb(rss, swap); }
 namespace {
 
 HostThread* new_thread(uint32_t stack_size)
@@ -1140,6 +1144,19 @@ int main(int argc, char** argv)
                 extern volatile bool g_fnv_mem_pressure;   // fnv_hooks.cpp
                 static MemPressure mp;
                 g_fnv_mem_pressure = mp.update();
+                static const bool do_trim = getenv("FNV_MALLOC_TRIM") && *getenv("FNV_MALLOC_TRIM");
+                if (do_trim && g_fnv_mem_pressure)      // return brk-top free chunks from transient churn, at most every 30 s
+                {
+                    static double last_trim = 0.0;
+                    if (now - last_trim >= 30.0)
+                    {
+                        last_trim = now;
+                        const uint64_t b0 = (uint64_t)(uintptr_t)sbrk(0) >> 20;
+                        malloc_trim(0);
+                        logf("[mem] malloc_trim: brk %llu -> %llu MB\n", (unsigned long long)b0,
+                             (unsigned long long)((uint64_t)(uintptr_t)sbrk(0) >> 20));
+                    }
+                }
             }
             if (stage != last || tick % 20 == 0)
             {

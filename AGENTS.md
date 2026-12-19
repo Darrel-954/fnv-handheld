@@ -1274,3 +1274,39 @@ as the memory GC, which only ran on allocation failure. Findings:
 - Verified: `FNV_SKIP_DATA=1 ./build.sh --device rg35xxpro --distro rocknix` lifts and builds cleanly with the PGO
   profile. Known risk: on the H700 under Vulkan the Mali driver can fail to map GPU memory on the Strip (once it lost
   the device); `FNV_GFX_API=gles` switches back.
+
+## Sync from the development tree (2026-12-19)
+- **Vulkan suballocator: the menu-churn ratchet fix (`FNV_VK_ALLOC` bits 7+8, built-in default 384).** Each renaming
+  buffer keeps up to 3 private standby ranges (a rename claims its own matured standby and bypasses the shared hole
+  pool), and dead buffer ranges enter per-size-class reserves that creates claim first. Under continuous menu
+  open/close this keeps committed memory flat (59 MB over 15 min, zero new blocks after the loading phase) instead of
+  ratcheting toward an OOM kill (~17-24 min before); Mali driver pages plateau instead of growing 63k->143k. The
+  allocator's bottleneck was maturity latency (the GPU must finish drawing from a range before reuse), not size
+  diversity -- power-of-2 size-class rounding (bit 9, `FNV_VK_ALLOC=512`) measured worse and stays gated off.
+  Diagnostics: `[vk]` block/reserve/alloc-size stats (`FNV_VK_ATTR=1`). This also removes the memory-pressure trigger
+  of the occasional Mali device loss at the Strip under Vulkan.
+- **Memory-reclaim GC trigger reworked:** wall-clock gating replaces a 100-present-frame gate that could not re-fire
+  during stalls -- kernel pressure (`PSI`, else MemAvailable+swap): at most every `FNV_MEM_GC_SECS`=6 s; proactive soft
+  floor: when the process's rss+swap exceeds `FNV_MEM_SOFT_MB`=650 MB, at most every `FNV_MEM_EVERY`=45 s. A travel
+  route A/B: memory-neutral in end totals (retention, not scheduling, is the binding constraint), zero cost, no
+  crashes; repeated pass-5 cell drops are survivable. The engine's reclaim machinery is signal-gated and dormant on
+  PC (nothing ever sets the MemoryManager signal), so this injection is what makes it run at all.
+- **Working-set census + reclaim knobs, all env-gated and default-neutral.** `FNV_MEM_CENSUS=<s>` logs the arena split
+  every n seconds: BMEM pool committed totals and how much sits in fully-empty pages (what reclaim pass 6 can free;
+  pools are walked via `DAT_011f67b8`, member offsets +0x40/+0x48/+0x4C/+0x50/+0x58), per-heap stats via
+  `MemoryManager::GetHeapStats` (the manager pointer is captured from the signal getter hook), the texture-palette
+  purge budget/flag state, and rss/swap. A new hook on `GarbageCollector::Update` (0x00868850) drives `FNV_GC_DRAIN=k`
+  (k-1 extra drain calls per frame; the engine deletes only 10-20 queued items per frame), `FNV_TEXPURGE_SECS`/`N`
+  (periodic `BSTexturePalette::PurgeUnusedTextures` with a temporary budget write -- the engine's own per-frame purge
+  never fires because its "partially purged" flag is never set at runtime), plus gated `malloc_trim(0)` under kernel
+  pressure (`FNV_MALLOC_TRIM`) and translated-shader-cache size logging in both renderers. Measured on device over a
+  full travel route: pools stay flat at 67-77 MB with zero fully-empty pages, the main heap plateaus at 144 MB
+  committed / ~90-100 live (interior fragmentation is never decommitted), so no large reclaimable term exists and all
+  three knobs measure neutral -- kept for future sessions, defaults off.
+- **Launcher: command ring 32 -> 16 MB** (`FNV_RING_MB`, in `scripts/device/play.sh`): the ring is zero-filled at
+  startup so all of it is resident; ~15-16 MB less rss+swap, validated with no cost (two interleaved porch pairs, a
+  full travel route, and a Strip A/B with identical fps).
+- Test harness: `FNV_WALK=<max>` auto-walks while the stick sits at its rest point (manual steering still works);
+  input-script steps gained a hold-key form (`ms:H<hex>`).
+- Verified: `FNV_SKIP_DATA=1 ./build.sh --device rg35xxpro --distro rocknix` lifts and builds cleanly with the PGO
+  profile.

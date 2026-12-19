@@ -27,6 +27,10 @@ chmod +x ./fnv_a64gfx 2>/dev/null   # in case the copy (network share, exFAT) dr
 LP=$T_GLIBC
 [ "$FNV_GFX_API" = vulkan ] && [ -n "$T_VK_LIBPATH" ] && LP=${LP:+$LP:}$T_VK_LIBPATH
 [ -n "$LP" ] && LP=$LP${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH} || LP=${LD_LIBRARY_PATH:-}
+# Command ring 32 -> 16 MB: the ring is zero-filled at startup, so all of it is resident; 16 MB saves ~15-16 MB of
+# rss+swap with no measured cost (porch pairs, a full travel route, and a Strip A/B -- fps identical, 2026-12-18).
+# FNV_RING_MB=32 reverts.
+export FNV_RING_MB=${FNV_RING_MB:-16}
 LD_LIBRARY_PATH=$LP ./fnv_a64gfx --exe "$D/FalloutNV.exe" --docs "$D/docs" --log "$D/play.log" >"$D/play.out" 2>&1
 [ -n "$T_FRONTEND_START" ] && eval "$T_FRONTEND_START" 2>/dev/null
 exit 0
