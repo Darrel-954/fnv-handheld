@@ -40,7 +40,8 @@ export FNV_RING_MB=${FNV_RING_MB:-16}
 # exec'd directly: go through the bundled loader (its RUNPATH still resolves libc from glibc/). The bundled and
 # /opt runtimes are the same 2.42, so using the bundle everywhere keeps one source of truth.
 if [ -x ./glibc/lib/ld-linux-aarch64.so.1 ]; then
-  LD_LIBRARY_PATH=$LP exec ./glibc/lib/ld-linux-aarch64.so.1 ./fnv_a64gfx --exe "$D/FalloutNV.exe" --docs "$D/docs" --log "$D/play.log" >"$D/play.out" 2>&1
+  # no exec here: the frontend restart below must survive the game exiting (or crashing)
+  LD_LIBRARY_PATH=$LP ./glibc/lib/ld-linux-aarch64.so.1 ./fnv_a64gfx --exe "$D/FalloutNV.exe" --docs "$D/docs" --log "$D/play.log" >"$D/play.out" 2>&1
 fi
 LD_LIBRARY_PATH=$LP ./fnv_a64gfx --exe "$D/FalloutNV.exe" --docs "$D/docs" --log "$D/play.log" >"$D/play.out" 2>&1
 [ -n "$T_FRONTEND_START" ] && eval "$T_FRONTEND_START" 2>/dev/null
