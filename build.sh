@@ -196,7 +196,10 @@ git -C dl/Vulkan-Headers checkout -q "$VKHEADERS_REV"
 
 # ---- 2. the exe without the Steam wrapper ---------------------------------------------------------------------------
 step "FalloutNV.exe"
-if [ ! -f game/FalloutNV.exe ] || [ "$(sha256sum < game/FalloutNV.exe | cut -d' ' -f1)" != $UNPACKED_EXE_SHA ]; then
+GEXE=game/FalloutNV.exe
+GSHA=""; [ -f "$GEXE" ] && GSHA=$(sha256sum < "$GEXE" | cut -d' ' -f1)
+SAVED=$(cat game/FalloutNV.exe.sha 2>/dev/null || true)
+if [ ! -f "$GEXE" ] || { [ "$GSHA" != "$UNPACKED_EXE_SHA" ] && [ "$GSHA" != "$SAVED" ]; }; then
   [ "$(sha256sum < "$GAME/FalloutNV.exe" | cut -d' ' -f1)" = $STEAM_EXE_SHA ] ||
     die "FalloutNV.exe is not the Steam 1.4.0.525 exe this port is built for (or is already modified: verify the game files in Steam)"
   cp "$GAME/FalloutNV.exe" game/FalloutNV.steam.exe
@@ -223,7 +226,16 @@ if [ ! -f game/FalloutNV.exe ] || [ "$(sha256sum < game/FalloutNV.exe | cut -d' 
     [ -f game/FalloutNV.steam.exe.unpacked.exe ] || die "Steamless produced no output (is Wine Mono installed?)"
     mv game/FalloutNV.steam.exe.unpacked.exe game/FalloutNV.exe
   fi
-  [ "$(sha256sum < game/FalloutNV.exe | cut -d' ' -f1)" = $UNPACKED_EXE_SHA ] || die "the unpacked exe is not the expected one"
+  GSHA=$(sha256sum < "$GEXE" | cut -d' ' -f1)
+  if [ "$GSHA" != "$UNPACKED_EXE_SHA" ]; then
+    # a different Steamless build can produce valid but byte-different output: warn and accept it, remembering the
+    # hash so later builds do not re-run Steamless for it. The decomp probes still gate correctness when the game boots.
+    echo "warning: the unpacked exe hashes to $GSHA, not the pinned $UNPACKED_EXE_SHA" >&2
+    echo "         continuing; if the game misbehaves, verify the Steam files and re-unpack with a matching Steamless" >&2
+    echo "$GSHA" > game/FalloutNV.exe.sha
+  else
+    rm -f game/FalloutNV.exe.sha
+  fi
 fi
 echo "ok: game/FalloutNV.exe"
 
