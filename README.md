@@ -8,7 +8,7 @@ recompilation**: your copy of `FalloutNV.exe` is translated to C++ on your PC an
 Direct3D 9, DirectSound and the rest are replaced by a small platform layer (SDL2, OpenGL ES 3 or Vulkan, the system's
 audio). It uses no emulator and no Wine on the device.
 
-**This repository contains no part of the game.** You need your own Steam copy of Fallout: New Vegas. A script turns it
+**This repository contains no part of the game.** You need your own copy of Fallout: New Vegas (Steam or GOG). A script turns it
 into a folder you copy to the SD card. Everything it generates stays on your machine.
 
 | | |
@@ -46,8 +46,9 @@ RAM. The recompiled binary is a translation of Bethesda's code, so it cannot be 
 
 - An x86-64 PC with **Linux**, or **Windows 10/11 with WSL** (all Windows steps are in [WINDOWS.md](WINDOWS.md)).
 - **16 GB RAM** recommended (8 GB works, slower: the script runs one compile job per ~1.5 GB). ~25 GB free disk.
-- Fallout: New Vegas from **Steam**, installed and unmodified (version 1.4.0.525, the only Steam version). The script
-  checks the exe's hash before doing anything. All DLC you own are included automatically.
+- Fallout: New Vegas from **Steam** or **GOG**, installed and unmodified (version 1.4.0.525). The script
+  checks the exe's hash before doing anything. Steam copies are unpacked with Steamless; the GOG exe ships
+  already unpacked and is used directly. All DLC you own are included automatically.
 - Linux packages:
   - Arch: `clang lld llvm python git curl unzip xz wine zlib`
   - Debian/Ubuntu: `clang lld llvm python3 python3-venv git curl unzip xz-utils wine zlib1g-dev`
@@ -84,8 +85,8 @@ building for another device or distribution later only rebuilds the binary and r
 The steps:
 
 1. Downloads the tools listed above.
-2. Copies `FalloutNV.exe` into `game/` and removes the Steam DRM wrapper from the copy with Steamless. Your Steam
-   install is only read, never modified.
+2. Copies `FalloutNV.exe` into `game/` and removes the Steam DRM wrapper from the copy with Steamless (the GOG exe
+   needs no unpacking). Your game install is only read, never modified.
 3. Recompiles the exe to C++ (`recomp/out/`) and compiles it for the handheld's ARM CPU.
 4. Converts every texture to ETC2, a format the handheld's GPU reads natively, with all its mipmap levels up to
    1024 px (`work/textures2.etc2pack`, about 4.2 GB). The game then **streams textures**: each one starts at a small
@@ -236,7 +237,7 @@ Quit from the game menu, or hold the guide/menu button for 2 seconds. EmulationS
 
 | Problem | What to do |
 | --- | --- |
-| `FalloutNV.exe is not the Steam 1.4.0.525 exe` | Verify the game files in Steam. A patched exe (4GB patcher, mod tools) is not supported. |
+| `WARNING: FalloutNV.exe hashes to ...` | The exe is not the pinned Steam/GOG 1.4.0.525 build. The build continues anyway (Steamless is tried, then the exe is used as-is), but a patched exe (4GB patcher, mod tools) may not work. Verify the game files in Steam/GOG. |
 | Steamless produced no output | Wine Mono is missing. Run `WINEPREFIX=$PWD/wineprefix wine uninstaller` once and install Mono, or install your distro's `wine-mono`. |
 | Compiler killed / out of memory | `FNV_JOBS=2 ./build.sh` |
 | Windows problems | See [WINDOWS.md](WINDOWS.md), "Troubleshooting". |
