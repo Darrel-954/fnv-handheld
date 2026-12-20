@@ -25,6 +25,8 @@
 00c1ae40   # NiParticleSystem::UpdateSystem: FNV_PART_CULL skips off-screen emitters (interior ambient particles)
 0086f640   # TESMain_OnIdle_UpdateAudio: FNV_AUDIO_THROTTLE=n updates audio every n-th frame
 006c3640   # NavMeshObstacleManager::Update: FNV_OBS_THROTTLE=n runs every n-th frame (AI-thread-1 post-render critical path)
+006c2650   # NavMeshObstacleManager::UpdateObstacleBounds: FNV_OBS_DIAG times the AABB recompute
+00c8d390   # bhkRigidBody_GetAabbLocal: FNV_OBS_DIAG times the Havok local-AABB part
 00c3a5e0   # BSMultiBoundNode::UpdateUpwardPass: FNV_UPWARD_SKIP skips unchanged-bound nodes without a provider
 00c47250   # BSMultiBoundNode::UpdateWorldBound: FNV_MB_DEDUP suppresses the redundant second merge in one upward pass
 007134d0   # InterfaceManager::DrawInterface_Screen: marks the per-frame UI window for FNV_UI_NATIVE routing
@@ -37,7 +39,7 @@
 00b4ea20   # BSFadeNode::UpdateSelectedDownwardPass: FNV_ANIM_THROTTLE caps off-screen/far cell animated objects at 10 Hz
 005bf9a0   # BSFogProperty::SetDistance: FNV_DD_FOG pulls the fog in before the Strip Low draw-distance cull
 00c4f1d0   # BSCullingProcess::AppendVirtual: FNV_PRECOMB_STATS visible geometry collection
-0043f8d0   # NiMatrix3::operator*(NiMatrix3): FNV_FASTMATH native (default on)
+0043f8d0   # NiMatrix3::operator*(NiMatrix3): FNV_FASTMATH native (default off)
 004b4500   # NiMatrix3::operator*(NiPoint3): FNV_FASTMATH native
 00439e90   # NiPoint3::operator+: FNV_FASTMATH native
 00439ef0   # NiPoint3::operator-: FNV_FASTMATH native
@@ -84,3 +86,8 @@
 0069d370   # NavMeshGrid::GetTriangleData: FNV_MOVE_TRACE grid lookup near the Strip gate (passthrough)
 00b66520   # ApplyRenderMode (draw submission): FNV_SUBMIT_AUDIT write audit (passthrough)
 00868850   # GarbageCollector::Update: FNV_GC_DRAIN extra drains, FNV_TEXPURGE palette purge, FNV_MEM_CENSUS arena census (working-set reclaim driver)
+00aa9a70   # AbstractHeap::RebuildFreeLists: FNV_HEAP_DECOMMIT_SECS decommit interior free blocks >= 64 KiB
+0065b410   # BSFaceGenModel::ApplyCoordinateTexturingToMesh: FNV_FACE_STATS timing (per-NPC tint generation)
+00655fa0   # BSFaceGenManager::PrepareHeadForShaders: FNV_FACE_STATS timing (head appearance setup)
+00652040   # BSFaceGenManager::LoadEGTData: FNV_FACE_STATS timing (EGT basis load/touch)
+0064ceb0   # BSFaceGenImage::GetCompressedImage: FNV_FACE_STATS timing (tint texture compression)

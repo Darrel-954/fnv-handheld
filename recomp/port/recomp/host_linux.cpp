@@ -1154,7 +1154,7 @@ int main(int argc, char** argv)
                 extern volatile bool g_fnv_mem_pressure;   // fnv_hooks.cpp
                 static MemPressure mp;
                 g_fnv_mem_pressure = mp.update();
-                static const bool do_trim = getenv("FNV_MALLOC_TRIM") && *getenv("FNV_MALLOC_TRIM");
+                static const bool do_trim = [] { const char* v = getenv("FNV_MALLOC_TRIM"); return v && atoi(v); }();  // FNV_MALLOC_TRIM=0 disables
                 if (do_trim && g_fnv_mem_pressure)      // return brk-top free chunks from transient churn, at most every 30 s
                 {
                     static double last_trim = 0.0;
@@ -1188,6 +1188,14 @@ int main(int argc, char** argv)
                      (long long)(g_pal_mem[PAL_MEM_HEAP] >> 20), (long long)(g_pal_mem[PAL_MEM_TEX] >> 20),
                      (long long)(g_pal_mem[PAL_MEM_BUF] >> 20), (long long)(g_pal_mem[PAL_MEM_VORBIS] >> 20),
                      (long long)g_pal_mem[PAL_MEM_VORBIS_N], (long long)(g_pal_mem[PAL_MEM_SOUND] >> 20));
+                static const bool malloc_stats = [] { const char* v = getenv("FNV_MALLOC_STATS"); return v && atoi(v); }();
+                if (malloc_stats)  // glibc main-arena attribution: used vs free vs top chunk vs mmap'd (libmali/SDL)
+                {
+                    struct mallinfo2 mi = mallinfo2();
+                    logf("[mem] malloc arena %.1f MB, used %.1f, free %.1f, keepcost %.1f, mmap %.1f MB (%zu regions)\n",
+                         (double)mi.arena / 1048576.0, (double)mi.uordblks / 1048576.0, (double)mi.fordblks / 1048576.0,
+                         (double)mi.keepcost / 1048576.0, (double)mi.hblkhd / 1048576.0, mi.hblks);
+                }
 #else
                 logf("[boot] stage: %s, rss %ld MB, swap %ld MB, %.2f fps, %.0f draws %.0f prims per frame\n",
                      stage < 5 ? names[stage] : "?", rss >> 10, swap >> 10, last_t ? nf / (now - last_t) : 0.0,

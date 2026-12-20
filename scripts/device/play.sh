@@ -36,6 +36,10 @@ fi
 # rss+swap with no measured cost (porch pairs, a full travel route, and a Strip A/B -- fps identical, 2026-12-18).
 # FNV_RING_MB=32 reverts.
 export FNV_RING_MB=${FNV_RING_MB:-16}
+# measured wins (device A/Bs): native math leaves +2.6-2.9% pinned pairs; parallel culling 3 threads;
+# NavMeshObstacleManager shape-AABB cache (+11% in obstacle-heavy views, no-op elsewhere); malloc_trim under
+# pressure. Set any to 0 to turn it off.
+export FNV_FASTMATH=${FNV_FASTMATH:-1} FNV_PCULL=${FNV_PCULL:-3} FNV_OBS_AABB_CACHE=${FNV_OBS_AABB_CACHE:-1} FNV_MALLOC_TRIM=${FNV_MALLOC_TRIM:-1}
 # the kernel does not expand $ORIGIN in PT_INTERP, so on distros without /opt/glibc-2.42 the binary cannot be
 # exec'd directly: go through the bundled loader (its RUNPATH still resolves libc from glibc/). The bundled and
 # /opt runtimes are the same 2.42, so using the bundle everywhere keeps one source of truth.

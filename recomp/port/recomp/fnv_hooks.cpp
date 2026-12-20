@@ -127,6 +127,122 @@ void f_00448cc0(FnvCpu& s)
     }
 }
 
+// ---- FaceGen tint generation timing (FNV_FACE_STATS) ----------------------------------------------------------------
+// ApplyCoordinateTexturingToMesh (0x0065b410, thiscall, ret 12) blends the EGT basis images into a full
+// per-NPC texture on the CPU; PrepareHeadForShaders (0x00655fa0, __cdecl, ret 8) is its head-appearance caller;
+// LoadEGTData (0x00652040, __cdecl, ret 4) loads/touches the basis data; GetCompressedImage (0x0064ceb0,
+// thiscall, ret 16) compresses the blended result. All four are passthrough timing hooks: calls, total/max
+// time, result, and a caller histogram, reported every 25 calls (FaceGen calls are rare). The first 40 calls
+// of ApplyCoordinateTexturingToMesh also log individually.
+namespace facestats {
+struct Stats {
+    uint64_t calls = 0, ns = 0, max_ns = 0, ok = 0;
+    uint32_t caller[8] = {};
+    uint64_t caller_n[8] = {};
+};
+inline void note(Stats& st, uint32_t retaddr, uint64_t took, uint32_t result)
+{
+    __atomic_add_fetch(&st.calls, 1, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&st.ns, took, __ATOMIC_RELAXED);
+    uint64_t m = __atomic_load_n(&st.max_ns, __ATOMIC_RELAXED);
+    while (took > m && !__atomic_compare_exchange_n(&st.max_ns, &m, took, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
+    if (result) __atomic_add_fetch(&st.ok, 1, __ATOMIC_RELAXED);
+    for (int i = 0; i < 8; ++i)
+        if (__atomic_load_n(&st.caller[i], __ATOMIC_RELAXED) == retaddr) { __atomic_add_fetch(&st.caller_n[i], 1, __ATOMIC_RELAXED); break; }
+    else if (!__atomic_load_n(&st.caller[i], __ATOMIC_RELAXED)) {
+        uint32_t exp = 0;
+        if (__atomic_compare_exchange_n(&st.caller[i], &exp, retaddr, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+    { __atomic_add_fetch(&st.caller_n[i], 1, __ATOMIC_RELAXED); break; }
+}
+} // note
+inline void report(const char* name, Stats& st)
+{
+    uint64_t c = __atomic_load_n(&st.calls, __ATOMIC_RELAXED);
+    char b[512];
+    int n = snprintf(b, sizeof b, "[face] %s: %llu calls, %.1f us/call, max %.1f us, ok %llu\n", name,
+                     (unsigned long long)c, c ? __atomic_load_n(&st.ns, __ATOMIC_RELAXED) / 1000.0 / c : 0.0,
+                     __atomic_load_n(&st.max_ns, __ATOMIC_RELAXED) / 1000.0, (unsigned long long)__atomic_load_n(&st.ok, __ATOMIC_RELAXED));
+    for (int i = 0; i < 8 && __atomic_load_n(&st.caller[i], __ATOMIC_RELAXED); ++i)
+        n += snprintf(b + n, sizeof b - n, "  caller %08x x%llu\n", __atomic_load_n(&st.caller[i], __ATOMIC_RELAXED),
+                      (unsigned long long)__atomic_load_n(&st.caller_n[i], __ATOMIC_RELAXED));
+    fnv_host_log(b);
+}
+} // namespace facestats
+
+void f_0065b410_orig(FnvCpu& s);
+void f_0065b410(FnvCpu& s)
+{
+    static const bool stats = getenv("FNV_FACE_STATS") != nullptr;
+    if (!stats) return f_0065b410_orig(s);
+    static facestats::Stats st;
+    uint32_t ret = M32(s.esp), model = s.ecx, force = M32(s.esp + 12);
+    auto t0 = std::chrono::steady_clock::now();
+    f_0065b410_orig(s);
+    uint64_t took = (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
+    facestats::note(st, ret, took, s.eax & 0xffu);
+    if (__atomic_load_n(&st.calls, __ATOMIC_RELAXED) <= 40)
+    {
+        char b[160];
+        snprintf(b, sizeof b, "[face] ApplyCoordinateTexturingToMesh model %08x force %u from %08x: %.1f us, ok %d\n",
+                 model, force, ret, took / 1000.0, (s.eax & 0xff) != 0);
+        fnv_host_log(b);
+    }
+    if (__atomic_load_n(&st.calls, __ATOMIC_RELAXED) % 25 == 0) facestats::report("ApplyCoordinateTexturingToMesh", st);
+}
+
+void f_00655fa0_orig(FnvCpu& s);
+void f_00655fa0(FnvCpu& s)
+{
+    static const bool stats = getenv("FNV_FACE_STATS") != nullptr;
+    if (!stats) return f_00655fa0_orig(s);
+    static facestats::Stats st;
+    uint32_t ret = M32(s.esp);
+    auto t0 = std::chrono::steady_clock::now();
+    f_00655fa0_orig(s);
+    facestats::note(st, ret, (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count(), 1);
+    if (__atomic_load_n(&st.calls, __ATOMIC_RELAXED) % 25 == 0) facestats::report("PrepareHeadForShaders", st);
+}
+
+void f_00652040_orig(FnvCpu& s);
+void f_00652040(FnvCpu& s)
+{
+    static const bool stats = getenv("FNV_FACE_STATS") != nullptr;
+    if (!stats) return f_00652040_orig(s);
+    static facestats::Stats st;
+    uint32_t ret = M32(s.esp);
+    auto t0 = std::chrono::steady_clock::now();
+    f_00652040_orig(s);
+    uint64_t took = (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
+    facestats::note(st, ret, took, s.eax & 0xffu);
+    if (__atomic_load_n(&st.calls, __ATOMIC_RELAXED) <= 40)
+    {
+        char b[120];
+        snprintf(b, sizeof b, "[face] LoadEGTData model %u from %08x: %.1f us, ok %d\n", M32(s.esp + 4), ret, took / 1000.0, (s.eax & 0xff) != 0);
+        fnv_host_log(b);
+    }
+    if (__atomic_load_n(&st.calls, __ATOMIC_RELAXED) % 25 == 0) facestats::report("LoadEGTData", st);
+}
+
+void f_0064ceb0_orig(FnvCpu& s);
+void f_0064ceb0(FnvCpu& s)
+{
+    static const bool stats = getenv("FNV_FACE_STATS") != nullptr;
+    if (!stats) return f_0064ceb0_orig(s);
+    static facestats::Stats st;
+    uint32_t ret = M32(s.esp);
+    auto t0 = std::chrono::steady_clock::now();
+    f_0064ceb0_orig(s);
+    uint64_t took = (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
+    facestats::note(st, ret, took, s.eax != 0);
+    if (__atomic_load_n(&st.calls, __ATOMIC_RELAXED) <= 40)
+    {
+        char b[120];
+        snprintf(b, sizeof b, "[face] GetCompressedImage tex %08x from %08x: %.1f us, result %08x\n", s.ecx, ret, took / 1000.0, s.eax);
+        fnv_host_log(b);
+    }
+    if (__atomic_load_n(&st.calls, __ATOMIC_RELAXED) % 25 == 0) facestats::report("GetCompressedImage", st);
+}
+
 // ---- FORenderedMenu::SetScreenTexture (0x007fae70) ------------------------------------------------------------------
 // thiscall (menu), [esp+4] the NiTexture (0: the default screen.dds). Diagnosis of the blank Pip-Boy screen: which
 // callers run and with what (FNV_HOOK_LOG; the first 40 calls).
@@ -243,7 +359,8 @@ int strip_level()
 bool in_strip()
 {
     const uint32_t tes = M32(0x011dea10u), w = tes ? M32(tes + 0x88) : 0u;   // current worldspace (see the LOD-water hook)
-    return w && M32(w + 0xc) == 0x0013b308u;
+    // exterior only: interior cells belong to the Strip worldspace too, but TES+0x34 (pInteriorCell) is set inside
+    return w && M32(w + 0xc) == 0x0013b308u && !M32(tes + 0x34);
 }
 float effective()
 {
@@ -252,6 +369,10 @@ float effective()
     if (env >= 0.f) return env;
     return strip_level() == 0 ? kStripUnits : dist();
 }
+// Radius-tiered clutter cull (NVForever-NewVitas SMALL_DISTANCE): small objects (bound radius < 150) are drawn
+// only within FNV_SMALL_DIST units, medium ones (< 500) within 1.8x; big objects/terrain/LOD unaffected.
+// Their measurement: worst Goodsprings view 461k -> 307k triangles, 0.11% of pixels changed. Default off.
+float small_dist() { static const float v = getenv("FNV_SMALL_DIST") ? (float)atof(getenv("FNV_SMALL_DIST")) : 3500.f; return v; }  // default on: H700 A/B porch +17%, firetest +3% (2026-12-20)
 float dd_cur = 0.f;                                          // the distance in force this frame (set by the culling hook)
 uint32_t proc = 0, root = 0, last = ~0u, tested = 0, culled = 0, frames = 0;
 float cx = 0, cy = 0, cz = 0;
@@ -2123,7 +2244,7 @@ void f_00c4f070(FnvCpu& s)
     bool main = false, dmain = false;
     float dd = drawdist::effective();
     drawdist::dd_cur = dd;
-    if (dd > 0.f)
+    if (dd > 0.f || drawdist::small_dist() > 0.f)
     {
         uint32_t camera = M32(s.esp + 4), sg = M32(0x011deb7cu), mcam = sg ? M32(sg + 0xac) : 0;
         uint32_t frame = g_present_count;
@@ -2463,8 +2584,11 @@ void parcul::cull_body(FnvCpu& s)
             const bool own = s.ecx == drawdist::proc;   // log counters on the game thread only (parallel culling)
             if (own) ++drawdist::tested;
             // unmaintained bounds sit at the origin with radius ~1 (see occluded()): never culled
+            const float d = sqrtf(x * x + y * y + z * z) - r;
+            const float sd = drawdist::small_dist();
+            const float tier = sd > 0.f ? (r < 150.f ? sd : (r < 500.f ? sd * 1.8f : 0.f)) : 0.f;
             if (r > 1.5f && !(occ::F(b) == 0.f && occ::F(b + 4) == 0.f && occ::F(b + 8) == 0.f) &&
-                sqrtf(x * x + y * y + z * z) - r > drawdist::dd_cur)
+                ((drawdist::dd_cur > 0.f && d > drawdist::dd_cur) || (tier > 0.f && d > tier)))
             {
                 if (own) ++drawdist::culled;
                 s.esp += 8;                               // ret 4
@@ -2702,6 +2826,128 @@ void f_006c3640(FnvCpu& s)   // NavMeshObstacleManager::Update (thiscall): FNV_O
     // +0x18 = update-all flag set by cell attach (navmesh rebuild): those frames always run.
     if (th > 1 && (M8(s.ecx + 0x18u) & 1) == 0 && (n++ % (unsigned)th)) return;
     f_006c3640_orig(s);
+}
+
+// ---- NavMeshObstacleManager AABB recompute diagnosis (FNV_OBS_DIAG) ----------------------------------------------
+// UpdateObstacleBounds (0x006c2650, cdecl, arg = Obstacle*) rebuilds an obstacle's position, rotation and
+// local/world bounds from its collision body's Havok transform + local AABB. The sky profile put ~45% of the
+// AI linear thread in this manager, ~11% in hkPackedNiTriStripsShape_getAabb. This prototype times the whole
+// function and bhkRigidBody_GetAabbLocal (0x00c8d390, thiscall) separately: only if the pure-math tail (axis
+// selection, corner transforms, min/max) is a real share of the time is a native replacement worth building.
+namespace obsdiag {
+uint64_t ub_calls, ub_ns, ub_max;
+uint64_t ga_calls, ga_ns, ga_max;
+uint32_t last_frame;
+void report()
+{
+    uint32_t f = g_present_count;
+    if (f - last_frame < 300) return;
+    char b[256];
+    int n = snprintf(b, sizeof b, "[obs] %u frames: UpdateObstacleBounds %llu calls %.1f us/call max %.1f us; "
+                                  "bhkRigidBody_GetAabbLocal %llu calls %.1f us/call max %.1f us\n",
+                     f - last_frame, (unsigned long long)ub_calls, ub_calls ? ub_ns / 1000.0 / ub_calls : 0.0,
+                     ub_max / 1000.0, (unsigned long long)ga_calls, ga_calls ? ga_ns / 1000.0 / ga_calls : 0.0,
+                     ga_max / 1000.0);
+    fnv_host_log(b);
+    ub_calls = ub_ns = ub_max = ga_calls = ga_ns = ga_max = 0;
+    last_frame = f;
+}
+} // namespace obsdiag
+
+void f_006c2650_orig(FnvCpu& s);
+void f_006c2650(FnvCpu& s)
+{
+    static const bool diag = getenv("FNV_OBS_DIAG") != nullptr;
+    if (!diag) return f_006c2650_orig(s);
+    auto t0 = std::chrono::steady_clock::now();
+    f_006c2650_orig(s);
+    uint64_t took = (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
+    __atomic_add_fetch(&obsdiag::ub_calls, 1, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&obsdiag::ub_ns, took, __ATOMIC_RELAXED);
+    uint64_t m = __atomic_load_n(&obsdiag::ub_max, __ATOMIC_RELAXED);
+    while (took > m && !__atomic_compare_exchange_n(&obsdiag::ub_max, &m, took, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
+    obsdiag::report();
+}
+
+// ---- Shape-keyed local-AABB cache (FNV_OBS_AABB_CACHE) -----------------------------------------------------------
+// bhkRigidBody_GetAabbLocal (0x00c8d390) calls the collision shape's virtual getAabb with a constant global
+// identity transform (0x01268370) and a fixed epsilon, so the result depends only on the shape, never on the
+// body's pose. The shape pointer is [[this+8] + 0x10]. Caching by it is exact while shapes are immutable.
+// FNV_OBS_AABB_CACHE=check: run the original and compare against the cache (shadow validation, logs mismatches).
+// =1: serve from the cache without calling the original. Unset/0: passthrough.
+namespace obsaabb {
+struct Entry { uint32_t key; uint8_t aabb[32]; };
+Entry table[4096];
+std::mutex mu;
+uint64_t hits, misses, mismatches, checks;
+const Entry* find(uint32_t key)
+{
+    for (uint32_t i = 0; i < 4096; ++i) {
+        const Entry& e = table[(key * 2654435761u >> 20) + i & 4095];
+        if (!e.key) return nullptr;
+        if (e.key == key) return &e;
+    }
+    return nullptr;
+}
+void store(uint32_t key, const uint8_t* aabb)
+{
+    for (uint32_t i = 0; i < 4096; ++i) {
+        Entry& e = table[(key * 2654435761u >> 20) + i & 4095];
+        if (!e.key || e.key == key) { e.key = key; memcpy(e.aabb, aabb, 32); return; }
+    }
+}
+} // namespace obsaabb
+
+void f_00c8d390_orig(FnvCpu& s);
+void f_00c8d390(FnvCpu& s)
+{
+    static const char* mode = getenv("FNV_OBS_AABB_CACHE");
+    static const bool diag = getenv("FNV_OBS_DIAG") != nullptr;
+    if (!s.ecx) return f_00c8d390_orig(s);   // some callers pass this == 0; the original takes its empty path
+    // Cache only for UpdateObstacleBounds (return address 0x006c26ee): other callers (stream loading, body
+    // building) run while shapes are being created/destroyed, so a shape pointer can be recycled.
+    if (M32(s.esp) != 0x006c26eeu) return f_00c8d390_orig(s);
+    uint32_t inner = M32(s.ecx + 8);
+    uint32_t shape = inner ? M32(inner + 0x10) : 0;
+    uint32_t outp = M32(s.esp + 4);   // capture before _orig moves s.esp
+    auto t0 = std::chrono::steady_clock::now();
+    if (shape && mode && strcmp(mode, "check") == 0) {
+        const obsaabb::Entry* e;
+        { std::lock_guard<std::mutex> lk(obsaabb::mu); e = obsaabb::find(shape); }
+        f_00c8d390_orig(s);
+        if (e) {
+            ++obsaabb::checks;
+            if (memcmp(e->aabb, (const void*)outp, 32) != 0) {
+                ++obsaabb::mismatches;
+                char b[160];
+                snprintf(b, sizeof b, "[obs] AABB cache MISMATCH shape %08x (checks %llu mismatches %llu)\n",
+                         shape, (unsigned long long)obsaabb::checks, (unsigned long long)obsaabb::mismatches);
+                fnv_host_log(b);
+            }
+        } else {
+            std::lock_guard<std::mutex> lk(obsaabb::mu); obsaabb::store(shape, (const uint8_t*)outp);
+        }
+    } else if (shape && mode && strcmp(mode, "1") == 0) {
+        const obsaabb::Entry* e;
+        { std::lock_guard<std::mutex> lk(obsaabb::mu); e = obsaabb::find(shape); }
+        if (e) {
+            ++obsaabb::hits;
+            memcpy((void*)outp, e->aabb, 32);
+        } else {
+            ++obsaabb::misses;
+            f_00c8d390_orig(s);
+            std::lock_guard<std::mutex> lk(obsaabb::mu); obsaabb::store(shape, (const uint8_t*)outp);
+        }
+    } else {
+        f_00c8d390_orig(s);
+    }
+    if (diag) {
+        uint64_t took = (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
+        __atomic_add_fetch(&obsdiag::ga_calls, 1, __ATOMIC_RELAXED);
+        __atomic_add_fetch(&obsdiag::ga_ns, took, __ATOMIC_RELAXED);
+        uint64_t m = __atomic_load_n(&obsdiag::ga_max, __ATOMIC_RELAXED);
+        while (took > m && !__atomic_compare_exchange_n(&obsdiag::ga_max, &m, took, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
+    }
 }
 
 // ---- scenegraph upward/downward-pass skips ------------------------------------------------------------------------
@@ -3706,13 +3952,60 @@ void f_00868850(FnvCpu& s)
                                (int32_t)stats[h][3] / 1048576.0, (int32_t)stats[h][6] / 1048576.0);
             }
         }
-        char b[512];
+        // Interior-decommit diagnostic (read-only): walk each heap's block chain and total the bytes
+        // MemoryHeap::DecommitPages (0x00aa7d60) could return -- free, not-yet-decommitted blocks >= one 64 KiB
+        // page, aligned down to whole pages. Heap offsets: iPageSize +0x10, iCurrentSize +0x1c, pMemHeap +0x30,
+        // iNumBlocks +0x34, pBlockHead +0x38; block: flags +0, next +4, payload at +8. Chain is walked without
+        // the heap lock (census runs on the main thread); every step is bounds-checked and a bad chain is skipped.
+        char decomm[160];
+        decomm[0] = 0;
+        if (g_fnv_mem_manager)
+        {
+            int dn = 0;
+            for (int h = 0; h < 3; ++h)
+            {
+                if (h == 1) continue;  // ppHeaps[1] is the FUN_00aa7400 heap, not an AbstractHeap
+                FnvCpu c = s;
+                c.ecx = g_fnv_mem_manager;
+                const uint32_t idx = (uint32_t)h;
+                const uint32_t heap = fnv_guest_call(c, 0x00aa46a0u, &idx, 1);  // MemoryManager::GetEntryAt
+                if (!heap || heap < 0x00400000u || heap >= 0xf7000000u) continue;
+                const uint32_t page = M32(heap + 0x10u), mem = M32(heap + 0x30u), cur = M32(heap + 0x1cu);
+                uint32_t blk = M32(heap + 0x38u);
+                if (!page || !mem || !cur || blk < mem || blk >= mem + cur) continue;
+                uint64_t dec = 0, freeb = 0;
+                int nblk = 0;
+                bool ok = true;
+                const uint32_t end = mem + M32(heap + 0x24u);  // iMemAllocated: GetNext() == end terminates the chain
+                while (blk && blk != end)
+                {
+                    if (++nblk > 1000000 || blk < mem || blk >= mem + cur) { ok = false; break; }
+                    const uint32_t flags = M32(blk + 4u), size = flags & 0xfffffffu;  // size|flags at +4, payload at +8
+                    if (size < 8u || size > cur) { ok = false; break; }
+                    if ((flags & 0x40000000u) && !(flags & 0x20000000u))
+                    {
+                        freeb += size;
+                        if (size >= page)
+                        {
+                            const uint32_t aligned = (blk + 8u + page - 1u) & ~(page - 1u);
+                            const uint32_t rem = (size - (aligned - (blk + 8u))) & ~(page - 1u);
+                            if (rem >= page) dec += rem;
+                        }
+                    }
+                    blk += size + 8u;  // header is 4 bytes (flags); GetNext() = block + size + 8
+                }
+                if (!ok) continue;
+                dn += snprintf(decomm + dn, sizeof decomm - (size_t)dn, "%sh%d: decommittable %.1f MB of %.1f MB free",
+                               h ? "; " : "", h, dec / 1048576.0, freeb / 1048576.0);
+            }
+        }
+        char b[640];
         snprintf(b, sizeof b,
                  "[mem] census: pools %d, committed %.1f MB (%.1f MB in fully empty pages), reserve %.0f MB; top pool bs %u: "
-                 "%.1f MB committed, %.1f MB empty; purge budget %u, partially-purged %u; %s; rss %ld MB, swap %ld MB\n",
+                 "%.1f MB committed, %.1f MB empty; purge budget %u, partially-purged %u; %s; %s; rss %ld MB, swap %ld MB\n",
                  npools, committed / 1048576.0, empty / 1048576.0, reserved / 1048576.0, top_bs,
                  top_comm / 1048576.0, top_empty / 1048576.0, M32(0x011a95fcu), (unsigned)M8(0x011f4461u),
-                 heaps[0] ? heaps : "heaps n/a", rss >> 10, swap >> 10);
+                 heaps[0] ? heaps : "heaps n/a", decomm[0] ? decomm : "decomm n/a", rss >> 10, swap >> 10);
         fnv_host_log(b);
     }
 }
@@ -4474,7 +4767,7 @@ void f_00cb55d0(FnvCpu& s)
     f_00cb55d0_orig(s);
 }
 
-// ---- FNV_FASTMATH (default on): native versions of hot small math leaves ------------------------------------------
+// ---- FNV_FASTMATH (default off since 2026-12-16): native versions of hot small math leaves ------------------------------------------
 // The lifted bodies are unoptimised x87 code (frame pointer, every value through the stack, helper calls); these are
 // called from culling, draw submission and animation tens of thousands of times a frame. Each native version computes
 // in double in the original's x87 order and rounds to float exactly where the original stores (fstp dword), so the
@@ -4489,7 +4782,7 @@ void f_004b6160_orig(FnvCpu& s);   // NiPlane::Distance(const NiPoint3&) -> floa
 void f_004b6100_orig(FnvCpu& s);   // NiBound::WhichSide(const NiPlane&) -> 0/1/2 (thiscall; ret 4)
 void f_0049da80_orig(FnvCpu& s);   // NiPlane::WhichSide(const NiPoint3&) -> 0/1/2, against the double at 0x01012060 (ret 4)
 namespace fastmath {
-const bool on = [] { const char* e = getenv("FNV_FASTMATH"); return e && atoi(e) != 0; }();   // default off since 2026-12-16 (+2%)
+const bool on = [] { const char* e = getenv("FNV_FASTMATH"); return e && atoi(e) != 0; }();   // code default off; launchers set 1 (pinned A/B 2026-12-20: +2.6-2.9%, 6/6 pairs)
 const uint32_t check = [] { const char* e = getenv("FNV_FASTMATH_CHECK"); return e ? (uint32_t)atoi(e) : 0u; }();
 std::atomic<uint32_t> ncall{0}, nbad{0}, nchk{0};
 inline float LF(uint32_t a) { float f; memcpy(&f, (const void*)(uintptr_t)a, 4); return f; }
@@ -4600,4 +4893,46 @@ void f_0049da80(FnvCpu& s)
     const uint32_t side = d < K ? 2u : d > K ? 1u : 0u;
     if (due()) { f_0049da80_orig(s); float w = (float)s.eax, g = (float)side; report("NiPlane::WhichSide", &w, &g, 1); return; }
     s.eax = side; s.esp += 8;
+}
+
+// Interior heap decommit: RebuildFreeLists only trims the trailing free tail, so interior free blocks stay
+// committed forever. MemoryHeap::DecommitPages (0x00aa7d60) exists for exactly this but has no call site.
+// The hook runs after _orig, still inside InsertFreeBlock's CriticalSectionO, so the block chain is stable;
+// it calls the lifted DecommitPages on free, not-yet-decommitted blocks >= one 64 KiB page (main heap only,
+// at most FNV_HEAP_DECOMMIT_SECS apart, <= 32 blocks per sweep). On this port MEM_DECOMMIT is MADV_DONTNEED
+// and recommit on reuse is a no-op, so RSS drops immediately. Census diagnostic: ~8 MB decommittable at the
+// Strip steady state (10 MB during load) of ~16 MB free.
+void f_00aa9a70_orig(FnvCpu& s);
+void f_00aa9a70(FnvCpu& s)
+{
+    static const double dec_secs = getenv("FNV_HEAP_DECOMMIT_SECS") ? atof(getenv("FNV_HEAP_DECOMMIT_SECS")) : 0.0;
+    const FnvCpu saved = s;
+    f_00aa9a70_orig(s);
+    if (dec_secs <= 0) return;
+    static double last_dec = 0.0;
+    const double now = fnv_host_elapsed();
+    if (now - last_dec < dec_secs) return;
+    const uint32_t heap = saved.ecx;
+    if (M32(heap + 0x14u) != 0xc800000u) return;  // MemHeapSize: main heap only
+    last_dec = now;
+    const uint32_t page = M32(heap + 0x10u), mem = M32(heap + 0x30u), cur = M32(heap + 0x1cu);
+    const uint32_t end = mem + M32(heap + 0x24u);
+    if (!page || !mem || !cur) return;
+    uint32_t blk = M32(heap + 0x38u);
+    int done = 0;
+    while (blk && blk != end && done < 32)
+    {
+        if (blk < mem || blk >= mem + cur) break;
+        const uint32_t flags = M32(blk + 4u), size = flags & 0xfffffffu;
+        if (size < 8u || size > cur) break;
+        if ((flags & 0x40000000u) && !(flags & 0x20000000u) && size >= page)
+        {
+            FnvCpu c = saved;
+            c.ecx = heap;
+            fnv_guest_call(c, 0x00aa7d60u, &blk, 1);  // DecommitPages(blk)
+            ++done;
+        }
+        blk += size + 8u;
+    }
+    if (done) { char b[96]; snprintf(b, sizeof b, "[mem] heap decommit: %d blocks\n", done); fnv_host_log(b); }
 }
