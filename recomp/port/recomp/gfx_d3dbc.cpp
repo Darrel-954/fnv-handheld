@@ -504,30 +504,39 @@ struct Tr
     bool wants_highp() const
     {
         std::set<int> pos;                                            // temps holding a position difference
+        std::set<int> in_derived;                                     // temps derived from an interpolated input
         auto is_in = [&](const Param& p) { return p.type() == R_INPUT || p.type() == R_ADDR; };
         auto is_uc = [&](const Param& p) { return p.type() == R_CONST && (p.rel || !defs.count(p.num())); };
         auto is_pos = [&](const Param& p) { return p.type() == R_TEMP && pos.count(p.num()); };
+        auto is_in_derived = [&](const Param& p) { return p.type() == R_TEMP && in_derived.count(p.num()); };
         for (const Ins& in : code)
         {
             if (in.p.empty()) continue;
             const uint32_t op = in.op;
             if (op == 8 || op == 9 || op == 90 || op == 36)          // dp3 dp4 dp2add nrm
                 for (size_t k = 1; k < in.p.size(); ++k)
-                    if (is_pos(in.p[k])) return true;
+                    if (is_pos(in.p[k]) || is_in(in.p[k])) return true;   // a position may arrive as the input itself
             if (op == 31 || op == 81 || op == 47 || op == 48) continue;
             const Param& d = in.p[0];
             if (d.type() != R_TEMP) continue;
-            bool src_in = false, src_uc = false, src_pos = false;
+            bool src_in = false, src_uc = false, src_pos = false, src_derived = false;
             for (size_t k = 1; k < in.p.size(); ++k)
             {
                 src_in |= is_in(in.p[k]);
                 src_uc |= is_uc(in.p[k]);
                 src_pos |= is_pos(in.p[k]);
+                src_derived |= is_in_derived(in.p[k]);
             }
             const bool arith = op == 2 || op == 3 || op == 4;         // add sub mad
             const bool carry = op == 1 || arith || op == 5;           // mov, add/sub/mad, mul
-            if ((arith && src_in && src_uc) || (carry && src_pos)) pos.insert(d.num());
-            else if (!(d.tok & 0x000f0000) || (d.tok & 0x000f0000) == 0x000f0000) pos.erase(d.num());   // full write
+            // an interpolated position scaled (mul) or copied first, then differenced against a uniform constant
+            if ((op == 1 || op == 5) && (src_in || src_derived)) in_derived.insert(d.num());
+            if ((arith && (src_in || src_derived) && src_uc) || (carry && src_pos)) pos.insert(d.num());
+            else if (!(d.tok & 0x000f0000) || (d.tok & 0x000f0000) == 0x000f0000)
+            {                                                         // full write
+                pos.erase(d.num());
+                if (!((op == 1 || op == 5) && (src_in || src_derived))) in_derived.erase(d.num());
+            }
         }
         return false;
     }

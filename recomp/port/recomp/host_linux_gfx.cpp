@@ -596,7 +596,7 @@ bool fnv_linux_frontend_enabled() { return !getenv("FNV_HEADLESS"); }
 // grass fade 3000 (Medium: Low's 0 removes the grass the preset keeps sparse). Menu keys, so a player's choice wins.
 const char kLowPreset[] =
     "bImageSpaceEffects:Display=1;bUseRefractionShader:Display=0;bUseWaterRefractions:Water=0;bUseBlurShader:BlurShader=0;"
-    "uGridsToLoad:General=3;bUseWaterReflections:Water=0;bDoActorShadows:Display=0;bDoCanopyShadowPass:Display=0;"
+    "uGridsToLoad:General=3;bUseWaterReflections:Water=1;bDoActorShadows:Display=0;bDoCanopyShadowPass:Display=0;"
     "bDoTallGrassEffect:Display=0;iMinGrassSize:Grass=400;fLODFadeOutMultObjects:LOD=2;fLODFadeOutMultItems:LOD=1;"
     "fLODFadeOutMultActors:LOD=3;iSize W:Display=480;iSize H:Display=360;bUse Joystick:Controls=1;"
     "!iWaterReflectWidth:Water=256;!iWaterReflectHeight:Water=256;iTexMipMapSkip:Display=2;"

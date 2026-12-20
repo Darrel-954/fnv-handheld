@@ -1065,6 +1065,9 @@ struct Gles
         // preset's, the see-through water showed distant LOD and streaks beneath it). =0: the game's transparency.
         static const bool opaque = !getenv("FNV_WATER_OPAQUE") || atoi(getenv("FNV_WATER_OPAQUE"));
         if (s->ok && water && opaque) d3dbc_force_opaque(s->info);
+        // water PS take the eye distance of interpolated positions; fp16 overflows past ~256 units and draws a hard
+        // disc around the player (the wants_highp() pattern misses this shader's form). Keep them highp.
+
         if (s->ok && flat)
             for (size_t k; (k = s->info.glsl.find("texture(s1, (t0).xy)")) != std::string::npos;)
                 s->info.glsl.replace(k, 20, "vec4(0.5, 0.5, 1.0, 1.0)");
