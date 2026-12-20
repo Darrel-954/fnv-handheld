@@ -40,7 +40,20 @@ build)
   echo "building in $B (WSL); output: $OUT"
   exec bash "$B/build.sh" "$GAME" "$OUT"
   ;;
+update)
+  # like build, but the sources in ~/fnv-handheld-build are refreshed from the latest
+  # main zipball by setup/update.sh (no .git is copied here), then rebuilt there
+  GAME=$2; OUT=$3; [ -n "${4:-}" ] && export FNV_WINTMP="$4"
+  B=${FNV_WSL_BUILD:-$HOME/fnv-handheld-build}
+  mkdir -p "$B"
+  tar -C "$R" --exclude=./.git --exclude=./output --exclude=./dist --exclude=./dl --exclude=./game --exclude=./work \
+      --exclude=./toolchains --exclude=./venv --exclude=./wineprefix --exclude=./fnv_decomp \
+      --exclude='./sysroot-*' --exclude=./recomp/out -cf - . | tar -C "$B" -xf -
+  find "$B" -name '*.sh' -exec sed -i 's/\r$//' {} +
+  echo "updating in $B (WSL); output: $OUT"
+  exec bash "$B/setup/update.sh" "$GAME" "$OUT"
+  ;;
 *)
-  die "usage: setup/wsl.sh deps | build <game folder> <out folder> [<Windows temp folder>]"
+  die "usage: setup/wsl.sh deps | build <game folder> <out folder> [<Windows temp folder>] | update <game folder> <out folder> [<Windows temp folder>]"
   ;;
 esac

@@ -1,0 +1,77 @@
+#!/usr/bin/env bash
+# Pull the latest changes from the public repo and rebuild.
+#
+#   git clone users:  git pull --ff-only, then ./build.sh with your saved settings.
+#   "Download source as zip" users: there is no .git to pull from, so the latest
+#     main-branch zipball is downloaded and its source files overlaid onto this
+#     folder. Your downloads and build caches (dl/, venv/, toolchains/, sysroot-*/,
+#     game/, work/, output/, fnv_decomp/) are preserved, so the rebuild reuses them.
+#
+# usage: ./setup/update.sh [--device NAME] [--distro NAME] ["<Fallout New Vegas folder>"] [<out folder>]
+#   The first run remembers your choices in .fnv-update.conf next to this repo; later runs
+#   just use them. Pass arguments again to change them.
+set -euo pipefail
+
+R=$(cd "$(dirname "$0")/.." && pwd)
+CONF="$R/.fnv-update.conf"
+ZIP_URL="https://github.com/Darrel-954/fnv-handheld/archive/refs/heads/main.zip"
+
+# ---- options (same shape as build.sh) ----------------------------------------------------------------------------
+DEV=; DISTRO=; POS=()
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --device) DEV=${2:?--device needs a name}; shift 2 ;;
+    --distro) DISTRO=${2:?--distro needs a name}; shift 2 ;;
+    -h|--help) sed -n '2,14p' "$0"; exit 0 ;;
+    --) shift; POS+=("$@"); break ;;
+    -*) echo "error: unknown option $1 (see --help)" >&2; exit 1 ;;
+    *) POS+=("$1"); shift ;;
+  esac
+done
+set -- "${POS[@]+"${POS[@]}"}"
+
+# saved choices from a previous run
+[ -f "$CONF" ] && . "$CONF"
+GAME=${1:-${GAME:-}}; OUT=${2:-${OUT:-$R/output}}
+DEV=${DEV:-${FNV_DEVICE:-}}; DISTRO=${DISTRO:-${FNV_DISTRO:-}}
+if [ -z "$GAME" ]; then
+  echo "error: no game folder given and none saved in $CONF" >&2
+  echo "usage: ./setup/update.sh [--device NAME] [--distro NAME] \"<Fallout New Vegas folder>\" [<out folder>]" >&2
+  exit 1
+fi
+[ -f "$GAME/FalloutNV.exe" ] || { echo "error: \"$GAME\" is not a Fallout New Vegas folder (no FalloutNV.exe)" >&2; exit 1; }
+if [ -z "$DEV" ] || [ -z "$DISTRO" ]; then
+  echo "error: no device/distribution saved; pass --device and --distro once (./build.sh --list shows them)" >&2
+  exit 1
+fi
+# remember for next time (only the values actually used)
+{ echo "GAME=$GAME"; echo "OUT=$OUT"; echo "DEVICE=$DEV"; echo "DISTRO=$DISTRO"; } > "$CONF"
+
+command -v pgrep >/dev/null && pgrep -f 'build\.sh|recomp_build_linux\.py' >/dev/null 2>&1 && { echo "error: a build is already running" >&2; exit 1; }
+
+# ---- fetch the latest sources ------------------------------------------------------------------------------------
+# git clones pull; anything else (zip download, or git missing from PATH) takes the zipball overlay.
+if [ -d "$R/.git" ] && command -v git >/dev/null; then
+  echo "==> git pull"
+  git -C "$R" pull --ff-only || { echo "error: git pull failed (local changes or a diverged history? commit/stash first)" >&2; exit 1; }
+else
+  [ -d "$R/.git" ] && echo "warning: .git is present but git is not on PATH; using the zipball update instead"
+  command -v git >/dev/null || echo "note: build.sh also uses git to fetch fnv_decomp/etcpak/Vulkan-Headers; install git if the rebuild stops there"
+  echo "==> downloading the latest source zip"
+  command -v curl >/dev/null || { echo "error: curl is needed to download the update" >&2; exit 1; }
+  command -v unzip >/dev/null || { echo "error: unzip is needed to unpack the update" >&2; exit 1; }
+  STAGE=$(mktemp -d); trap 'rm -rf "$STAGE"' EXIT
+  curl -fL --progress-bar -o "$STAGE/main.zip" "$ZIP_URL"
+  mkdir -p "$STAGE/src" && unzip -q -o "$STAGE/main.zip" -d "$STAGE/src"
+  TOP=$(find "$STAGE/src" -mindepth 1 -maxdepth 1 -type d | head -1)
+  [ -n "$TOP" ] || { echo "error: unexpected zipball layout" >&2; exit 1; }
+  # overlay source files only; keep every download/cache/output folder as it is
+  tar -C "$TOP" --exclude=./.git --exclude=./output --exclude=./dl --exclude=./game --exclude=./work \
+      --exclude=./toolchains --exclude=./venv --exclude=./wineprefix --exclude=./fnv_decomp \
+      --exclude='./sysroot-*' --exclude=./recomp/out --exclude=./.fnv-update.conf -cf - . | tar -C "$R" -xf -
+  echo "updated source files from the latest main (build caches preserved)"
+fi
+
+# ---- rebuild -----------------------------------------------------------------------------------------------------
+echo "==> rebuilding ($DEV / $DISTRO, game: $GAME, out: $OUT)"
+exec bash "$R/build.sh" --device "$DEV" --distro "$DISTRO" "$GAME" "$OUT"
