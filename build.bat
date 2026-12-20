@@ -41,15 +41,15 @@ for %%I in ("%OUT%") do set "OUT=%%~fI"
 where wsl.exe >nul 2>&1 || goto :nowsl
 rem pass these to build.sh if set
 set "WSLENV=FNV_JOBS:FNV_SKIP_DATA:%WSLENV%"
-wsl.exe -e true >nul 2>&1 || goto :nodistro
+wsl.exe -d Ubuntu -e true >nul 2>&1 || goto :nodistro
 
 echo.
 echo Game:   %GAME%
 echo Output: %OUT%
 echo.
 echo Installing the build packages in WSL (if missing)...
-wsl.exe -u root --cd "%REPO%" -e bash setup/wsl.sh deps || goto :fail
-wsl.exe --cd "%REPO%" -e bash setup/wsl.sh build "%GAME%" "%OUT%" "%TEMP%" || goto :fail
+wsl.exe -d Ubuntu -u root --cd "%REPO%" -e bash setup/wsl.sh deps || goto :fail
+wsl.exe -d Ubuntu --cd "%REPO%" -e bash setup/wsl.sh build "%GAME%" "%OUT%" "%TEMP%" || goto :fail
 
 echo.
 echo ==========================================================================================
@@ -74,7 +74,7 @@ echo error: WSL is not installed. See WINDOWS.md (in an administrator PowerShell
 goto :fail
 
 :nodistro
-echo error: WSL has no Linux distribution yet. See WINDOWS.md (wsl --install -d Ubuntu, then open Ubuntu once).
+echo error: WSL has no Ubuntu distribution yet. See WINDOWS.md (wsl --install -d Ubuntu, then open Ubuntu once).
 goto :fail
 
 :fail

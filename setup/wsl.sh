@@ -20,8 +20,8 @@ deps)
   for p in $PKGS; do dpkg -s "$p" >/dev/null 2>&1 || missing="$missing $p"; done
   [ -z "$missing" ] && exit 0
   echo "installing:$missing"
-  apt-get update -q
-  DEBIAN_FRONTEND=noninteractive apt-get install -y -q $missing
+  apt-get update
+  DEBIAN_FRONTEND=noninteractive apt-get install -y $missing
   ;;
 build)
   [ $# -ge 3 ] || die "usage: setup/wsl.sh build <game folder> <out folder> [<Windows temp folder>]"
