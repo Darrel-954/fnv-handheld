@@ -50,6 +50,7 @@ struct Settings
     uint64_t budget = 64ull << 20;
     bool budget_env = false;    // FNV_TEX_BUDGET_MB given: the Texture Size option does not change it
     uint64_t upload_cap = 4096ull << 10;
+    double upload_ms = 4.0;         // time budget per frame for swap-ins (NVForever-NewVitas UPLOAD_BUDGET_MS); 0: bytes only
     uint32_t min_age = 60;
     uint32_t step = 2;          // levels a texture grows by per read (0: straight to its wanted size)
     void load()
@@ -57,6 +58,7 @@ struct Settings
         if (const char* s = getenv("FNV_TEX_STREAM")) on = atoi(s) != 0;
         if (const char* s = getenv("FNV_TEX_BUDGET_MB")) { budget = (uint64_t)atoll(s) << 20; budget_env = true; }
         if (const char* s = getenv("FNV_TEX_UPLOAD_KB")) upload_cap = (uint64_t)atoll(s) << 10;
+        if (const char* s = getenv("FNV_TEX_UPLOAD_MS")) upload_ms = atof(s);
         if (const char* s = getenv("FNV_TEX_MIN_AGE")) min_age = (uint32_t)atoi(s);
         if (const char* s = getenv("FNV_TEX_STEP")) step = (uint32_t)atoi(s);
     }

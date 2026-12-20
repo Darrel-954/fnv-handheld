@@ -545,6 +545,83 @@ struct Vk
     std::map<std::string, std::shared_ptr<Shader>> by_sha;     // never shrinks: Program keys point into it
     std::map<std::pair<const Shader*, const Shader*>, Program> programs;
     std::unordered_map<uint64_t, VkShaderModule> modules;
+    // Async SPIR-V compilation (FNV_VK_SHADER_ASYNC, default on): glslang runs on a worker thread; the
+    // renderer thread only reads the disk cache and creates VkShaderModules from finished results.
+    bool sh_async = !getenv("FNV_VK_SHADER_ASYNC") || atoi(getenv("FNV_VK_SHADER_ASYNC"));
+    struct ShJob { uint64_t h = 0; int stage = 0; std::string src; };
+    struct ShRes { uint64_t h = 0; int stage = 0; bool good = false; double ms = 0; std::vector<uint32_t> spv; std::string log; std::string src; };
+    std::mutex sh_mx; std::condition_variable sh_cv;
+    std::deque<ShJob> sh_jobs; std::deque<ShRes> sh_results;
+    std::unordered_set<uint64_t> sh_pending;
+    bool sh_quit = false; std::thread sh_thread;
+
+    void sh_start()
+    {
+#ifdef FNV_VK_GLSLANG
+        if (sh_async && !sh_thread.joinable()) sh_thread = std::thread([this] { sh_worker_run(); });
+#endif
+    }
+    void sh_worker_run()
+    {
+        for (;;)
+        {
+            ShJob j;
+            {
+                std::unique_lock<std::mutex> lk(sh_mx);
+                sh_cv.wait(lk, [&] { return sh_quit || !sh_jobs.empty(); });
+                if (sh_quit && sh_jobs.empty()) return;
+                j = std::move(sh_jobs.front()); sh_jobs.pop_front();
+            }
+            ShRes r; r.h = j.h; r.stage = j.stage; r.src = j.src;
+            uint64_t t0 = SDL_GetPerformanceCounter();
+            r.good = glsl_to_spirv(j.stage, j.src, r.spv, r.log);
+            r.ms = (SDL_GetPerformanceCounter() - t0) * 1000.0 / SDL_GetPerformanceFrequency();
+            if (r.good)
+            {
+                char path[600];
+                snprintf(path, sizeof path, "%s/%016llx.spv", cache_dir.c_str(), (unsigned long long)j.h);
+                std::string tmp = std::string(path) + ".tmp";
+                if (FILE* f = fopen(tmp.c_str(), "wb"))
+                {
+                    bool w = fwrite(r.spv.data(), 4, r.spv.size(), f) == r.spv.size();
+                    if (fclose(f) == 0 && w) rename(tmp.c_str(), path); else unlink(tmp.c_str());
+                }
+            }
+            {
+                std::lock_guard<std::mutex> lk(sh_mx);
+                sh_results.push_back(std::move(r));
+            }
+        }
+    }
+    // Renderer thread: turn finished compiles into VkShaderModules (draws needing a pending module are skipped).
+    void collect_shaders()
+    {
+        std::deque<ShRes> done;
+        {
+            std::lock_guard<std::mutex> lk(sh_mx);
+            done.swap(sh_results);
+        }
+        for (auto& r : done)
+        {
+            sh_pending.erase(r.h);
+            if (!r.good)
+            {
+                ++sh_failed;
+                vlog("[vk] %s shader %016llx failed to compile: %.400s\n", r.stage == 2 ? "compute" : r.stage ? "pixel" : "vertex",
+                     (unsigned long long)r.h, r.log.c_str());
+                char path[600];
+                snprintf(path, sizeof path, "%s/%016llx.fail.glsl", cache_dir.c_str(), (unsigned long long)r.h);
+                if (FILE* f = fopen(path, "w")) { fputs(r.src.c_str(), f); fputs("\n/* ", f); fputs(r.log.c_str(), f); fputs(" */\n", f); fclose(f); }
+                modules[r.h] = VK_NULL_HANDLE;
+                continue;
+            }
+            ++sh_compiled; sh_ms += r.ms;
+            VkShaderModuleCreateInfo ci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0, r.spv.size() * 4, r.spv.data()};
+            VkShaderModule m = VK_NULL_HANDLE;
+            ok(vkCreateShaderModule(dev, &ci, nullptr, &m), "vkCreateShaderModule");
+            modules[r.h] = m;
+        }
+    }
     std::string cache_dir;
     bool mediump_ps = !getenv("FNV_GFX_MEDIUMP") || atoi(getenv("FNV_GFX_MEDIUMP"));
     uint32_t highp_ps = 0;                                       // pixel shaders kept highp (D3dShaderInfo::needs_highp)
@@ -1008,6 +1085,7 @@ struct Vk
     // ---- frames -------------------------------------------------------------------------------------------------------
     void begin_frame()
     {
+        collect_shaders();
         Frame& f = cur();
         if (f.submitted)
         {
@@ -1297,8 +1375,11 @@ struct Vk
             if (bud.resident > bud.set.budget) stream_shrink(bud.resident - bud.set.budget);
         }
         loader.take(stream_done);
+        const uint64_t t_up0 = SDL_GetPerformanceCounter();
         uint64_t up = 0;
-        while (!stream_done.empty() && (up < bud.set.upload_cap || stream_done.front().r.first))
+        while (!stream_done.empty() && (up < bud.set.upload_cap || stream_done.front().r.first) &&
+               (bud.set.upload_ms <= 0.0 || stream_done.front().r.first ||
+                (SDL_GetPerformanceCounter() - t_up0) * 1000.0 / SDL_GetPerformanceFrequency() < bud.set.upload_ms))
         {
             texstream::Done d = std::move(stream_done.front());
             stream_done.pop_front();
@@ -1717,6 +1798,19 @@ struct Vk
             fclose(f);
         }
         if (!spv.empty()) ++sh_cached;
+#ifdef FNV_VK_GLSLANG
+        else if (sh_async)
+        {
+            if (!sh_pending.count(h))
+            {
+                std::lock_guard<std::mutex> lk(sh_mx);
+                sh_jobs.push_back(ShJob{h, stage, src});
+                sh_pending.insert(h);
+                sh_cv.notify_one();
+            }
+            return VK_NULL_HANDLE;   // pending: program() skips the draw until collect_shaders() installs it
+        }
+#endif
         else
         {
 #ifdef FNV_VK_GLSLANG
@@ -1760,16 +1854,19 @@ struct Vk
         Shader* psh = p->second.get();
         auto key = std::make_pair((const Shader*)vsh, (const Shader*)psh);
         auto it = programs.find(key);
-        if (it != programs.end()) return it->second.ok ? &it->second : nullptr;
-        Program& pr = programs[key];
-        if (!psh->fs_tried)
+        if (it != programs.end() && it->second.ok) return &it->second;
+        Program& pr = programs[key];   // retry when !ok: modules may have been pending (async compile)
+        if (!psh->fs_tried || !psh->fs)
         {
-            psh->fs_tried = true;
-            if (mediump_ps && psh->info.needs_highp && ++highp_ps <= 64)
+            if (!psh->fs_tried)
             {
-                char b[96];
-                snprintf(b, sizeof b, "[vk] pixel shader %u kept highp (position distance), %u so far\n", psh->id, highp_ps);
-                fnv_host_log(b);
+                psh->fs_tried = true;
+                if (mediump_ps && psh->info.needs_highp && ++highp_ps <= 64)
+                {
+                    char b[96];
+                    snprintf(b, sizeof b, "[vk] pixel shader %u kept highp (position distance), %u so far\n", psh->id, highp_ps);
+                    fnv_host_log(b);
+                }
             }
             psh->fs = module(1, vk_glsl(psh->info, psh->info.glsl, psh->info.ins, mediump_ps && !psh->info.needs_highp));
         }
@@ -3363,9 +3460,10 @@ Vk* vk_create(SDL_Window* win, int window_w, int window_h)
              (unsigned long long)(v->memprops.memoryHeaps[v->memprops.memoryTypes[i].heapIndex].size >> 20));
     v->cache_dir = getenv("FNV_VK_SHADER_CACHE") ? getenv("FNV_VK_SHADER_CACHE") : "vkshaders";
     mkdir(v->cache_dir.c_str(), 0755);
+    v->sh_start();
     if (const char* s = getenv("FNV_TEX_SKIP")) v->tex_skip = (uint32_t)atoi(s);
     v->bud.set.load();
-    v->tex_max = v->bud.set.on ? 0 : 256;            // streaming: size from the screen and the budget, no cap
+    v->tex_max = v->bud.set.on ? 512 : 256;          // streaming: size from the screen and the budget, tops capped at 512
     if (const char* s = getenv("FNV_TEX_MAX")) v->tex_max = (uint32_t)atoi(s);
     v->tex_max_low = v->tex_max / 2;
     if (const char* s = getenv("FNV_TEX_MAX_LOW")) v->tex_max_low = (uint32_t)atoi(s);

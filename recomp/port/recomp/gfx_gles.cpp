@@ -432,7 +432,7 @@ struct Gles
         if (max_units > 32) max_units = 32;
         if (const char* s = getenv("FNV_TEX_SKIP")) tex_skip = (uint32_t)atoi(s);
         bud.set.load();
-        tex_max = bud.set.on ? 0 : 256;            // streaming: size from the screen and the budget, no cap
+        tex_max = bud.set.on ? 512 : 256;          // streaming: size from the screen and the budget, tops capped at 512
         if (const char* s = getenv("FNV_TEX_MAX")) tex_max = (uint32_t)atoi(s);
         tex_max_low = tex_max / 2;
         if (const char* s = getenv("FNV_TEX_MAX_LOW")) tex_max_low = (uint32_t)atoi(s);
@@ -676,8 +676,11 @@ struct Gles
             if (bud.resident > bud.set.budget) stream_shrink(bud.resident - bud.set.budget);
         }
         loader.take(stream_done);
+        const auto t_up0 = std::chrono::steady_clock::now();
         uint64_t up = 0;
-        while (!stream_done.empty() && (up < bud.set.upload_cap || stream_done.front().r.first))
+        while (!stream_done.empty() && (up < bud.set.upload_cap || stream_done.front().r.first) &&
+               (bud.set.upload_ms <= 0.0 || stream_done.front().r.first ||
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_up0).count() < bud.set.upload_ms))
         {
             texstream::Done d = std::move(stream_done.front());
             stream_done.pop_front();
