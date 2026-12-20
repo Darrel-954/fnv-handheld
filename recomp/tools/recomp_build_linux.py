@@ -177,12 +177,14 @@ def main():
     jobs.sort(key=lambda j: -j[0].stat().st_size)
     failed, slow = [], []
     with ThreadPoolExecutor(a.jobs) as ex:
-        for src, ok, err, dt in ex.map(compile_one, jobs):
+        for n, (src, ok, err, dt) in enumerate(ex.map(compile_one, jobs), 1):
             if not ok:
                 failed.append(src)
                 print('compile failed: %s\n%s' % (src, err), flush=True)
             elif dt > 60:
                 slow.append('%s %.0fs' % (src.name, dt))
+            if n % 16 == 0 or n == len(jobs):
+                print('  compiled %d/%d sources (%.0f s)' % (n, len(jobs), time.time() - t0), flush=True)
     if slow:
         print('slow: ' + ', '.join(slow))
     if failed:

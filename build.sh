@@ -178,19 +178,19 @@ if [ ! -x "$TC_DIR/bin/aarch64-none-linux-gnu-g++" ]; then
   curl -fL --progress-bar -o dl/armtc-aarch64.tar.xz "$TC_URL"
   tar -xf dl/armtc-aarch64.tar.xz -C toolchains
 fi
-if [ ! -d fnv_decomp/.git ]; then git clone -q "$DECOMP_URL" fnv_decomp; fi
+if [ ! -d fnv_decomp/.git ]; then echo "cloning fnv_decomp"; git clone "$DECOMP_URL" fnv_decomp; fi
 git -C fnv_decomp checkout -q "$DECOMP_REV"
-if [ ! -d dl/etcpak/.git ]; then git clone -q "$ETCPAK_URL" dl/etcpak; fi
+if [ ! -d dl/etcpak/.git ]; then echo "cloning etcpak"; git clone "$ETCPAK_URL" dl/etcpak; fi
 git -C dl/etcpak checkout -q "$ETCPAK_REV"
 if [ ! -f dl/steamless/Steamless.CLI.exe ]; then
   curl -fL --progress-bar -o dl/steamless.zip "$STEAMLESS_URL"
   rm -rf dl/steamless && mkdir -p dl/steamless && unzip -q dl/steamless.zip -d dl/steamless
 fi
 [ -x venv/bin/python ] || python3 -m venv venv
-venv/bin/python -c 'import capstone' 2>/dev/null || venv/bin/pip install -q "$CAPSTONE"
+venv/bin/python -c 'import capstone' 2>/dev/null || { echo 'installing capstone'; venv/bin/pip install "$CAPSTONE"; }
 [ -f sysroot-aarch64-panfrost/lib/libSDL2-2.0.so.0 ] || python3 -I setup/fetch_sysroot.py sysroot-aarch64-panfrost
 # Vulkan renderer: Khronos headers, and glslang + SPIRV-Tools (static, Debian arm64) for its run-time shader compiler
-if [ ! -d dl/Vulkan-Headers/.git ]; then git clone -q "$VKHEADERS_URL" dl/Vulkan-Headers; fi
+if [ ! -d dl/Vulkan-Headers/.git ]; then echo "cloning Vulkan-Headers"; git clone "$VKHEADERS_URL" dl/Vulkan-Headers; fi
 git -C dl/Vulkan-Headers checkout -q "$VKHEADERS_REV"
 [ -f sysroot-aarch64-vk/lib/libglslang.a ] || python3 -I recomp/tools/fetch_vk_sysroot.py sysroot-aarch64-vk
 
@@ -213,7 +213,7 @@ if [ ! -f "$GEXE" ] || { [ "$GSHA" != "$UNPACKED_EXE_SHA" ] && [ "$GSHA" != "$SA
     rm -rf "$SL" && mkdir -p "$SL" && cp -r dl/steamless/. "$SL/" && cp game/FalloutNV.steam.exe "$SL/" && chmod +x "$SL/Steamless.CLI.exe"
     ( cd "$SL" && cp -f Plugins/Steamless.API.dll Plugins/SharpDisasm.dll . 2>/dev/null || true
       echo "running Steamless on Windows"
-      ./Steamless.CLI.exe --quiet "$(wslpath -w "$SL/FalloutNV.steam.exe")" ) || true
+      ./Steamless.CLI.exe "$(wslpath -w "$SL/FalloutNV.steam.exe")" ) || true
     [ -f "$SL/FalloutNV.steam.exe.unpacked.exe" ] ||
       die "Steamless produced no output (needs .NET Framework 4.x; antivirus may have blocked it: see README.md)"
     mv "$SL/FalloutNV.steam.exe.unpacked.exe" game/FalloutNV.exe
@@ -222,7 +222,7 @@ if [ ! -f "$GEXE" ] || { [ "$GSHA" != "$UNPACKED_EXE_SHA" ] && [ "$GSHA" != "$SA
     ( cd dl/steamless && cp -f Plugins/Steamless.API.dll Plugins/SharpDisasm.dll . 2>/dev/null || true
       export WINEPREFIX="$R/wineprefix" WINEDEBUG=-all
       echo "running Steamless under Wine (a first run creates the Wine prefix; accept the Wine Mono install if asked)"
-      wine Steamless.CLI.exe --quiet "$(winepath -w "$R/game/FalloutNV.steam.exe" 2>/dev/null)" )
+      wine Steamless.CLI.exe "$(winepath -w "$R/game/FalloutNV.steam.exe" 2>/dev/null)" )
     [ -f game/FalloutNV.steam.exe.unpacked.exe ] || die "Steamless produced no output (is Wine Mono installed?)"
     mv game/FalloutNV.steam.exe.unpacked.exe game/FalloutNV.exe
   fi
