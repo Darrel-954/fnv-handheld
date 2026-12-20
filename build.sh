@@ -205,8 +205,12 @@ if [ ! -f "$GEXE" ] || { [ "$GSHA" != "$UNPACKED_EXE_SHA" ] && [ "$GSHA" != "$SA
     # GOG ships the exe already unpacked (no SteamStub): use it as-is, no Steamless step
     echo "GOG FalloutNV.exe: using it directly (already unpacked)"
     cp "$GAME/FalloutNV.exe" "$GEXE"
-  elif [ "$(sha256sum < "$GAME/FalloutNV.exe" | cut -d' ' -f1)" = $STEAM_EXE_SHA ]; then
-    : # Steam exe: unpack below
+  else
+    # Unrecognized hash (a different Steamless build, a re-packed or modified exe): warn loudly, but do not die.
+    # Try Steamless anyway; if that fails, the exe is used as-is below and its hash remembered.
+    echo "WARNING: FalloutNV.exe hashes to $(sha256sum < "$GAME/FalloutNV.exe" | cut -d' ' -f1)" >&2
+    echo "         This is not the pinned Steam ($STEAM_EXE_SHA) or GOG ($GOG_EXE_SHA) 1.4.0.525 exe." >&2
+    echo "         Trying Steamless anyway; if it fails, the exe will be used as-is and may not work." >&2
   cp "$GAME/FalloutNV.exe" game/FalloutNV.steam.exe
   rm -f game/FalloutNV.steam.exe.unpacked.exe
   if [ $IN_WSL = 1 ]; then
@@ -219,20 +223,20 @@ if [ ! -f "$GEXE" ] || { [ "$GSHA" != "$UNPACKED_EXE_SHA" ] && [ "$GSHA" != "$SA
     ( cd "$SL" && cp -f Plugins/Steamless.API.dll Plugins/SharpDisasm.dll . 2>/dev/null || true
       echo "running Steamless on Windows"
       ./Steamless.CLI.exe "$(wslpath -w "$SL/FalloutNV.steam.exe")" ) || true
-    [ -f "$SL/FalloutNV.steam.exe.unpacked.exe" ] ||
-      die "Steamless produced no output (needs .NET Framework 4.x; antivirus may have blocked it: see README.md)"
-    mv "$SL/FalloutNV.steam.exe.unpacked.exe" game/FalloutNV.exe
+    [ -f "$SL/FalloutNV.steam.exe.unpacked.exe" ] && mv "$SL/FalloutNV.steam.exe.unpacked.exe" game/FalloutNV.steam.exe.unpacked.exe
     rm -rf "$SL"
   else
     ( cd dl/steamless && cp -f Plugins/Steamless.API.dll Plugins/SharpDisasm.dll . 2>/dev/null || true
       export WINEPREFIX="$R/wineprefix" WINEDEBUG=-all
       echo "running Steamless under Wine (a first run creates the Wine prefix; accept the Wine Mono install if asked)"
-      wine Steamless.CLI.exe "$(winepath -w "$R/game/FalloutNV.steam.exe" 2>/dev/null)" )
-    [ -f game/FalloutNV.steam.exe.unpacked.exe ] || die "Steamless produced no output (is Wine Mono installed?)"
-    mv game/FalloutNV.steam.exe.unpacked.exe game/FalloutNV.exe
+      wine Steamless.CLI.exe "$(winepath -w "$R/game/FalloutNV.steam.exe" 2>/dev/null)" ) || true   # a failed unpack must reach the as-is fallback below, not set -e
   fi
+  if [ -f game/FalloutNV.steam.exe.unpacked.exe ]; then
+    mv game/FalloutNV.steam.exe.unpacked.exe game/FalloutNV.exe
   else
-    die "FalloutNV.exe is not the Steam or GOG 1.4.0.525 exe this port is built for (or is already modified: verify the game files in Steam/GOG)"
+    echo "WARNING: Steamless produced no output; using FalloutNV.exe as-is (it may already be unpacked, or it may not work)" >&2
+    cp "$GAME/FalloutNV.exe" game/FalloutNV.exe
+  fi
   fi
   GSHA=$(sha256sum < "$GEXE" | cut -d' ' -f1)
   if [ "$GSHA" != "$UNPACKED_EXE_SHA" ]; then
@@ -342,7 +346,7 @@ copy() { cp -f --reflink=auto "$1" "$2"; }
 for f in "$GAME"/Data/*; do
   n=$(basename "$f")
   case "$n" in
-    Video|*.txt) ;;                                           # Bink videos are not supported
+    Video|*.txt|*.base) ;;                                    # Bink videos unsupported; .base = installer RAR artifacts (GOG)
     "Fallout - Textures.bsa"|"Fallout - Textures2.bsa") copy "work/mobile_s/$n" "$F/Data/$n" ;;
     "Fallout - Sound.bsa") copy "work/mobile/$n" "$F/Data/$n" ;;
     *) if [ -d "$f" ]; then cp -rf --reflink=auto "$f" "$F/Data/"; else copy "$f" "$F/Data/$n"; fi ;;
