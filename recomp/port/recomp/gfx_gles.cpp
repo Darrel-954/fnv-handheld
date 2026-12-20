@@ -2050,6 +2050,22 @@ struct Gles
             }
             used |= 1 << in.reg;
             if (isbgra) bgra |= 1 << in.reg;
+            if (vs >= 960 && getenv("FNV_IS_VERT") && type == GL_FLOAT)
+            {
+                static int isv_seen = 0;
+                if (isv_seen++ < 8)
+                {
+                    float vals[16] = {};
+                    glBindBuffer(GL_ARRAY_BUFFER, buf);
+                    if (float* mp = (float*)glMapBufferRange(GL_ARRAY_BUFFER, offset, sizeof vals, GL_MAP_READ_BIT))
+                    {
+                        memcpy(vals, mp, sizeof vals);
+                        glUnmapBuffer(GL_ARRAY_BUFFER);
+                    }
+                    glog("[isv] rt %u vs %u reg %u size %d stride %u off %u v0 %.5f %.5f %.5f %.5f v1 %.5f %.5f %.5f %.5f\n",
+                         rt[0].id, vs, in.reg, size, stride, offset, vals[0], vals[1], vals[2], vals[3], vals[4], vals[5], vals[6], vals[7]);
+                }
+            }
         }
         for (int a = 0; a < 16; ++a)
         {
@@ -2110,19 +2126,23 @@ struct Gles
         {
             auto islt = tex.find(map_id(rt[0].id));
             glog("[isl] draw %u: rt %u d3d %ux%u gl %ux%u vp %d,%d %dx%d vs %u ps %u tx %u %u %u %u "
-                 "vc0 %.5f %.5f vc1 %.5f %.5f vc2 %.5f %.5f vc3 %.5f %.5f | pc0 %.5f %.5f pc1 %.5f %.5f "
-                 "pc2 %.5f %.5f pc3 %.5f %.5f pc4 %.5f %.5f "
-                 "pc5 %.5f %.5f pc6 %.5f %.5f pc7 %.5f %.5f pc8 %.5f %.5f pc9 %.5f %.5f pc10 %.5f %.5f pc11 %.5f %.5f "
-                 "pc12 %.5f %.5f pc13 %.5f %.5f pc14 %.5f %.5f pc15 %.5f %.5f pc16 %.5f %.5f pc17 %.5f %.5f\n",
+                 "vc0 %.5f %.5f %.5f %.5f vc1 %.5f %.5f %.5f %.5f vc2 %.5f %.5f %.5f %.5f vc3 %.5f %.5f %.5f %.5f | "
+                 "pc0 %.5f %.5f %.5f %.5f pc1 %.5f %.5f %.5f %.5f pc2 %.5f %.5f %.5f %.5f pc3 %.5f %.5f %.5f %.5f "
+                 "pc4 %.5f %.5f %.5f %.5f pc5 %.5f %.5f %.5f %.5f pc6 %.5f %.5f %.5f %.5f pc7 %.5f %.5f %.5f %.5f "
+                 "pc8 %.5f %.5f %.5f %.5f pc9 %.5f %.5f %.5f %.5f pc10 %.5f %.5f %.5f %.5f pc11 %.5f %.5f %.5f %.5f "
+                 "pc12 %.5f %.5f %.5f %.5f pc13 %.5f %.5f %.5f %.5f pc14 %.5f %.5f %.5f %.5f pc15 %.5f %.5f %.5f %.5f "
+                 "pc16 %.5f %.5f %.5f %.5f pc17 %.5f %.5f %.5f %.5f\n",
                  draws, rt[0].id, islt != tex.end() ? islt->second->w : 0, islt != tex.end() ? islt->second->h : 0,
                  tw, th, viewport[0], viewport[1], viewport[2], viewport[3], vs, ps,
                  stage_tex[0], stage_tex[1], stage_tex[2], stage_tex[3],
-                 vsc[0], vsc[1], vsc[4], vsc[5], vsc[8], vsc[9], vsc[12], vsc[13],
-                 psc[0], psc[1], psc[4], psc[5],
-                 psc[8], psc[9], psc[12], psc[13], psc[16], psc[17], psc[20], psc[21], psc[24], psc[25],
-                 psc[28], psc[29], psc[32], psc[33], psc[36], psc[37], psc[40], psc[41],
-                 psc[44], psc[45], psc[48], psc[49], psc[52], psc[53], psc[56], psc[57],
-                 psc[60], psc[61], psc[64], psc[65], psc[68], psc[69]);
+                 vsc[0], vsc[1], vsc[2], vsc[3], vsc[4], vsc[5], vsc[6], vsc[7], vsc[8], vsc[9], vsc[10], vsc[11],
+                 vsc[12], vsc[13], vsc[14], vsc[15],
+                 psc[0], psc[1], psc[2], psc[3], psc[4], psc[5], psc[6], psc[7], psc[8], psc[9], psc[10], psc[11],
+                 psc[12], psc[13], psc[14], psc[15], psc[16], psc[17], psc[18], psc[19], psc[20], psc[21], psc[22], psc[23],
+                 psc[24], psc[25], psc[26], psc[27], psc[28], psc[29], psc[30], psc[31], psc[32], psc[33], psc[34], psc[35],
+                 psc[36], psc[37], psc[38], psc[39], psc[40], psc[41], psc[42], psc[43], psc[44], psc[45], psc[46], psc[47],
+                 psc[48], psc[49], psc[50], psc[51], psc[52], psc[53], psc[54], psc[55], psc[56], psc[57], psc[58], psc[59],
+                 psc[60], psc[61], psc[62], psc[63], psc[64], psc[65], psc[66], psc[67], psc[68], psc[69], psc[70], psc[71]);
         }
         if ((debug_mode & 1) && frames == dbg_frame && (rt[0].id == 1 || draws <= 3))
             glog("[gfx] draw %u: op %u prim %u count %u rt %u/%u ds %u target %ux%u vp %d,%d %dx%d z %.2f-%.2f cmask %u blend %u vs %u ps %u\n",

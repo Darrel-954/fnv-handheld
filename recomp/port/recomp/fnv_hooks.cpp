@@ -2737,7 +2737,11 @@ void pal_d3d9_ui_begin();   // pal_d3d9.cpp
 void f_007134d0_orig(FnvCpu& s);
 void f_007134d0(FnvCpu& s)   // InterfaceManager::DrawInterface_Screen: the interface starts (OP_UI_BEGIN: a renderer with a
 {                            // lower world resolution upscales the world here and draws the interface at native size)
-    if (g_pal_world_w) pal_d3d9_ui_begin();
+    // Always emit: at native resolution g_pal_world_w is 0, but with FXAA on the renderer still routes the world
+    // through its stand-in (resize() sets world_w = back-buffer size), and only this packet switches it to the real
+    // back buffer before the interface draws. Gated on g_pal_world_w, the UI drew into the stand-in and got FXAA'd
+    // with the world at present. The renderers no-op ui_begin() when there is no stand-in.
+    pal_d3d9_ui_begin();
     g_fnv_ui_window = 1;
     f_007134d0_orig(s);
     g_fnv_ui_window = 0;

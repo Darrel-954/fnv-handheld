@@ -780,6 +780,15 @@ std::string d3dbc_link_vs(const D3dShaderInfo& vs, const D3dShaderInfo& ps)
         assign += "    " + v + " = vec4(0.0);\n";
     }
     std::string s = vs.glsl;
+    // Image-space fullscreen quads shift their quad by half a destination texel (vc[0] * (-2, 2) + v0): in D3D9
+    // texture coordinates are measured from texel centres, so that shift puts fragment-centre UVs on source texel
+    // centres. In OpenGL UV 0 is the texel corner and fragment centres already sample at (i + 0.5) / size, so the
+    // shift samples half a destination texel right/down in every IS pass and each pass's output lands up-left of
+    // the scene (compounding through the bloom chain: the halo ghosts up-left of its source). Drop the shift:
+    // the quad then covers the viewport exactly and sampling is centre-aligned, as on the PC.
+    static const char kShift[] = "oPos.xy = (r0 * (-vec4(2.0, -2.0, 0.0, 0.0)) + v0).xy;";
+    size_t sh = s.find(kShift);
+    if (sh != std::string::npos) s.replace(sh, sizeof kShift - 1, "oPos.xy = (v0).xy;");
     static const char kOuts[] = "//@LINK_OUTS\n", kAssign[] = "//@LINK_ASSIGN\n";
     size_t a = s.find(kOuts);
     if (a != std::string::npos) s.replace(a, sizeof kOuts - 1, decl);
