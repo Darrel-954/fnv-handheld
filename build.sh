@@ -141,6 +141,7 @@ grep -qi microsoft /proc/sys/kernel/osrelease 2>/dev/null && IN_WSL=1   # Window
 # ---- pinned inputs --------------------------------------------------------------------------------------------------
 STEAM_EXE_SHA=3a87f92f011e5dc9179ddf733cf08be2b39ea6e5b7a8a9e3a9a72dafcc1b104d     # Steam FalloutNV.exe 1.4.0.525
 UNPACKED_EXE_SHA=84503f801595d4413b7ea0770e9aa372afdb8b02538448bbba050914d889869f  # the same after Steamless
+GOG_EXE_SHA=89e7020487e80f20ddc92ea641c4433b2c6839a82f45a076e414d167d11dd0fe  # GOG FalloutNV.exe 1.4.0.525 (already unpacked; .text identical to the Steamless output except 16 padding bytes)
 TC_URL=https://developer.arm.com/-/media/Files/downloads/gnu/15.2.rel1/binrel/arm-gnu-toolchain-15.2.rel1-x86_64-aarch64-none-linux-gnu.tar.xz
 TC_DIR=toolchains/arm-gnu-toolchain-15.2.rel1-x86_64-aarch64-none-linux-gnu
 STEAMLESS_URL=https://github.com/atom0s/Steamless/releases/download/v3.1.0.5/Steamless.v3.1.0.5.-.by.atom0s.zip
@@ -200,8 +201,12 @@ GEXE=game/FalloutNV.exe
 GSHA=""; [ -f "$GEXE" ] && GSHA=$(sha256sum < "$GEXE" | cut -d' ' -f1)
 SAVED=$(cat game/FalloutNV.exe.sha 2>/dev/null || true)
 if [ ! -f "$GEXE" ] || { [ "$GSHA" != "$UNPACKED_EXE_SHA" ] && [ "$GSHA" != "$SAVED" ]; }; then
-  [ "$(sha256sum < "$GAME/FalloutNV.exe" | cut -d' ' -f1)" = $STEAM_EXE_SHA ] ||
-    die "FalloutNV.exe is not the Steam 1.4.0.525 exe this port is built for (or is already modified: verify the game files in Steam)"
+  if [ "$(sha256sum < "$GAME/FalloutNV.exe" | cut -d' ' -f1)" = $GOG_EXE_SHA ]; then
+    # GOG ships the exe already unpacked (no SteamStub): use it as-is, no Steamless step
+    echo "GOG FalloutNV.exe: using it directly (already unpacked)"
+    cp "$GAME/FalloutNV.exe" "$GEXE"
+  elif [ "$(sha256sum < "$GAME/FalloutNV.exe" | cut -d' ' -f1)" = $STEAM_EXE_SHA ]; then
+    : # Steam exe: unpack below
   cp "$GAME/FalloutNV.exe" game/FalloutNV.steam.exe
   rm -f game/FalloutNV.steam.exe.unpacked.exe
   if [ $IN_WSL = 1 ]; then
@@ -226,12 +231,15 @@ if [ ! -f "$GEXE" ] || { [ "$GSHA" != "$UNPACKED_EXE_SHA" ] && [ "$GSHA" != "$SA
     [ -f game/FalloutNV.steam.exe.unpacked.exe ] || die "Steamless produced no output (is Wine Mono installed?)"
     mv game/FalloutNV.steam.exe.unpacked.exe game/FalloutNV.exe
   fi
+  else
+    die "FalloutNV.exe is not the Steam or GOG 1.4.0.525 exe this port is built for (or is already modified: verify the game files in Steam/GOG)"
+  fi
   GSHA=$(sha256sum < "$GEXE" | cut -d' ' -f1)
   if [ "$GSHA" != "$UNPACKED_EXE_SHA" ]; then
     # a different Steamless build can produce valid but byte-different output: warn and accept it, remembering the
     # hash so later builds do not re-run Steamless for it. The decomp probes still gate correctness when the game boots.
     echo "warning: the unpacked exe hashes to $GSHA, not the pinned $UNPACKED_EXE_SHA" >&2
-    echo "         continuing; if the game misbehaves, verify the Steam files and re-unpack with a matching Steamless" >&2
+    echo "         continuing; if the game misbehaves, verify the game files and re-run the build from a clean checkout" >&2
     echo "$GSHA" > game/FalloutNV.exe.sha
   else
     rm -f game/FalloutNV.exe.sha
