@@ -26,7 +26,8 @@
 0086f640   # TESMain_OnIdle_UpdateAudio: FNV_AUDIO_THROTTLE=n updates audio every n-th frame
 006c3640   # NavMeshObstacleManager::Update: FNV_OBS_THROTTLE=n runs every n-th frame (AI-thread-1 post-render critical path)
 006c2650   # NavMeshObstacleManager::UpdateObstacleBounds: FNV_OBS_DIAG times the AABB recompute
-00c8d390   # bhkRigidBody_GetAabbLocal: FNV_OBS_DIAG times the Havok local-AABB part
+00c8d390   # bhkRigidBody_GetAabbLocal: FNV_OBS_DIAG times the Havok local-AABB part; FNV_OBS_AABB_CACHE
+00c905b0   # hkReferencedObject::removeReference: drops a released shape from the AABB cache
 00c3a5e0   # BSMultiBoundNode::UpdateUpwardPass: FNV_UPWARD_SKIP skips unchanged-bound nodes without a provider
 00c47250   # BSMultiBoundNode::UpdateWorldBound: FNV_MB_DEDUP suppresses the redundant second merge in one upward pass
 007134d0   # InterfaceManager::DrawInterface_Screen: marks the per-frame UI window for FNV_UI_NATIVE routing

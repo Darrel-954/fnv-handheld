@@ -2918,31 +2918,75 @@ void f_006c2650(FnvCpu& s)
 // ---- Shape-keyed local-AABB cache (FNV_OBS_AABB_CACHE) -----------------------------------------------------------
 // bhkRigidBody_GetAabbLocal (0x00c8d390) calls the collision shape's virtual getAabb with a constant global
 // identity transform (0x01268370) and a fixed epsilon, so the result depends only on the shape, never on the
-// body's pose. The shape pointer is [[this+8] + 0x10]. Caching by it is exact while shapes are immutable.
+// body's pose. The shape pointer is [[this+8] + 0x10].
+// A shape pointer is only an identity while the shape lives: shapes are freed when their cell unloads and the address
+// is reused by a later shape (the first version keyed on the pointer alone: 9.5% stale boxes over the 12-stop travel
+// route in check mode, 2026-12-21). So an entry is
+//   - dropped when the shape is released: hkReferencedObject::removeReference (0x00c905b0, hooked below) with a
+//     reference count of 1 is about to delete the object;
+//   - and checked against a fingerprint of the shape (vtable + the 40 bytes after the reference count: type, radius,
+//     data pointers), so a shape freed some other way and replaced at the same address misses instead of hitting.
+// Freed slots are tombstones; the table is cleared when used + tombstones pass 3/4, so probes stay short.
 // FNV_OBS_AABB_CACHE=check: run the original and compare against the cache (shadow validation, logs mismatches).
 // =1: serve from the cache without calling the original. Unset/0: passthrough.
 namespace obsaabb {
-struct Entry { uint32_t key; uint8_t aabb[32]; };
-Entry table[4096];
+const uint32_t kSize = 4096, kTomb = 1;
+struct Entry { uint32_t key; uint32_t fp[11]; uint8_t aabb[32]; };
+Entry table[kSize];
+uint32_t used, tombs;
 std::mutex mu;
-uint64_t hits, misses, mismatches, checks;
-const Entry* find(uint32_t key)
+std::atomic<bool> active{false};      // anything stored yet (the release hook skips the lock before that)
+uint64_t hits, misses, mismatches, checks, fp_misses, released, clears;
+inline uint32_t slot0(uint32_t key) { return key * 2654435761u >> 20; }
+void fingerprint(uint32_t shape, uint32_t* fp)
 {
-    for (uint32_t i = 0; i < 4096; ++i) {
-        const Entry& e = table[(key * 2654435761u >> 20) + i & 4095];
+    fp[0] = M32(shape);                                   // vtable: the shape type
+    for (int i = 0; i < 10; ++i) fp[1 + i] = M32(shape + 8 + 4 * i);   // skip +4 (size/flags, reference count)
+}
+Entry* find(uint32_t key)
+{
+    for (uint32_t i = 0; i < kSize; ++i) {
+        Entry& e = table[(slot0(key) + i) & (kSize - 1)];
         if (!e.key) return nullptr;
         if (e.key == key) return &e;
     }
     return nullptr;
 }
-void store(uint32_t key, const uint8_t* aabb)
+void store(uint32_t key, const uint32_t* fp, const uint8_t* aabb)
 {
-    for (uint32_t i = 0; i < 4096; ++i) {
-        Entry& e = table[(key * 2654435761u >> 20) + i & 4095];
-        if (!e.key || e.key == key) { e.key = key; memcpy(e.aabb, aabb, 32); return; }
+    if (used + tombs >= kSize * 3 / 4) { memset(table, 0, sizeof table); used = tombs = 0; ++clears; }
+    Entry* tomb = nullptr;
+    for (uint32_t i = 0; i < kSize; ++i) {
+        Entry& e = table[(slot0(key) + i) & (kSize - 1)];
+        if (e.key == key) { memcpy(e.fp, fp, sizeof e.fp); memcpy(e.aabb, aabb, 32); return; }
+        if (e.key == kTomb) { if (!tomb) tomb = &e; continue; }
+        if (!e.key) {
+            Entry& d = tomb ? *tomb : e;
+            if (tomb) --tombs;
+            d.key = key; memcpy(d.fp, fp, sizeof d.fp); memcpy(d.aabb, aabb, 32); ++used;
+            active.store(true, std::memory_order_relaxed);
+            return;
+        }
     }
 }
+void erase(uint32_t key)
+{
+    if (Entry* e = find(key)) { e->key = kTomb; --used; ++tombs; ++released; }
+}
 } // namespace obsaabb
+
+// hkReferencedObject::removeReference (thiscall, no arguments): a reference count of 1 means the object is deleted
+// now. Drop a cached AABB for that address first (the cache only ever holds shapes, so other objects find nothing).
+void f_00c905b0_orig(FnvCpu& s);
+void f_00c905b0(FnvCpu& s)
+{
+    if (obsaabb::active.load(std::memory_order_relaxed) && s.ecx && M16(s.ecx + 4u) != 0 && M16(s.ecx + 6u) == 1)
+    {
+        std::lock_guard<std::mutex> lk(obsaabb::mu);
+        obsaabb::erase(s.ecx);
+    }
+    f_00c905b0_orig(s);
+}
 
 void f_00c8d390_orig(FnvCpu& s);
 void f_00c8d390(FnvCpu& s)
@@ -2958,12 +3002,21 @@ void f_00c8d390(FnvCpu& s)
     uint32_t outp = M32(s.esp + 4);   // capture before _orig moves s.esp
     auto t0 = std::chrono::steady_clock::now();
     if (shape && mode && strcmp(mode, "check") == 0) {
-        const obsaabb::Entry* e;
-        { std::lock_guard<std::mutex> lk(obsaabb::mu); e = obsaabb::find(shape); }
+        uint32_t fp[11];
+        obsaabb::fingerprint(shape, fp);
+        bool have = false, fresh = false;
+        uint8_t cached[32];
+        {
+            std::lock_guard<std::mutex> lk(obsaabb::mu);
+            if (const obsaabb::Entry* e = obsaabb::find(shape)) {
+                have = true; fresh = !memcmp(e->fp, fp, sizeof fp);
+                memcpy(cached, e->aabb, 32);
+            }
+        }
         f_00c8d390_orig(s);
-        if (e) {
+        if (have && fresh) {
             ++obsaabb::checks;
-            if (memcmp(e->aabb, (const void*)outp, 32) != 0) {
+            if (memcmp(cached, (const void*)(uintptr_t)outp, 32) != 0) {
                 ++obsaabb::mismatches;
                 char b[160];
                 snprintf(b, sizeof b, "[obs] AABB cache MISMATCH shape %08x (checks %llu mismatches %llu)\n",
@@ -2971,18 +3024,36 @@ void f_00c8d390(FnvCpu& s)
                 fnv_host_log(b);
             }
         } else {
-            std::lock_guard<std::mutex> lk(obsaabb::mu); obsaabb::store(shape, (const uint8_t*)outp);
+            if (have) ++obsaabb::fp_misses;
+            std::lock_guard<std::mutex> lk(obsaabb::mu); obsaabb::store(shape, fp, (const uint8_t*)(uintptr_t)outp);
+        }
+        static uint32_t last_rep;
+        if (g_present_count - last_rep >= 1800) {
+            last_rep = g_present_count;
+            char b[200];
+            snprintf(b, sizeof b, "[obs] AABB cache check: %llu checks, %llu mismatches, %llu fingerprint misses, %llu released, %llu clears\n",
+                     (unsigned long long)obsaabb::checks, (unsigned long long)obsaabb::mismatches,
+                     (unsigned long long)obsaabb::fp_misses, (unsigned long long)obsaabb::released, (unsigned long long)obsaabb::clears);
+            fnv_host_log(b);
         }
     } else if (shape && mode && strcmp(mode, "1") == 0) {
-        const obsaabb::Entry* e;
-        { std::lock_guard<std::mutex> lk(obsaabb::mu); e = obsaabb::find(shape); }
-        if (e) {
+        uint32_t fp[11];
+        obsaabb::fingerprint(shape, fp);
+        bool hit = false;
+        {
+            std::lock_guard<std::mutex> lk(obsaabb::mu);
+            const obsaabb::Entry* e = obsaabb::find(shape);
+            if (e && !memcmp(e->fp, fp, sizeof fp)) { memcpy((void*)(uintptr_t)outp, e->aabb, 32); hit = true; }
+            else if (e) ++obsaabb::fp_misses;
+        }
+        if (hit) {
             ++obsaabb::hits;
-            memcpy((void*)outp, e->aabb, 32);
+            s.eax = outp;
+            s.esp += 8;                        // as the original's ret 4: return address + the out pointer
         } else {
             ++obsaabb::misses;
             f_00c8d390_orig(s);
-            std::lock_guard<std::mutex> lk(obsaabb::mu); obsaabb::store(shape, (const uint8_t*)outp);
+            std::lock_guard<std::mutex> lk(obsaabb::mu); obsaabb::store(shape, fp, (const uint8_t*)(uintptr_t)outp);
         }
     } else {
         f_00c8d390_orig(s);
