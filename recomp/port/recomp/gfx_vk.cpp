@@ -563,6 +563,9 @@ struct Vk
     }
     void sh_worker_run()
     {
+#ifndef FNV_VK_GLSLANG
+        return;   // no SPIR-V compiler in this build; sh_start() never launches this thread
+#else
         for (;;)
         {
             ShJob j;
@@ -592,6 +595,7 @@ struct Vk
                 sh_results.push_back(std::move(r));
             }
         }
+#endif
     }
     // Renderer thread: turn finished compiles into VkShaderModules (draws needing a pending module are skipped).
     void collect_shaders()

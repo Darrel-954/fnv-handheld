@@ -3234,6 +3234,21 @@ const bool on = getenv("FNV_HAVOK_LOCK") != nullptr;
 void f_00c6ae70_orig(FnvCpu& s);
 void f_00c6ae70(FnvCpu& s)
 {
+    // FNV_HAVOK_MT=1: force the multithreaded step path (flag byte 0x12677a2 == 0). hkpWorld_initMtStep
+    // bails if the world is not MT-configured, so this falls back to stepDeltaTime when unsupported.
+    static const bool mt = getenv("FNV_HAVOK_MT") && atoi(getenv("FNV_HAVOK_MT")) != 0;
+    if (getenv("FNV_HAVOK_MT_LOG"))
+    {
+        static uint32_t n;
+        if (++n % 600 == 0)
+        {
+            char b[192];
+            snprintf(b, sizeof b, "[havok] world=%08x +0x30=%u +0x50=%u flag=%u jobq=%08x\n", s.ecx,
+                     M32(s.ecx + 0x30u), M32(s.ecx + 0x50u), M8(0x12677a2u), M32(0x12677d0u));
+            fnv_host_log(b);
+        }
+    }
+    if (mt) M8(0x12677a2u) = 0;
     if (!havoklock::on) { f_00c6ae70_orig(s); return; }
     std::lock_guard<std::recursive_mutex> lk(havoklock::mu);
     f_00c6ae70_orig(s);
@@ -3487,6 +3502,28 @@ static bool refskip_stat(uint32_t self)   // the lever's decision, plus FNV_LEVE
 // child subtree can update on a worker with a copy of the 12-byte NiUpdateData. Only children whose vtable entry
 // for this method is exactly 0x00a5dd70 (base NiNode implementation) are dispatched; anything else falls back to
 // the serial original for the whole call.
+// Which Havok step path runs (FNV_HAVOK_MT_LOG=1): single-threaded stepDeltaTime vs multithreaded
+// stepMultithreaded, counted every 300 calls.
+namespace havokmt {
+static const bool log = getenv("FNV_HAVOK_MT_LOG") != nullptr;
+static std::atomic<uint32_t> single{0}, multi{0};
+void note(bool mt)
+{
+    if (!log) return;
+    uint32_t n = mt ? ++multi : ++single;
+    if (n % 300 == 0)
+    {
+        char b[128];
+        snprintf(b, sizeof b, "[havok] steps: single %u, multithreaded %u\n", single.load(), multi.load());
+        fnv_host_log(b);
+    }
+}
+}  // namespace havokmt
+void f_00c91b10_orig(FnvCpu& s);
+void f_00c91b10(FnvCpu& s) { havokmt::note(false); f_00c91b10_orig(s); }
+void f_00c93ae0_orig(FnvCpu& s);
+void f_00c93ae0(FnvCpu& s) { havokmt::note(true); f_00c93ae0_orig(s); }
+
 // Set by the BSParallelTaskThread::OnStartup hook (0x00c448f0): Havok's system exists and worker arenas may be
 // allocated. Before that, parupdate stays serial.
 std::atomic<bool> g_parupd_havok_ready{false};
@@ -5455,6 +5492,37 @@ static inline void fm_addsub(FnvCpu& s, bool sub, void (*orig)(FnvCpu&))
     if (due()) { orig(s); float w[3]; memcpy(w, (const void*)(uintptr_t)res, 12); report(sub ? "point-point" : "point+point", w, r, 3); return; }
     memcpy((void*)(uintptr_t)res, r, 12);
     s.eax = res; s.ecx = res; s.esp += 12;
+}
+// NiTransform::operator* (thiscall, result at +4, rhs at +8; ret 8): rotation = lhs.rot * rhs.rot,
+// translation = lhs.translate + (lhs.rot * rhs.translate) * lhs.scale, scale = lhs.scale * rhs.scale.
+// Layout: rotation +0 (36), translation +0x24 (12), scale +0x30. All sub-ops in double, rounded at each store.
+void f_0062c250_orig(FnvCpu& s);
+void f_0062c250(FnvCpu& s)
+{
+    using namespace fastmath;
+    if (!on) return f_0062c250_orig(s);
+    const uint32_t lhs = s.ecx, res = M32(s.esp + 4), rhs = M32(s.esp + 8);
+    float r[13];
+    for (int i = 0; i < 3; ++i)
+        for (int j = 0; j < 3; ++j)
+            r[3 * i + j] = (float)(((double)LF(lhs + 12 * i) * LF(rhs + 4 * j) + (double)LF(lhs + 12 * i + 4) * LF(rhs + 12 + 4 * j)) +
+                               (double)LF(lhs + 12 * i + 8) * LF(rhs + 24 + 4 * j));
+    const float ls = LF(lhs + 0x30u);
+    for (int k = 0; k < 3; ++k)
+    {
+        float rot = dot3(lhs + 12 * k, rhs + 0x24u);
+        r[9 + k] = (float)((double)LF(lhs + 0x24u + 4 * k) + (double)((float)((double)rot * (double)ls)));
+    }
+    r[12] = (float)((double)ls * (double)LF(rhs + 0x30u));
+    if (due())
+    {
+        f_0062c250_orig(s);
+        float w[13]; memcpy(w, (const void*)(uintptr_t)res, 52);
+        report("transform*transform", w, r, 13);
+        return;
+    }
+    memcpy((void*)(uintptr_t)res, r, 52);
+    s.eax = res; s.esp += 12;
 }
 void f_00439e90(FnvCpu& s) { if (!fastmath::on) return f_00439e90_orig(s); fm_addsub(s, false, f_00439e90_orig); }
 void f_00439ef0(FnvCpu& s) { if (!fastmath::on) return f_00439ef0_orig(s); fm_addsub(s, true, f_00439ef0_orig); }

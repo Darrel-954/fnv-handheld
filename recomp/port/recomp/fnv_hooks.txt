@@ -32,6 +32,7 @@
 007134d0   # InterfaceManager::DrawInterface_Screen: marks the per-frame UI window for FNV_UI_NATIVE routing
 00a5dd70   # NiNode::UpdateDownwardPass: FNV_REF_SKIP skips idle off-screen refs (default off)
 00493bd0   # Animation::UpdateSceneGraphNoController: FNV_ANIM_DIAG times it
+0062c250   # NiTransform::operator*: FNV_FASTMATH native transform composition
 0096c970   # ProcessLists::ParallelUpdateAnimationScenegraph: FNV_ANIM_DIAG times it
 0086f6a0   # Main_UpdateNonRenderSafeAITasks: FNV_AI_DIAG times it
 008c7190   # AILinearTaskThread::ExecuteTask: FNV_AI_DIAG times it
@@ -44,6 +45,8 @@
 0087b990   # TaskQueueInterface::TaskUnpackFunc: FNV_TASK_DIAG times per task type
 0087a7d0   # PackedTaskQueueProcessor::Process: FNV_TASK_DIAG times it
 00c448f0   # BSParallelTaskThread::OnStartup: sets parupdate havok_ready (Havok system exists)
+00c91b10   # hkpWorld_stepDeltaTime: FNV_HAVOK_MT_LOG counts single-threaded steps
+00c93ae0   # hkpWorld_stepMultithreaded: FNV_HAVOK_MT_LOG counts multithreaded steps
 00c6ae70   # bhkWorld::StepSimulation: FNV_HAVOK_LOCK world mutex (whole physics step)
 0087cf50   # UpdateAnimObjFromTask: FNV_HAVOK_LOCK world mutex (Havok via virtual call)
 0087cfb0   # BSParallelTask_UpdateHavokSync: FNV_HAVOK_LOCK world mutex
