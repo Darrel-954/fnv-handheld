@@ -341,6 +341,37 @@ struct Gles
     uint32_t frames_done = 0;                           // the GPU has finished every frame before this one
     uint32_t st_sub_moved = 0;
     uint32_t st_occ_mark = 0;            // occlusion maps taken at OP_OCC_MARK (before the transparent passes)
+    GLuint qobj[64] = {};                // occlusion queries (OP_QUERY_BEGIN/END, D3DPQ_OCCLUSION)
+    int32_t qactive = -1;                // query currently open (GL allows one per target); others are suppressed
+    std::vector<std::pair<uint32_t, GLuint>> qpending;   // ended queries awaiting a result
+    void query_begin(uint32_t id)
+    {
+        if (id >= 64 || qactive >= 0) return;   // nested begins: the outer query keeps counting
+        if (!qobj[id]) glGenQueries(1, &qobj[id]);
+        glBeginQuery(GL_ANY_SAMPLES_PASSED, qobj[id]);
+        qactive = (int32_t)id;
+    }
+    void query_end(uint32_t id)
+    {
+        if ((int32_t)id != qactive) return;
+        glEndQuery(GL_ANY_SAMPLES_PASSED);
+        qpending.emplace_back(id, qobj[id]);
+        qactive = -1;
+    }
+    void query_poll()   // publish finished results into the PAL slots (pal_d3d9.h)
+    {
+        for (size_t i = 0; i < qpending.size();)
+        {
+            GLuint avail = 0;
+            glGetQueryObjectuiv(qpending[i].second, GL_QUERY_RESULT_AVAILABLE, &avail);
+            if (!avail) { ++i; continue; }
+            GLuint res = 0;
+            glGetQueryObjectuiv(qpending[i].second, GL_QUERY_RESULT, &res);
+            g_pal_query_result[qpending[i].first].store((uint32_t)res, std::memory_order_release);
+            g_pal_query_seq[qpending[i].first].fetch_add(1, std::memory_order_release);
+            qpending.erase(qpending.begin() + i);
+        }
+    }
     bool sub_alloc(uint32_t size, int& arena, uint32_t& base)
     {
         uint32_t sz = (size + 15) & ~15u;
@@ -2503,6 +2534,7 @@ struct Gles
         static const int is_dump = getenv("FNV_IS_DUMP") ? atoi(getenv("FNV_IS_DUMP")) : -1;
         if (is_dump >= 0 && frames == is_dump) dump_is_targets();
         if (!occ_q.empty()) report_occlusion();
+        query_poll();
         if (g_pal_occlusion) { occ_capture(); occ_collect(); ds_draws.clear(); }
         collect_programs();
         if (world_w && !ui_phase) upscale_world();   // no interface this frame (loading screens): the world alone
@@ -2953,6 +2985,8 @@ struct Gles
             break;
         case OP_RESIZE: resize(w[0], w[1], bytes >= 16 ? w[2] : 0, bytes >= 16 ? w[3] : 0); break;
         case OP_UI_BEGIN: ui_begin(); break;
+        case OP_QUERY_BEGIN: query_begin(w[0]); break;
+        case OP_QUERY_END: query_end(w[0]); break;
         case OP_TEX_NEED: tex_need = w[0]; break;
         case OP_DBG_TINT: dbg_tint = w[0]; break;
         case OP_PRESENT: case OP_TEX_STAGE_STATE: case OP_SET_TRANSFORM: break;

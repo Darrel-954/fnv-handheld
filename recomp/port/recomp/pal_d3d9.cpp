@@ -39,6 +39,7 @@ int fnv_fps_cap();                          // fnv_hooks.cpp: Settings > Display
 extern "C" uint64_t* fnv_present_stats() { return (uint64_t*)g_present_stats; }
 
 extern volatile uint32_t g_draw_stats[2];
+void animpar_flush();   // fnv_hooks.cpp: FNV_ANIM_PAR deferred animation updates
 namespace portini { const char* get(const char* key); }   // fnv_hooks.cpp
 namespace {
 #define A(i) harg(s, (i))
@@ -200,7 +201,7 @@ std::map<std::string, uint64_t> g_ps_draws;
 void ps_stat(Device* d);
 void batch_frame();   // FNV_BATCH_STATS
 struct Decl { uint32_t id, count, mem; uint32_t obj; Device* dev; bool skinned = false; };   // skinned: BLENDWEIGHT/BLENDINDICES (FNV_BATCH_STATS)
-struct Query { uint32_t type; uint32_t obj; Device* dev; };
+struct Query { uint32_t type; uint32_t obj; Device* dev; uint32_t id = 0, last_seq = 0; bool pending = false; };
 struct Block { uint32_t obj; Device* dev; };
 
 struct Device
@@ -637,7 +638,17 @@ void q_log()
     snprintf(b + k, sizeof b - k, "\n");
     fnv_host_log(b);
 }
-void q_Issue(FnvCpu& s) { q_count(g_query_issued, ((Query*)com_host(A(0)))->type); RET(0, 2); }
+void q_Issue(FnvCpu& s)
+{
+    Query* q = (Query*)com_host(A(0));
+    q_count(g_query_issued, q->type);
+    if (q->type == 9 && g_ring.enabled)   // occlusion: bracket the draws with renderer queries
+    {
+        if (A(1) == 1) emit(OP_QUERY_BEGIN, {q->id});
+        else if (A(1) == 2) { emit(OP_QUERY_END, {q->id}); q->pending = true; }
+    }
+    RET(0, 2);
+}
 void q_GetData(FnvCpu& s)
 {
     Query* q = (Query*)com_host(A(0));
@@ -647,7 +658,24 @@ void q_GetData(FnvCpu& s)
     if (p && size)
     {
         memset(gbuf(p), 0, size);
-        if (q->type == 9) M32(p) = 100000;                          // occlusion: visible
+        if (q->type == 9)   // occlusion: the renderer's sample count for the last completed query
+        {
+            uint32_t v = 100000;
+            if (g_ring.enabled)
+            {
+                if (q->pending)
+                {
+                    auto t0 = std::chrono::steady_clock::now();
+                    while (g_pal_query_seq[q->id].load(std::memory_order_acquire) == q->last_seq &&
+                           std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count() < 20)
+                        std::this_thread::sleep_for(std::chrono::microseconds(200));
+                    q->last_seq = g_pal_query_seq[q->id].load(std::memory_order_acquire);
+                    q->pending = false;
+                }
+                v = g_pal_query_result[q->id].load(std::memory_order_acquire);
+            }
+            M32(p) = v;
+        }
         else if (q->type == 8) M32(p) = 1;                          // event: done
         else if (q->type == 12 && size >= 8) M32(p) = 1000000;      // timestamp frequency
     }
@@ -729,6 +757,7 @@ void dv_Reset(FnvCpu& s)
 }
 void dv_Present(FnvCpu& s)
 {
+    animpar_flush();
     Device* d = D(s);
     ++d->frame;
     if (g_ring.enabled)
@@ -1462,6 +1491,8 @@ void dv_CreateQuery(FnvCpu& s)
     uint32_t type = A(1);
     if (!A(2)) RET(type == 8 || type == 9 || type == 10 || type == 11 || type == 12 ? 0 : D3DERR_NOTAVAILABLE, 3);
     Query* q = new Query{type, 0, D(s)};
+    static uint32_t next_id = 0;
+    q->id = (++next_id) & 63;   // renderer result slot (only a handful of queries are ever live)
     q_count(g_query_created, type);
     if (getenv("FNV_QUERY_LOG"))
     {
@@ -1693,6 +1724,8 @@ void pal_d3d_fill_level(uint32_t texture, uint32_t face, uint32_t level, const u
 std::atomic<bool> g_pal_buf_readback{false};
 std::atomic<uint32_t> g_pal_tex_pool{1};   // Texture Size -> streaming budget (pal_d3d9.h)
 std::atomic<uint32_t> g_pal_readback_done{0};
+std::atomic<uint32_t> g_pal_query_result[64];
+std::atomic<uint32_t> g_pal_query_seq[64];
 
 // A shader package (shaderpackage0NN.sdp: u32 version 100, count, data bytes; then per shader a 256-byte name, u32 size,
 // bytecode): remember the SHA-1 of every water surface pixel shader (WATER000.pso ..). Called by CreateFileA.

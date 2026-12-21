@@ -53,7 +53,13 @@ enum D3dOp : uint32_t
     OP_DBG_TINT = 38,           // rgba8 (alpha = strength, 0 = none): FNV_PC_VIS overlay colour for the next draws
     OP_TEX_NEED = 39,           // pixels: the largest texture side the next draws can show (their object's projected
                                 // diameter, times FNV_TEX_NEED_BIAS); 0 = unknown (full size); sent when it changes
+    OP_QUERY_BEGIN = 40,        // occlusion query id (D3DPQ_OCCLUSION Issue(1)): count samples passing depth from here
+    OP_QUERY_END = 41,          // occlusion query id (Issue(2)): stop counting; the renderer publishes the result
 };
+// Occlusion query results, written by renderers when a query completes (OP_QUERY_END): samples passed,
+// and a sequence number incremented per completed query. Indexed by the PAL-assigned query id (< 64).
+extern std::atomic<uint32_t> g_pal_query_result[64];
+extern std::atomic<uint32_t> g_pal_query_seq[64];
 // OP_RESIZE carries two more words when the world renders below the back buffer's size: world width, height
 // (g_pal_world_w/h, set by the Resolution option in fnv_hooks.cpp; 0 = the back buffer's size)
 extern uint32_t g_pal_world_w, g_pal_world_h;

@@ -31,6 +31,23 @@
 00c47250   # BSMultiBoundNode::UpdateWorldBound: FNV_MB_DEDUP suppresses the redundant second merge in one upward pass
 007134d0   # InterfaceManager::DrawInterface_Screen: marks the per-frame UI window for FNV_UI_NATIVE routing
 00a5dd70   # NiNode::UpdateDownwardPass: FNV_REF_SKIP skips idle off-screen refs (default off)
+00493bd0   # Animation::UpdateSceneGraphNoController: FNV_ANIM_DIAG times it
+0096c970   # ProcessLists::ParallelUpdateAnimationScenegraph: FNV_ANIM_DIAG times it
+0086f6a0   # Main_UpdateNonRenderSafeAITasks: FNV_AI_DIAG times it
+008c7190   # AILinearTaskThread::ExecuteTask: FNV_AI_DIAG times it
+00453550   # TES::UpdateCellAnimations: FNV_AI_DIAG times it
+0096c240   # ProcessLists::UpdateMagicTempEffects: FNV_AI_DIAG times it
+0096c710   # ProcessLists_ReconcileDetectionDataForActor: FNV_AI_DIAG times it
+009781d0   # ProcessLists_UpdateNonRenderSafeStuff: FNV_AI_DIAG times it
+0087a790   # TaskQueueInterface_ProcessQueue: FNV_AI_DIAG times it
+00991600   # CombatManager_UpdateMainThread: FNV_AI_DIAG times it
+0087b990   # TaskQueueInterface::TaskUnpackFunc: FNV_TASK_DIAG times per task type
+0087a7d0   # PackedTaskQueueProcessor::Process: FNV_TASK_DIAG times it
+00c448f0   # BSParallelTaskThread::OnStartup: sets parupdate havok_ready (Havok system exists)
+00c6ae70   # bhkWorld::StepSimulation: FNV_HAVOK_LOCK world mutex (whole physics step)
+0087cf50   # UpdateAnimObjFromTask: FNV_HAVOK_LOCK world mutex (Havok via virtual call)
+0087cfb0   # BSParallelTask_UpdateHavokSync: FNV_HAVOK_LOCK world mutex
+00c8d1d0   # bhkRigidBody::SetPosRot: FNV_HAVOK_LOCK world mutex + caller log (crash-stack entry)
 00a59f90   # NiAVObject::UpdateDownwardPass: FNV_REF_SKIP skips idle off-screen refs (default off)
 0092f260   # MobileObject::Move: FNV_MOVE_STATS counts moves per reference and their navmesh searches (passthrough)
 00696cf0   # NavMesh::FindClosestTriangleForLocation: FNV_MOVE_STATS calls and time (passthrough)
@@ -91,3 +108,4 @@
 00655fa0   # BSFaceGenManager::PrepareHeadForShaders: FNV_FACE_STATS timing (head appearance setup)
 00652040   # BSFaceGenManager::LoadEGTData: FNV_FACE_STATS timing (EGT basis load/touch)
 0064ceb0   # BSFaceGenImage::GetCompressedImage: FNV_FACE_STATS timing (tint texture compression)
+006427c0   # Sun::Sun_GetSunOcclusionPercent: FNV_SUN_DIAG logs the pick occlusion percent (sun glare through walls)

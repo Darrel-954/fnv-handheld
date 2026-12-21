@@ -94,7 +94,7 @@ void vlog(const char* fmt, ...)
     X(vkCmdSetViewport) X(vkCmdSetScissor) X(vkCmdSetDepthBias) X(vkCmdSetBlendConstants)                            \
     X(vkCmdSetStencilCompareMask) X(vkCmdSetStencilWriteMask) X(vkCmdSetStencilReference) X(vkCmdPushConstants)       \
     X(vkCmdClearAttachments) X(vkCreateComputePipelines) X(vkCmdDispatch)                                            \
-    X(vkCreateQueryPool) X(vkCmdResetQueryPool) X(vkCmdWriteTimestamp) X(vkGetQueryPoolResults)
+    X(vkCreateQueryPool) X(vkCmdResetQueryPool) X(vkCmdBeginQuery) X(vkCmdEndQuery) X(vkCmdWriteTimestamp) X(vkGetQueryPoolResults)
 #define VK_DECL(f) PFN_##f f;
 VK_FUNCS(VK_DECL)
 PFN_vkGetInstanceProcAddr gipa;
@@ -652,6 +652,63 @@ struct Vk
     bool nodraw = getenv("FNV_GFX_DEBUG") && (atoi(getenv("FNV_GFX_DEBUG")) & 64);
     VkQueryPool tq[kFrames] = {};
     uint32_t tqn[kFrames] = {};
+    VkQueryPool qpool = VK_NULL_HANDLE;   // occlusion queries (OP_QUERY_BEGIN/END, D3DPQ_OCCLUSION)
+    std::vector<uint32_t> qpending;       // query ids awaiting a result
+    bool qopen[64] = {};                  // BeginQuery issued in the current command buffer
+    bool qdefer[64] = {};                 // BEGIN seen, not yet issued (waiting for the first draw)
+    bool qsuppressed[64] = {};            // BEGIN skipped; its END is ignored too
+    void query_begin(uint32_t id)
+    {
+        if (!qpool || id >= 64 || qopen[id] || qdefer[id]) return;
+        for (int i = 0; i < 64; ++i)   // one open query at a time: the blob faults on overlapping queries
+            if (qopen[i] || qdefer[i]) { qsuppressed[id] = true; return; }
+        for (uint32_t p : qpending)   // previous result not collected yet: resetting would fault the driver
+            if (p == id) { qsuppressed[id] = true; return; }
+        qdefer[id] = true;   // issued at the first draw, so Begin/End always share a command buffer
+    }
+    void query_flush()   // first draw of the frame: issue deferred begins before the pass opens
+    {
+        for (int id = 0; id < 64; ++id)
+            if (qdefer[id])
+            {
+                close_pass();   // vkCmdResetQueryPool must be outside a render pass
+                vkCmdResetQueryPool(main_cb(), qpool, id, 1);
+                vkCmdBeginQuery(main_cb(), qpool, id, 0);
+                qdefer[id] = false;
+                qopen[id] = true;
+            }
+    }
+    void query_end(uint32_t id)
+    {
+        if (!qpool || id >= 64) return;
+        if (qsuppressed[id]) { qsuppressed[id] = false; return; }
+        if (qdefer[id]) { qdefer[id] = false; return; }   // no draws counted
+        if (!qopen[id]) return;   // END without a seen BEGIN: ignore (driver faults on it)
+        vkCmdEndQuery(main_cb(), qpool, id);
+        qopen[id] = false;
+        qpending.push_back(id);
+    }
+    void query_close_all()   // before vkEndCommandBuffer: a query must not straddle Present
+    {
+        for (int id = 0; id < 64; ++id)
+        {
+            qdefer[id] = false;
+            if (qopen[id]) { vkCmdEndQuery(main_cb(), qpool, id); qopen[id] = false; qpending.push_back(id); }
+        }
+    }
+    void query_poll()   // publish finished results into the PAL slots (pal_d3d9.h); called after submit
+    {
+        for (size_t i = 0; i < qpending.size();)
+        {
+            uint64_t res = 0;
+            VkResult r = vkGetQueryPoolResults(dev, qpool, qpending[i], 1, sizeof(uint64_t), &res, sizeof(uint64_t),
+                                               VK_QUERY_RESULT_64_BIT);
+            if (r != VK_SUCCESS) { ++i; continue; }
+            g_pal_query_result[qpending[i]].store((uint32_t)res, std::memory_order_release);
+            g_pal_query_seq[qpending[i]].fetch_add(1, std::memory_order_release);
+            qpending.erase(qpending.begin() + i);
+        }
+    }
     std::vector<std::string> tlab[kFrames];
     std::map<std::string, std::pair<double, uint64_t>> tagg;   // label -> GPU ms total, occurrences
     double tframe_ms = 0;
@@ -2463,6 +2520,7 @@ struct Vk
 
     void draw(uint32_t op, const uint32_t* w, uint32_t bytes)
     {
+        query_flush();
         ++draws;
         if (!vs || !ps) { ++skip_ff; return; }
         Program* pr = program(vs, ps);
@@ -3234,6 +3292,7 @@ void Vk::present()
         vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
     }
     tstamp(cb, "present: blit to swapchain + overlay");
+    query_close_all();
     vkEndCommandBuffer(cb);
     VkCommandBuffer cbs[2];
     uint32_t ncb = 0;
@@ -3244,6 +3303,7 @@ void Vk::present()
     VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, have_image ? 1u : 0u, &f.acquired, &wait, ncb, cbs,
                     have_image ? 1u : 0u, &f.rendered};
     ok(vkQueueSubmit(queue, 1, &si, f.fence), "vkQueueSubmit");
+    query_poll();
     f.submitted = true;
     if (have_image)
     {
@@ -3406,6 +3466,10 @@ Vk* vk_create(SDL_Window* win, int window_w, int window_h)
     dci.pEnabledFeatures = &want;
     if (!ok(vkCreateDevice(v->pd, &dci, nullptr, &v->dev), "vkCreateDevice")) return nullptr;
     vkGetDeviceQueue(v->dev, v->family, 0, &v->queue);
+    {
+        VkQueryPoolCreateInfo qp{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, nullptr, 0, VK_QUERY_TYPE_OCCLUSION, 64};
+        if (!ok(vkCreateQueryPool(v->dev, &qp, nullptr, &v->qpool), "vkCreateQueryPool (occlusion)")) return nullptr;
+    }
     if (v->vkt)
     {
         if (qf[v->family].timestampValidBits && v->props.limits.timestampPeriod > 0)
@@ -3620,6 +3684,8 @@ void vk_packet(Vk* v, uint32_t op, const uint32_t* w, uint32_t bytes)
     case OP_CLEAR: if (g_pal_occlusion) v->occ_on_clear(w); v->clear(w); break;
     case OP_COLOR_FILL: v->color_fill(w); break;
     case OP_OCC_MARK: break;   // GLES only for now (capturing here would end the render pass mid-frame)
+    case OP_QUERY_BEGIN: v->query_begin(w[0]); break;
+    case OP_QUERY_END: v->query_end(w[0]); break;
     case OP_STRETCH: v->stretch(w); break;
     case OP_RESIZE: if (w[0] && w[1]) v->resize(w[0], w[1], bytes >= 16 ? w[2] : 0, bytes >= 16 ? w[3] : 0); break;
     case OP_TEX_NEED: v->tex_need = w[0]; break;

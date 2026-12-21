@@ -65,7 +65,7 @@ extern "C" void fnv_register_functions(const uint32_t* addrs, const FnvFn* fns, 
     {
         uint32_t off = addrs[i] - kFnvDirectLo;
         if (!(off & 15u) && off < kFnvDirectHi - kFnvDirectLo) fnv_direct[off >> 4] = fns[i];
-        if ((g_count + 1) * 2 > g_mask)
+        if ((g_count + 1) * 4 > g_mask)
             grow();
         uint32_t j = hash(addrs[i]) & g_mask;
         while (g_keys[j] && g_keys[j] != addrs[i]) j = (j + 1) & g_mask;
@@ -77,6 +77,14 @@ extern "C" void fnv_register_functions(const uint32_t* addrs, const FnvFn* fns, 
 
 FnvFn fnv_lookup(uint32_t addr)
 {
+    // direct table first (aligned targets in .text): one load, no hash. Covers fnv_guest_call and any
+    // path that reaches fnv_dispatch without going through fnv_dispatch_fast.
+    if (fnv_direct)
+    {
+        uint32_t off = addr - kFnvDirectLo;
+        if (__builtin_expect(!(off & 15u) && off < kFnvDirectHi - kFnvDirectLo, 1))
+            if (FnvFn f = fnv_direct[off >> 4]) return f;
+    }
     if (!g_mask) return nullptr;
     uint32_t j = hash(addr) & g_mask;
     while (g_keys[j])

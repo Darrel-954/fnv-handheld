@@ -243,6 +243,29 @@ void f_0064ceb0(FnvCpu& s)
     if (__atomic_load_n(&st.calls, __ATOMIC_RELAXED) % 25 == 0) facestats::report("GetCompressedImage", st);
 }
 
+// ---- Sun glare occlusion diagnostic (FNV_SUN_DIAG) ---------------------------------------------------------
+// Sun::Sun_GetSunOcclusionPercent (0x006427c0, thiscall, float return on the x87 stack) reads the
+// NiPick result stored at this+0x28 (+0x44 = occlusion percent). UpdateSun scales the sun-glare
+// billboard by pow(1 - percent, k), so a percent of 0 while geometry blocks the sun means the pick
+// missed and the glare renders through walls. Log every 30th call.
+void f_006427c0_orig(FnvCpu& s);
+void f_006427c0(FnvCpu& s)
+{
+    static const bool diag = getenv("FNV_SUN_DIAG") != nullptr;
+    if (!diag) return f_006427c0_orig(s);
+    uint32_t self = s.ecx;
+    f_006427c0_orig(s);
+    static uint32_t n = 0;
+    if ((++n % 30) == 0)
+    {
+        float pct = (float)s.st[s.depth - 1];
+        uint32_t pick = M32(self + 0x28);
+        char b[160];
+        snprintf(b, sizeof b, "[sun] occlusion percent %.4f (pick %08x, this %08x)\n", pct, pick, self);
+        fnv_host_log(b);
+    }
+}
+
 // ---- FORenderedMenu::SetScreenTexture (0x007fae70) ------------------------------------------------------------------
 // thiscall (menu), [esp+4] the NiTexture (0: the default screen.dds). Diagnosis of the blank Pip-Boy screen: which
 // callers run and with what (FNV_HOOK_LOG; the first 40 calls).
@@ -274,6 +297,8 @@ void f_007fae70(FnvCpu& s)
 // and nothing waits, so no deadlock).
 #include <atomic>
 #include <mutex>
+namespace parworkers { bool run_splitter(FnvCpu& s, uint32_t fn, uint32_t arg); }
+namespace havoklock { extern std::recursive_mutex mu; extern const bool on; }
 void f_00c44c40_orig(FnvCpu& s);
 void f_00c44c40(FnvCpu& s)
 {
@@ -281,6 +306,21 @@ void f_00c44c40(FnvCpu& s)
     static const bool log = getenv("FNV_HOOK_LOG") != nullptr;
     if (busy.try_lock())
     {
+        // FNV_PAR_WORKERS: split the range splitter across a guest-thread pool instead of the manager's one worker.
+        // All four work functions pool: MarkNodeIfCheckFails (0x00974960), UpdateAnimSceneGraph (0x0096cb20),
+        // UpdateAnimObjFromTask (0x0087cf50), BSParallelTask_UpdateHavokSync (0x0087cfb0). Pool workers
+        // replicate OnStartup's EnsureArenaAllocated, which is what makes the Havok functions safe on bare
+        // guest threads. FNV_HAVOK_LOCK additionally serializes Havok access against StepSimulation but
+        // costs more than it gains (mutex contention), so it stays opt-in.
+        uint32_t workfn = M32(M32(s.esp + 8));
+        bool safe = workfn == 0x00974960u || workfn == 0x0096cb20u ||
+                    workfn == 0x0087cf50u || workfn == 0x0087cfb0u;
+        if (M32(s.esp + 4) == 0x00c44d90u && safe &&
+            parworkers::run_splitter(s, M32(s.esp + 4), M32(s.esp + 8)))
+        {
+            busy.unlock();
+            return;
+        }
         f_00c44c40_orig(s);
         busy.unlock();
         return;
@@ -2636,7 +2676,13 @@ void f_00974960(FnvCpu& s)
 {
     static const bool log = getenv("FNV_TEMPFX_LOG") != nullptr;
     uint32_t arr = M32(s.esp + 4), idx = M32(s.esp + 8);
-    f_00974960_orig(s);
+    if (havoklock::on)
+    {
+        std::lock_guard<std::recursive_mutex> lk(havoklock::mu);
+        f_00974960_orig(s);
+    }
+    else
+        f_00974960_orig(s);
     if (!log) return;
     static std::atomic<uint32_t> calls, finished;
     static std::atomic<int64_t> last_ms;
@@ -3035,6 +3081,382 @@ void f_00c47250(FnvCpu& s)   // BSMultiBoundNode::UpdateWorldBound: FNV_MB_DEDUP
     f_00c47250_orig(s);
 }
 
+// ---- animation update timing (FNV_ANIM_DIAG=1) -------------------------------------------------------------------
+namespace animdiag
+{
+static const bool on = getenv("FNV_ANIM_DIAG") != nullptr;
+__thread uint64_t ns[2] = {};
+__thread uint32_t n[2] = {};
+__thread uint32_t frame_count = 0;
+void timed(int id, FnvCpu& s, void (*orig)(FnvCpu&))
+{
+    if (!on) { orig(s); return; }
+    auto t0 = std::chrono::steady_clock::now();
+    orig(s);
+    ns[id] += (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
+    ++n[id];
+}
+void report()
+{
+    static uint64_t last_ns[2] = {};
+    static uint32_t last_n[2] = {};
+    char b[256];
+    snprintf(b, sizeof b, "[anim] UpdateSceneGraphNoController %.2f ms/frame (%.1f calls) | ParallelUpdateAnimationScenegraph %.2f ms/frame (%.1f calls)\n",
+             (double)(ns[0] - last_ns[0]) / 300.0 / 1e6, (double)(n[0] - last_n[0]) / 300.0,
+             (double)(ns[1] - last_ns[1]) / 300.0 / 1e6, (double)(n[1] - last_n[1]) / 300.0);
+    fnv_host_log(b);
+    memcpy(last_ns, ns, sizeof ns);
+    memcpy(last_n, n, sizeof n);
+}
+}  // namespace animdiag
+// ---- AI task timing (FNV_AI_DIAG=1) ---------------------------------------------------------------------------
+namespace aidiag
+{
+static const bool on = getenv("FNV_AI_DIAG") != nullptr;
+__thread uint64_t ns[8] = {};
+__thread uint32_t n[8] = {};
+__thread uint32_t frames = 0;
+void timed(int id, FnvCpu& s, void (*orig)(FnvCpu&))
+{
+    if (!on) { orig(s); return; }
+    auto t0 = std::chrono::steady_clock::now();
+    orig(s);
+    ns[id] += (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
+    ++n[id];
+}
+void report()
+{
+    static uint64_t last_ns[8] = {};
+    static uint32_t last_n[8] = {};
+    char b[512];
+    snprintf(b, sizeof b,
+             "[ai] Main_UpdateNonRenderSafeAITasks %.2f | ExecuteTask %.2f (%.1f) | UpdateCellAnimations %.2f (%.1f) | UpdateMagicTempEffects %.2f (%.1f) | ReconcileDetection %.2f (%.1f) | UpdateNonRenderSafeStuff %.2f (%.1f) | TaskQueue_ProcessQueue %.2f (%.1f) | CombatManager_UpdateMainThread %.2f (%.1f)  [ms/frame]\n",
+             (double)(ns[0] - last_ns[0]) / 300.0 / 1e6,
+             (double)(ns[1] - last_ns[1]) / 300.0 / 1e6, (double)(n[1] - last_n[1]) / 300.0,
+             (double)(ns[2] - last_ns[2]) / 300.0 / 1e6, (double)(n[2] - last_n[2]) / 300.0,
+             (double)(ns[3] - last_ns[3]) / 300.0 / 1e6, (double)(n[3] - last_n[3]) / 300.0,
+             (double)(ns[4] - last_ns[4]) / 300.0 / 1e6, (double)(n[4] - last_n[4]) / 300.0,
+             (double)(ns[5] - last_ns[5]) / 300.0 / 1e6, (double)(n[5] - last_n[5]) / 300.0,
+             (double)(ns[6] - last_ns[6]) / 300.0 / 1e6, (double)(n[6] - last_n[6]) / 300.0,
+             (double)(ns[7] - last_ns[7]) / 300.0 / 1e6, (double)(n[7] - last_n[7]) / 300.0);
+    fnv_host_log(b);
+    memcpy(last_ns, ns, sizeof ns);
+    memcpy(last_n, n, sizeof n);
+}
+}  // namespace aidiag
+void f_0086f6a0_orig(FnvCpu& s);
+void f_0086f6a0(FnvCpu& s)
+{
+    aidiag::timed(0, s, f_0086f6a0_orig);
+    if (aidiag::on && ++aidiag::frames % 300 == 0) aidiag::report();
+}   // Main_UpdateNonRenderSafeAITasks
+void f_008c7190_orig(FnvCpu& s);
+void f_008c7190(FnvCpu& s) { aidiag::timed(1, s, f_008c7190_orig); }   // AILinearTaskThread::ExecuteTask
+void f_00453550_orig(FnvCpu& s);
+void f_00453550(FnvCpu& s) { aidiag::timed(2, s, f_00453550_orig); }   // TES::UpdateCellAnimations
+void f_0096c240_orig(FnvCpu& s);
+void f_0096c240(FnvCpu& s) { aidiag::timed(3, s, f_0096c240_orig); }   // ProcessLists::UpdateMagicTempEffects
+void f_0096c710_orig(FnvCpu& s);
+void f_0096c710(FnvCpu& s) { aidiag::timed(4, s, f_0096c710_orig); }   // ProcessLists_ReconcileDetectionDataForActor
+void f_009781d0_orig(FnvCpu& s);
+void f_009781d0(FnvCpu& s) { aidiag::timed(5, s, f_009781d0_orig); }   // ProcessLists_UpdateNonRenderSafeStuff
+void f_0087a790_orig(FnvCpu& s);
+void f_0087a790(FnvCpu& s) { aidiag::timed(6, s, f_0087a790_orig); }   // TaskQueueInterface_ProcessQueue
+void f_00991600_orig(FnvCpu& s);
+void f_00991600(FnvCpu& s) { aidiag::timed(7, s, f_00991600_orig); }   // CombatManager_UpdateMainThread
+
+// ---- packed task unpack timing (FNV_TASK_DIAG=1) ---------------------------------------------------------------
+namespace taskdiag
+{
+static const bool on = getenv("FNV_TASK_DIAG") != nullptr;
+__thread uint64_t ns[64] = {};
+__thread uint32_t n[64] = {};
+__thread uint32_t frames = 0;
+void timed(FnvCpu& s, void (*orig)(FnvCpu&))
+{
+    if (!on) { orig(s); return; }
+    uint32_t task = M32(s.esp + 4);
+    uint32_t type = task ? M32(task) : 0;
+    auto t0 = std::chrono::steady_clock::now();
+    orig(s);
+    if (type < 64)
+    {
+        ns[type] += (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
+        ++n[type];
+    }
+}
+void report()
+{
+    char b[1024];
+    int off = snprintf(b, sizeof b, "[task] per-type ms per 300 unpack calls:");
+    for (int i = 0; i < 64 && off < (int)sizeof b - 32; ++i)
+        if (n[i]) off += snprintf(b + off, sizeof b - off, " %d:%.2f(%.1f)", i, (double)ns[i] / 300.0 / 1e6, (double)n[i] / 300.0);
+    fnv_host_log(b);
+    memset(ns, 0, sizeof ns);
+    memset(n, 0, sizeof n);
+}
+}  // namespace taskdiag
+void f_0087b990_orig(FnvCpu& s);
+void f_0087b990(FnvCpu& s)
+{
+    taskdiag::timed(s, f_0087b990_orig);
+    if (taskdiag::on && ++taskdiag::frames % 300 == 0) taskdiag::report();
+}   // TaskQueueInterface::TaskUnpackFunc
+void f_0087a7d0_orig(FnvCpu& s);
+void f_0087a7d0(FnvCpu& s)
+{
+    if (!taskdiag::on) { f_0087a7d0_orig(s); return; }
+    auto t0 = std::chrono::steady_clock::now();
+    f_0087a7d0_orig(s);
+    static uint64_t tot = 0;
+    static uint32_t cnt = 0;
+    tot += (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
+    if (++cnt % 300 == 0)
+    {
+        char b[128];
+        snprintf(b, sizeof b, "[task] Process %.2f ms/frame (%.1f calls)\n", (double)tot / 300.0 / 1e6, (double)cnt / 300.0);
+        fnv_host_log(b);
+        tot = 0;
+    }
+}   // PackedTaskQueueProcessor::Process
+
+// ---- Havok world mutex (FNV_HAVOK_LOCK=1) -------------------------------------------------------------------------------
+// World-level serialization, not leaf entry points: the task functions touch shared hkpSimulation state through
+// virtual dispatch (UpdateAnimObjFromTask has exactly one indirect call), so locking named leaf functions misses
+// most of it. Locking the whole physics step plus both Havok-touching task functions on one recursive mutex
+// makes every Havok access from the main thread and the splitter pool mutually exclusive; scene-graph-only
+// work (UpdateAnimSceneGraph, MarkNodeIfCheckFails) runs lock-free in parallel with it.
+namespace havoklock
+{
+std::recursive_mutex mu;
+const bool on = getenv("FNV_HAVOK_LOCK") != nullptr;
+}  // namespace havoklock
+void f_00c6ae70_orig(FnvCpu& s);
+void f_00c6ae70(FnvCpu& s)
+{
+    if (!havoklock::on) { f_00c6ae70_orig(s); return; }
+    std::lock_guard<std::recursive_mutex> lk(havoklock::mu);
+    f_00c6ae70_orig(s);
+}
+void f_0087cf50_orig(FnvCpu& s);
+void f_0087cf50(FnvCpu& s)
+{
+    if (!havoklock::on) { f_0087cf50_orig(s); return; }
+    std::lock_guard<std::recursive_mutex> lk(havoklock::mu);
+    f_0087cf50_orig(s);
+}
+void f_0087cfb0_orig(FnvCpu& s);
+void f_0087cfb0(FnvCpu& s)
+{
+    if (!havoklock::on) { f_0087cfb0_orig(s); return; }
+    std::lock_guard<std::recursive_mutex> lk(havoklock::mu);
+    f_0087cfb0_orig(s);
+}
+void f_00c8d1d0_orig(FnvCpu& s);
+void f_00c8d1d0(FnvCpu& s)
+{
+    if (!havoklock::on) { f_00c8d1d0_orig(s); return; }
+    static const bool log = getenv("FNV_SETPOSROT_LOG") != nullptr;
+    if (log)
+    {
+        char b[160];
+        snprintf(b, sizeof b, "[setposrot] tid=%ld ret=%08x this=%08x\n", (long)pthread_self(), M32(s.esp), s.ecx);
+        fnv_host_log(b);
+    }
+    std::lock_guard<std::recursive_mutex> lk(havoklock::mu);
+    f_00c8d1d0_orig(s);
+}
+
+// ---- parallel task splitter pool (FNV_PAR_WORKERS=<threads incl. main>, default 1 = original) -------------------
+// BSParallelTaskManager is built with exactly one worker thread, so all "parallel" animation/Havok/cell work runs
+// on it while the main thread waits. The range splitter (0xc44d90) grabs indices via InterlockedIncrement on the
+// work object's +0xc counter, so it is safe to run on several guest threads at once. This hook bypasses the
+// manager's worker threads: when RunTask_0 receives the splitter, the work object is split across this pool
+// (plus the main thread) instead of StartThreads/CallStoredCallback/WaitForWorkers.
+namespace parworkers
+{
+int want = [] { const char* e = getenv("FNV_PAR_WORKERS"); int n = e ? atoi(e) : 1; return n > 8 ? 8 : n; }();
+struct W { FnvCpu* cpu = nullptr; uint32_t arena_owner = 0; };
+W wk[8];
+int nwk = 0;
+pthread_mutex_t mx = PTHREAD_MUTEX_INITIALIZER;
+pthread_cond_t cv = PTHREAD_COND_INITIALIZER, done_cv = PTHREAD_COND_INITIALIZER;
+uint32_t generation = 0, work_fn = 0, work_arg = 0;
+int done_count = 0;
+void wfn(void* p)
+{
+    int id = (int)(intptr_t)p;
+    fnv_host_set_thread_name(0, "parwork");
+    wk[id].cpu = fnv_host_guest_thread_cpu(1u << 20);
+    if (!wk[id].cpu) return;
+    // Replicate BSParallelTaskThread::OnStartup (0x00c448f0): allocate this thread's Havok TemporaryArena
+    // via EnsureArenaAllocated (0x00c80130) — hkBaseSystem_initThread is the per-thread Havok setup the
+    // manager worker gets and a bare guest thread lacks; without it Havok task functions corrupt state.
+    wk[id].arena_owner = (uint32_t)(uintptr_t)low_calloc(8, 1);
+    if (wk[id].arena_owner)
+    {
+        uint32_t owner = wk[id].arena_owner;
+        fnv_guest_call(*wk[id].cpu, 0x00c80130u, &owner, 1);
+    }
+    uint32_t mygen = 0;
+    for (;;)
+    {
+        pthread_mutex_lock(&mx);
+        while (generation == mygen) pthread_cond_wait(&cv, &mx);
+        mygen = generation;
+        uint32_t fn = work_fn, arg = work_arg;
+        pthread_mutex_unlock(&mx);
+        FnvCpu& c = *wk[id].cpu;
+        fnv_guest_call(c, fn, &arg, 1);
+        pthread_mutex_lock(&mx);
+        if (++done_count >= nwk) pthread_cond_signal(&done_cv);
+        pthread_mutex_unlock(&mx);
+    }
+}
+bool ensure_pool()
+{
+    static int state = 0;
+    if (state) return state == 1;
+    state = 2;
+    if (want < 2 || !fnv_host_guest_thread_cpu) return false;
+    nwk = want - 1;
+    for (int i = 0; i < nwk; ++i)
+    {
+        pthread_t t;
+        if (pthread_create(&t, nullptr, [](void* p) -> void* { wfn(p); return nullptr; }, (void*)(intptr_t)i)) return false;
+        pthread_detach(t);
+    }
+    state = 1;
+    return true;
+}
+bool run_splitter(FnvCpu& s, uint32_t fn, uint32_t arg)
+{
+    if (!ensure_pool()) return false;
+    pthread_mutex_lock(&mx);
+    work_fn = fn; work_arg = arg; done_count = 0;
+    ++generation;
+    pthread_cond_broadcast(&cv);
+    pthread_mutex_unlock(&mx);
+    if (!getenv("FNV_PAR_WORKERS_NOHELP"))
+        fnv_guest_call(s, fn, &arg, 1);   // main thread helps
+    pthread_mutex_lock(&mx);
+    while (done_count < nwk) pthread_cond_wait(&done_cv, &mx);
+    pthread_mutex_unlock(&mx);
+    return true;
+}
+}  // namespace parworkers
+
+// ---- deferred parallel animation update (FNV_ANIM_PAR=<threads incl. main>, default 0 = off) --------------------
+// Animation::UpdateSceneGraphNoController (9.54 ms/frame, 18 calls at the porch) updates one actor's root node and
+// is independent per actor, but callers invoke it synchronously. Queue the calls and flush them in parallel on
+// worker guest threads at Present (one frame of animation lag); the original still applies its own deferral logic
+// when run. Queue cap falls back to synchronous execution so a missing Present cannot stall loading.
+namespace animpar
+{
+int nthreads = [] { const char* e = getenv("FNV_ANIM_PAR"); int n = e ? atoi(e) : 0; return n > 8 ? 8 : n; }();
+thread_local bool worker = false;
+struct W { FnvCpu* cpu = nullptr; };
+W wk[8];
+int nwk = 0;
+pthread_mutex_t mx = PTHREAD_MUTEX_INITIALIZER;
+pthread_cond_t cv = PTHREAD_COND_INITIALIZER, done_cv = PTHREAD_COND_INITIALIZER;
+uint32_t generation = 0, next_idx = 0, nitems = 0, done_count = 0;
+std::vector<uint32_t> pending, items;
+void wfn(void* p)
+{
+    int id = (int)(intptr_t)p;
+    fnv_host_set_thread_name(0, "animpar");
+    wk[id].cpu = fnv_host_guest_thread_cpu(1u << 20);
+    if (!wk[id].cpu) return;
+    worker = true;
+    uint32_t mygen = 0;
+    for (;;)
+    {
+        pthread_mutex_lock(&mx);
+        while (generation == mygen) pthread_cond_wait(&cv, &mx);
+        mygen = generation;
+        pthread_mutex_unlock(&mx);
+        for (;;)
+        {
+            uint32_t i = __atomic_add_fetch(&next_idx, 1u, __ATOMIC_ACQ_REL) - 1;
+            if (i >= nitems) break;
+            FnvCpu& c = *wk[id].cpu;
+            c.ecx = items[i];
+            fnv_guest_call(c, 0x00493bd0u, nullptr, 0);
+        }
+        pthread_mutex_lock(&mx);
+        if (++done_count >= nwk) pthread_cond_signal(&done_cv);
+        pthread_mutex_unlock(&mx);
+    }
+}
+bool ensure_pool()
+{
+    static int state = 0;
+    if (state) return state == 1;
+    state = 2;
+    if (nthreads < 2 || !fnv_host_guest_thread_cpu) return false;
+    nwk = nthreads - 1;
+    for (int i = 0; i < nwk; ++i)
+    {
+        pthread_t t;
+        if (pthread_create(&t, nullptr, [](void* p) -> void* { wfn(p); return nullptr; }, (void*)(intptr_t)i)) return false;
+        pthread_detach(t);
+    }
+    state = 1;
+    return true;
+}
+bool on() { return nthreads >= 2; }
+void enqueue(uint32_t self, void (*orig)(FnvCpu&), FnvCpu& s)
+{
+    if (!ensure_pool())
+    {
+        orig(s);
+        return;
+    }
+    pthread_mutex_lock(&mx);
+    if (pending.size() < 512) pending.push_back(self);
+    else
+    {
+        pthread_mutex_unlock(&mx);
+        orig(s);   // queue full: run now rather than stall
+        return;
+    }
+    pthread_mutex_unlock(&mx);
+}
+void flush()
+{
+    if (!nthreads || !ensure_pool()) return;
+    pthread_mutex_lock(&mx);
+    if (pending.empty()) { pthread_mutex_unlock(&mx); return; }
+    items.swap(pending);
+    nitems = (uint32_t)items.size(); next_idx = 0; done_count = 0;
+    ++generation;
+    pthread_cond_broadcast(&cv);
+    while (done_count < nwk) pthread_cond_wait(&done_cv, &mx);
+    pthread_mutex_unlock(&mx);
+}
+}  // namespace animpar
+void animpar_flush() { animpar::flush(); }
+void f_00493bd0_orig(FnvCpu& s);
+void f_00493bd0(FnvCpu& s)
+{
+    if (animpar::on() && !animpar::worker) { animpar::enqueue(s.ecx, f_00493bd0_orig, s); return; }
+    // FNV_HAVOK_LOCK: this function reaches Havok through one virtual call (bhkRigidBody::SetPosRot), so pool
+    // workers running it concurrently race on shared simulation state. Serialize the whole function.
+    if (havoklock::on)
+    {
+        std::lock_guard<std::recursive_mutex> lk(havoklock::mu);
+        animdiag::timed(0, s, f_00493bd0_orig);
+    }
+    else
+        animdiag::timed(0, s, f_00493bd0_orig);
+}   // Animation::UpdateSceneGraphNoController
+void f_0096c970_orig(FnvCpu& s);
+void f_0096c970(FnvCpu& s)
+{
+    animdiag::timed(1, s, f_0096c970_orig);
+    if (animdiag::on && ++animdiag::frame_count % 300 == 0) animdiag::report();
+}
 static bool refskip(uint32_t node)
 {
     static const int on = getenv("FNV_REF_SKIP") ? atoi(getenv("FNV_REF_SKIP")) : 0;   // default off since 2026-12-16 (fps-neutral)   // default ON: hardened bound-sphere test passed the live test
@@ -3058,7 +3480,197 @@ static bool refskip_stat(uint32_t self)   // the lever's decision, plus FNV_LEVE
     }
     return skip;
 }
-void f_00a5dd70(FnvCpu& s) { if (refskip_stat(s.ecx)) return; f_00a5dd70_orig(s); }   // NiNode::UpdateDownwardPass
+// ---- parallel scene-graph update (FNV_PAR_UPDATE=<threads incl. the game thread>, default 0 = off) ----------------
+// NiNode::UpdateDownwardPass (0x00a5dd70) recurses into children serially on the main thread (~10% of frame
+// samples at the porch). When the root has no bound-merge flag (bit 19 of m_uFlags), the original's child loop is
+// pure recursion with no parent-bound merging, so the root's own work can run first (children detached) and each
+// child subtree can update on a worker with a copy of the 12-byte NiUpdateData. Only children whose vtable entry
+// for this method is exactly 0x00a5dd70 (base NiNode implementation) are dispatched; anything else falls back to
+// the serial original for the whole call.
+// Set by the BSParallelTaskThread::OnStartup hook (0x00c448f0): Havok's system exists and worker arenas may be
+// allocated. Before that, parupdate stays serial.
+std::atomic<bool> g_parupd_havok_ready{false};
+void f_00c448f0_orig(FnvCpu& s);
+void f_00c448f0(FnvCpu& s)
+{
+    g_parupd_havok_ready.store(true, std::memory_order_release);
+    f_00c448f0_orig(s);
+}
+namespace parupdate
+{
+int nthreads = [] { const char* e = getenv("FNV_PAR_UPDATE"); int n = e ? atoi(e) : 0; return n > 8 ? 8 : n; }();
+const bool slog = getenv("FNV_PAR_UPDATE_LOG") != nullptr;
+thread_local bool worker = false;   // set in worker threads: never re-parallelize from a worker
+struct W { FnvCpu* cpu = nullptr; uint32_t udata = 0; };
+W wk[8];
+int nwk = 0;
+pthread_mutex_t mx = PTHREAD_MUTEX_INITIALIZER;
+pthread_cond_t cv = PTHREAD_COND_INITIALIZER, done_cv = PTHREAD_COND_INITIALIZER;
+uint32_t generation = 0, next_child = 0, nchildren = 0, uflags = 0;
+uint32_t* kids = nullptr;           // child pointers for the current dispatch
+int done_count = 0;
+uint64_t st_frames = 0, st_ns = 0, st_fallback = 0;
+void wfn(void* p)
+{
+    int id = (int)(intptr_t)p;
+    fnv_host_set_thread_name(0, "pupd");
+    wk[id].cpu = fnv_host_guest_thread_cpu(1u << 20);
+    if (!wk[id].cpu) return;
+    wk[id].udata = (uint32_t)(uintptr_t)low_calloc(16, 1);
+    worker = true;
+    uint32_t mygen = 0;
+    bool arena_done = false;
+    for (;;)
+    {
+        pthread_mutex_lock(&mx);
+        while (generation == mygen) pthread_cond_wait(&cv, &mx);
+        mygen = generation;
+        // Havok thread setup (same as BSParallelTaskThread::OnStartup), deferred to first use: the
+        // TemporaryArena must be allocated only after the Havok system exists. UpdateDownwardPass
+        // reaches Havok through virtual calls; bare guest threads corrupt state without their arena.
+        if (!arena_done)
+        {
+            arena_done = true;
+            uint32_t arena_owner = (uint32_t)(uintptr_t)low_calloc(8, 1);
+            if (arena_owner) fnv_guest_call(*wk[id].cpu, 0x00c80130u, &arena_owner, 1);
+        }
+        uint32_t ud = wk[id].udata;
+        pthread_mutex_unlock(&mx);
+        for (;;)
+        {
+            uint32_t i = __atomic_add_fetch(&next_child, 1u, __ATOMIC_ACQ_REL) - 1;
+            if (i >= nchildren) break;
+            FnvCpu& c = *wk[id].cpu;
+            c.ecx = kids[i];
+            uint32_t args[2] = { ud, uflags };
+            fnv_guest_call(c, 0x00a5dd70u, args, 2);
+        }
+        pthread_mutex_lock(&mx);
+        if (++done_count >= nwk) pthread_cond_signal(&done_cv);
+        pthread_mutex_unlock(&mx);
+    }
+}
+bool ensure_pool()
+{
+    static int state = 0;
+    if (state) return state == 1;
+    state = 2;
+    if (nthreads < 2 || !fnv_host_guest_thread_cpu) return false;
+    nwk = nthreads - 1;   // workers only; the game thread does the root's own work, then waits
+    for (int i = 0; i < nwk; ++i)
+    {
+        pthread_t t;
+        if (pthread_create(&t, nullptr, [](void* p) -> void* { wfn(p); return nullptr; }, (void*)(intptr_t)i)) return false;
+        pthread_detach(t);
+    }
+    state = 1;
+    return true;
+}
+int slot_of(uint32_t root)
+{
+    static int slot = -2;
+    if (slot != -2) return slot;
+    uint32_t vt = M32(root);
+    for (int i = 0; i < 64; ++i) if (M32(vt + 4 * i) == 0x00a5dd70u) { slot = i; return slot; }
+    return (slot = -1);
+}
+bool try_parallel(FnvCpu& s)
+{
+    if (!nthreads || worker || !g_parupd_havok_ready.load(std::memory_order_acquire)) return false;
+    uint32_t self = s.ecx;
+    if (!self) return false;
+    static int diag_done = 0;
+    uint16_t count = M16(self + 0xa4u);                  // m_kChildren.m_usSize
+    if (count < 6) return false;
+    int slot = slot_of(self);
+    if (slot < 0) { if (!diag_done) { fnv_host_log("[parupd] reject: vtable slot not found\n"); diag_done = 1; } return false; }
+    uint32_t base = M32(self + 0xa0u);                   // m_kChildren.m_pBase
+    if (!base) return false;
+    for (uint16_t i = 0; i < count; ++i)
+    {
+        uint32_t child = M32(base + 4 * i);
+        if (!child || M32(M32(child) + 4 * slot) != 0x00a5dd70u)
+        {
+            if (!diag_done) { char b[160]; snprintf(b, sizeof b, "[parupd] reject: child %u/%u vtable fn %08x (want 00a5dd70)\n", i, count, child ? M32(M32(child) + 4 * slot) : 0); fnv_host_log(b); diag_done = 1; }
+            return false;
+        }
+    }
+    if (!ensure_pool()) return false;
+    uint32_t udata = M32(s.esp + 4), flags = M32(s.esp + 8);
+    auto t0 = slog ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    // root's own work only: hide the children, run the original, restore
+    M16(self + 0xa4u) = 0;
+    f_00a5dd70_orig(s);
+    M16(self + 0xa4u) = count;
+    // dispatch children (workers copy the UpdateData into their own buffer first)
+    kids = new uint32_t[count];
+    for (uint16_t i = 0; i < count; ++i) kids[i] = M32(base + 4 * i);
+    pthread_mutex_lock(&mx);
+    nchildren = count; uflags = flags; next_child = 0; done_count = 0;
+    for (int i = 0; i < nwk; ++i)
+        memcpy((void*)wk[i].udata, (const void*)udata, 12);
+    ++generation;
+    pthread_cond_broadcast(&cv);
+    while (done_count < nwk) pthread_cond_wait(&done_cv, &mx);
+    pthread_mutex_unlock(&mx);
+    // BoundFlag19: the original merges child bounds into the parent's (first non-zero bound wins, then Merge
+    // the rest). Sphere union is order-independent, so replicate it now that all children have updated.
+    if (M32(self + 0x30u) & (1u << 19))
+    {
+        if (!(M32(self + 0x30u) & (1u << 13)))
+        {
+            uint32_t pb = M32(self + 0x20u);
+            if (pb) { float z = 0.0f; memcpy((void*)(uintptr_t)(pb + 12), &z, 4); }
+            int first = -1;
+            for (uint16_t i = 0; i < count; ++i)
+            {
+                uint32_t cb = M32(kids[i] + 0x20u);
+                if (cb && occ::F(cb + 12) != 0.0f) { first = i; break; }
+            }
+            if (first >= 0)
+            {
+                s.ecx = self;
+                fnv_guest_call(s, 0x005467e0u, nullptr, 0);   // EnsureWorldBound
+                uint32_t pb2 = M32(self + 0x20u), cb = M32(kids[first] + 0x20u);
+                memcpy((void*)pb2, (const void*)cb, 16);
+                for (uint16_t j = first + 1; j < count; ++j)
+                {
+                    uint32_t c2 = M32(kids[j] + 0x20u);
+                    if (c2 && occ::F(c2 + 12) != 0.0f) { s.ecx = pb2; fnv_guest_call(s, 0x00a7f3f0u, &c2, 1); }   // NiBound::Merge
+                }
+            }
+        }
+        else
+        {
+            s.ecx = self;
+            fnv_guest_call(s, 0x005467e0u, nullptr, 0);
+        }
+    }
+    delete[] kids; kids = nullptr;
+    if (slog)
+    {
+        uint64_t ns = (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
+        uint64_t f = __atomic_add_fetch(&st_frames, 1ull, __ATOMIC_RELAXED);
+        __atomic_add_fetch(&st_ns, ns, __ATOMIC_RELAXED);
+        if (f % 300 == 0)
+        {
+            char b[160];
+            snprintf(b, sizeof b, "[parupd] dispatched %llu calls, avg %.2f ms/call (workers %d)\n",
+                     (unsigned long long)f, (double)__atomic_load_n(&st_ns, __ATOMIC_RELAXED) / f / 1e6, nwk);
+            fnv_host_log(b);
+        }
+    }
+    return true;
+}
+}  // namespace parupdate
+thread_local int pu_depth = 0;
+void f_00a5dd70(FnvCpu& s)
+{
+    if (refskip_stat(s.ecx)) return;
+    if (++pu_depth == 1 && parupdate::try_parallel(s)) { --pu_depth; return; }
+    f_00a5dd70_orig(s);
+    --pu_depth;
+}
 void f_00a59f90_orig(FnvCpu& s);
 void f_00a59f90(FnvCpu& s) { if (refskip_stat(s.ecx)) return; f_00a59f90_orig(s); }   // NiAVObject::UpdateDownwardPass
 
