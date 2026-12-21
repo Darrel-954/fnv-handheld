@@ -36,6 +36,9 @@ struct D3dShaderInfo
     bool uses_int = false, uses_bool = false;
     bool needs_highp = false;       // PS: takes the length of (interpolated position - constant), e.g. water's eye
                                     // distance; fp16 (mediump) overflows past ~256 units, so keep it highp
+    int highp_rule = 0;             // PS: which wants_highp rule flagged it: 1 position difference (2026-12-10), 2 only
+                                    // dot/nrm on an interpolated input (2026-12-20 seam fix); 0 none
+    uint32_t hash = 0;              // FNV-1a of the bytecode (stable across runs; FNV_HIGHP_FORCE takes these)
     std::string error;              // empty when the translation worked
 };
 
@@ -44,3 +47,34 @@ bool d3dbc_translate(const uint32_t* tokens, size_t count, D3dShaderInfo& out);
 std::string d3dbc_link_vs(const D3dShaderInfo& vs, const D3dShaderInfo& ps);
 // Pixel shader: output alpha 1 (before the alpha test), for drawing the water surface opaque.
 void d3dbc_force_opaque(D3dShaderInfo& ps);
+
+// Blended-fragment drop (FNV_BLEND_DROP=1; after NVForever's "blended fragments that draw nothing"): a blended draw
+// that writes no depth and no stencil leaves the frame exactly as it was where its source term is exactly 0, so the
+// pixel shader may discard there. The rule depends on the blend state (D3DBLEND / D3DBLENDOP values):
+//   1  SRCALPHA / INVSRCALPHA (or BOTHSRCALPHA), and SRCALPHA / ONE with alpha written: alpha == 0
+//   2  SRCALPHA / ONE, alpha not written: alpha == 0 or rgb == 0
+//   3  ONE / ONE, alpha not written: rgb == 0
+//   4  ONE / ONE, alpha written: rgba == 0
+// Only ADD and REVSUBTRACT (dst kept when the source term is 0); no separate alpha blend; 0 = no drop.
+inline int blend_drop_mode(bool blend, bool zwrite, bool stencil, bool sep_alpha, uint32_t src, uint32_t dst, uint32_t op,
+                           uint32_t mask)
+{
+    if (!blend || zwrite || stencil || sep_alpha || !(mask & 15) || (op != 1 && op != 3)) return 0;
+    const bool aw = (mask & 8) != 0;
+    if ((src == 5 && dst == 6) || src == 12) return 1;
+    if (dst == 2 && src == 5) return aw ? 1 : 2;
+    if (dst == 2 && src == 2) return aw ? 4 : 3;
+    return 0;
+}
+// The GLSL condition for a rule, on the pixel shader's colour output oC0.
+inline const char* blend_drop_cond(int mode)
+{
+    switch (mode)
+    {
+    case 1: return "oC0.a == 0.0";
+    case 2: return "oC0.a == 0.0 || all(equal(oC0.rgb, vec3(0.0)))";
+    case 3: return "all(equal(oC0.rgb, vec3(0.0)))";
+    case 4: return "all(equal(oC0, vec4(0.0)))";
+    }
+    return "false";
+}

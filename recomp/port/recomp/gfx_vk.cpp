@@ -628,6 +628,8 @@ struct Vk
     }
     std::string cache_dir;
     bool mediump_ps = !getenv("FNV_GFX_MEDIUMP") || atoi(getenv("FNV_GFX_MEDIUMP"));
+    bool blend_drop = getenv("FNV_BLEND_DROP") && atoi(getenv("FNV_BLEND_DROP"));   // blend_drop_mode (gfx_d3dbc.h)
+    uint64_t drop_draws = 0;
     uint32_t highp_ps = 0;                                       // pixel shaders kept highp (D3dShaderInfo::needs_highp)
     uint32_t vs = 0, ps = 0;
     uint64_t sh_compiled = 0, sh_cached = 0, sh_failed = 0, prog_ok = 0, prog_bad = 0;
@@ -1942,14 +1944,15 @@ struct Vk
             if (!psh->fs_tried)
             {
                 psh->fs_tried = true;
-                if (mediump_ps && psh->info.needs_highp && ++highp_ps <= 64)
+                if (mediump_ps && psh->info.highp_rule && ++highp_ps <= 256)
                 {
-                    char b[96];
-                    snprintf(b, sizeof b, "[vk] pixel shader %u kept highp (position distance), %u so far\n", psh->id, highp_ps);
+                    char b[128];
+                    snprintf(b, sizeof b, "[vk] pixel shader %u hash %08x: highp rule %d, %s; %u flagged so far\n", psh->id,
+                             psh->info.hash, psh->info.highp_rule, psh->info.needs_highp ? "highp" : "mediump", highp_ps);
                     fnv_host_log(b);
                 }
             }
-            psh->fs = module(1, vk_glsl(psh->info, psh->info.glsl, psh->info.ins, mediump_ps && !psh->info.needs_highp));
+            psh->fs = module(1, vk_glsl(psh->info, psh->info.glsl, psh->info.ins, mediump_ps && !psh->info.needs_highp, blend_drop));
         }
         pr.fs = psh->fs;
         pr.vs = module(0, vk_glsl(vsh->info, d3dbc_link_vs(vsh->info, psh->info), psh->info.ins, mediump_ps));
@@ -2668,12 +2671,21 @@ struct Vk
         float bias = fl(rs[RS_DEPTHBIAS]), slope = fl(rs[RS_SLOPESCALEDEPTHBIAS]);
         uint32_t bias_on = has_depth && (bias != 0 || slope != 0);
         uint32_t cull = rs[RS_CULLMODE];
+        uint32_t drop = 0;   // not inside an occlusion query: a dropped fragment would not be counted
+        if (blend_drop)
+        {
+            bool q = false;
+            for (int i = 0; i < 64 && !q; ++i) q = qopen[i] || qdefer[i];
+            if (!q) drop = blend_drop_mode(blend, zwrite, st_on, rs[RS_SEPARATEALPHABLENDENABLE], rs[RS_SRCBLEND], rs[RS_DESTBLEND],
+                                           rs[RS_BLENDOP], rs[RS_COLORWRITEENABLE]);
+            if (drop) ++drop_draws;
+        }
         // pipeline key
         std::vector<uint64_t>& k = kbuf;
         k.clear();
         k.push_back((uint64_t)pr); k.push_back((uint64_t)prp_compat);
         k.push_back(prim | cull << 4 | ztest << 8 | zwrite << 9 | (ztest ? rs[RS_ZFUNC] : 0) << 10 | st_on << 14 | bias_on << 15 |
-                    (uint64_t)(rs[RS_COLORWRITEENABLE] & 15) << 16 | (uint64_t)afunc << 20 | (uint64_t)bgra << 32);
+                    (uint64_t)(rs[RS_COLORWRITEENABLE] & 15) << 16 | (uint64_t)afunc << 20 | (uint64_t)bgra << 32 | (uint64_t)drop << 48);
         if (blend)
             k.push_back(1 | rs[RS_SRCBLEND] << 1 | rs[RS_DESTBLEND] << 6 | rs[RS_BLENDOP] << 11 |
                         (rs[RS_SEPARATEALPHABLENDENABLE] ? (uint64_t)(rs[RS_SRCBLENDALPHA] | rs[RS_DESTBLENDALPHA] << 5 | rs[RS_BLENDOPALPHA] << 10 | 1u << 15) << 16 : 0));
@@ -2686,7 +2698,7 @@ struct Vk
         VkPipeline& pipe = pipelines[k];
         if (!pipe)
         {
-            pipe = make_pipeline(pr, prim, cull, ztest, zwrite, st_on, bias_on, blend, afunc, bgra, va, na, vb, nb);
+            pipe = make_pipeline(pr, prim, cull, ztest, zwrite, st_on, bias_on, blend, afunc, bgra, drop, va, na, vb, nb);
             if (!pipe) { ++skip_other; pipelines.erase(k); return; }
         }
         if (pipe != cur_pipe) { vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe); cur_pipe = pipe; }
@@ -2824,12 +2836,13 @@ struct Vk
     }
 
     VkPipeline make_pipeline(const Program* pr, uint32_t prim, uint32_t cull, uint32_t ztest, uint32_t zwrite, uint32_t st_on,
-                             uint32_t bias_on, uint32_t blend, uint32_t afunc, uint32_t bgra, const VkVertexInputAttributeDescription* va,
+                             uint32_t bias_on, uint32_t blend, uint32_t afunc, uint32_t bgra, uint32_t drop,
+                             const VkVertexInputAttributeDescription* va,
                              uint32_t na, const VkVertexInputBindingDescription* vb, uint32_t nb)
     {
-        VkSpecializationMapEntry me[2] = {{0, 0, 4}, {1, 4, 4}};
-        int32_t spec[2] = {(int32_t)afunc, (int32_t)bgra};
-        VkSpecializationInfo si{2, me, 8, spec};
+        VkSpecializationMapEntry me[3] = {{0, 0, 4}, {1, 4, 4}, {2, 8, 4}};
+        int32_t spec[3] = {(int32_t)afunc, (int32_t)bgra, (int32_t)drop};
+        VkSpecializationInfo si{3, me, 12, spec};
         VkPipelineShaderStageCreateInfo stages[2] = {
             {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_VERTEX_BIT, pr->vs, "main", &si},
             {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_FRAGMENT_BIT, pr->fs, "main", &si}};
@@ -3337,6 +3350,7 @@ void Vk::present()
     static const int stat_every = g_vk_attr ? 60 : 300;
     if (serial % stat_every == 0)
     {
+        if (blend_drop) vlog("[vk] blend drop: %llu draws with a drop rule\n", (unsigned long long)drop_draws);
         size_t live_tex = 0;
         for (auto& kv : tex) live_tex += kv.second->img != VK_NULL_HANDLE;
         vlog("[vk] frame %llu: draws %llu, drawn %llu (skipped: %llu fixed-function, %llu no program, %llu other); passes %llu "

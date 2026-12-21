@@ -501,7 +501,11 @@ struct Tr
     // position minus the eye or a light) reaches a dot product or nrm, directly or through mov/add/sub/mul/mad. Such
     // squared distances exceed fp16's 65504 at ~256 units (the water's pale circle at Lake Mead under mediump).
     // Straight-line approximation: control flow is ignored, temps are tracked per register, not per component.
-    bool wants_highp() const
+    // rule 1: position differences only (2026-12-10); rule 2 adds dot/nrm directly on an interpolated input and inputs
+    // scaled or copied before the difference (2026-12-20, the water disc seam); rule 3 is rule 2 limited to squaring:
+    // nrm of an input (or a temp copied/scaled from one), or a dot product with the same input on both sides. A dot
+    // of an input with another vector (a unit normal . the interpolated light direction) cannot overflow.
+    bool wants_highp(int rule = 2) const
     {
         std::set<int> pos;                                            // temps holding a position difference
         std::set<int> in_derived;                                     // temps derived from an interpolated input
@@ -514,8 +518,17 @@ struct Tr
             if (in.p.empty()) continue;
             const uint32_t op = in.op;
             if (op == 8 || op == 9 || op == 90 || op == 36)          // dp3 dp4 dp2add nrm
+            {
+                if (rule == 3)
+                {
+                    auto big = [&](const Param& q) { return is_pos(q) || is_in(q) || is_in_derived(q); };
+                    if (op == 36 && in.p.size() > 1 && big(in.p[1])) return true;
+                    if (op != 36 && in.p.size() > 2 && big(in.p[1]) && in.p[1].type() == in.p[2].type() &&
+                        in.p[1].num() == in.p[2].num()) return true;
+                }
                 for (size_t k = 1; k < in.p.size(); ++k)
-                    if (is_pos(in.p[k]) || is_in(in.p[k])) return true;   // a position may arrive as the input itself
+                    if (is_pos(in.p[k]) || (rule == 2 && is_in(in.p[k]))) return true;   // a position may arrive as the input itself
+            }
             if (op == 31 || op == 81 || op == 47 || op == 48) continue;
             const Param& d = in.p[0];
             if (d.type() != R_TEMP) continue;
@@ -530,7 +543,7 @@ struct Tr
             const bool arith = op == 2 || op == 3 || op == 4;         // add sub mad
             const bool carry = op == 1 || arith || op == 5;           // mov, add/sub/mad, mul
             // an interpolated position scaled (mul) or copied first, then differenced against a uniform constant
-            if ((op == 1 || op == 5) && (src_in || src_derived)) in_derived.insert(d.num());
+            if (rule >= 2 && (op == 1 || op == 5) && (src_in || src_derived)) in_derived.insert(d.num());   // 2 and 3
             if ((arith && (src_in || src_derived) && src_uc) || (carry && src_pos)) pos.insert(d.num());
             else if (!(d.tok & 0x000f0000) || (d.tok & 0x000f0000) == 0x000f0000)
             {                                                         // full write
@@ -581,7 +594,24 @@ struct Tr
                              in.op == 0);
             for (size_t k = 0; k < in.p.size(); ++k) note_reg(in.p[k], has_dst && k == 0);
         }
-        if (!vs) out.needs_highp = wants_highp();
+        if (!vs)
+        {
+            // FNV_HIGHP_RULE (default 2): the highest rule applied; FNV_HIGHP_FORCE=<hash>,...: these PS highp regardless
+            // FNV_HIGHP_RULE: 3 (default) = rules 1 and 3; 2 = rules 1 and 2 (the 2026-12-20 rule, which includes 3);
+            // 1 = rule 1 only (brings the water disc seam back). Rule 3 fixes the seam (clone, Save 130: the culprit is
+            // SLS2090/2158/2159/NOLIGHTWF or SLS2140, eye-distance shaders) and leaves the common lit surface shaders
+            // (SLS2000-2003, 2082: only dot products of unit vectors) mediump: H700 Strip 14.65 -> 15.17 fps (+3.5%).
+            static const int use = getenv("FNV_HIGHP_RULE") ? atoi(getenv("FNV_HIGHP_RULE")) : 3;
+            static const char* force = getenv("FNV_HIGHP_FORCE");
+            out.highp_rule = wants_highp(1) ? 1 : wants_highp(3) ? 3 : wants_highp(2) ? 2 : 0;
+            out.needs_highp = out.highp_rule == 1 || (out.highp_rule == 3 && use >= 2) || (out.highp_rule == 2 && use == 2);
+            if (force)
+            {
+                char hx[16];
+                snprintf(hx, sizeof hx, "%08x", out.hash);
+                if (strstr(force, hx)) out.needs_highp = true;
+            }
+        }
         out.const_count = rel_const ? (vs ? 256 : 224) : max_const + 1;
         if (out.const_count < 0) out.const_count = 0;
 
@@ -767,6 +797,9 @@ bool d3dbc_translate(const uint32_t* t, size_t n, D3dShaderInfo& out)
     out.major = (v >> 8) & 0xff;
     out.minor = v & 0xff;
     if (!vs && out.major < 2) { out.error = "ps_1_x"; return false; }
+    uint32_t hh = 2166136261u;
+    for (size_t i = 0; i < n; ++i) { hh ^= t[i]; hh *= 16777619u; }
+    out.hash = hh;
     Tr tr(out, vs, out.major, out.minor);
     if (!tr.parse(t, n) || !tr.run())
     {

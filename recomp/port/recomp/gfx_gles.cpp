@@ -190,7 +190,7 @@ struct Buf
     uint32_t vlo = ~0u, vhi = 0;    // suballocated: bytes written so far (a rewrite moves it to its own buffer)
 };
 struct Elem { uint32_t stream, offset, type, usage, index; };
-struct Shader { uint32_t id, stage; D3dShaderInfo info; bool ok = false; };
+struct Shader { uint32_t id, stage; D3dShaderInfo info; bool ok = false; uint32_t highp_logged = 0; };
 static double gfx_now_ms()
 {
     struct timespec ts;
@@ -229,7 +229,7 @@ struct Gles
     std::unordered_map<uint32_t, std::vector<Elem>> decls;
     std::unordered_map<uint32_t, std::vector<Elem>> fvf_decls;
     std::unordered_map<uint32_t, std::shared_ptr<Shader>> shaders;
-    std::map<std::pair<uint32_t, uint32_t>, std::unique_ptr<Program>> programs;
+    std::map<std::pair<uint32_t, uint64_t>, std::unique_ptr<Program>> programs;
     std::map<std::string, std::shared_ptr<Shader>> by_sha;
 
     uint32_t rs[256] = {};
@@ -259,6 +259,8 @@ struct Gles
     bool pc_vis = getenv("FNV_PC_VIS") && atoi(getenv("FNV_PC_VIS"));   // precombine overlay (fnv_hooks.cpp)
     uint32_t dbg_tint = 0;
     bool mediump_ps = !getenv("FNV_GFX_MEDIUMP") || atoi(getenv("FNV_GFX_MEDIUMP"));   // default on: +15% at the porch
+    bool blend_drop = getenv("FNV_BLEND_DROP") && atoi(getenv("FNV_BLEND_DROP"));    // blend_drop_mode (gfx_d3dbc.h)
+    uint64_t drop_draws = 0;                             // draws given a drop rule (cumulative)
     bool no_textures = true;            // FNV_GFX_NOTEX: no texture storage, shaders sample white (default: on
                                         // unless a texture pack is loaded)
     std::vector<Pack> packs;            // FNV_TEXPACK="a;b" (default textures.etc2pack next to the binary)
@@ -1510,9 +1512,10 @@ struct Gles
     // game's own texkill), which keeps the Mali's early depth test and forward pixel kill working: measured, the
     // discard in every shader cost most of the frame.
     // `count`: the occlusion-counting variant (see query_count_init), used for draws inside an occlusion query.
-    Program* program(uint32_t vsid, uint32_t psid, bool alpha_test, bool count = false)
+    // `drop`: the blended-fragment drop rule (blend_drop_mode, FNV_BLEND_DROP), 0 for none.
+    Program* program(uint32_t vsid, uint32_t psid, bool alpha_test, bool count = false, int drop = 0)
     {
-        auto key = std::make_pair(vsid, psid | (alpha_test ? 0x80000000u : 0u) | (count ? 0x40000000u : 0u));
+        auto key = std::make_pair(vsid, (uint64_t)psid | (uint64_t)(alpha_test | count << 1 | drop << 2) << 32);
         auto it = programs.find(key);
         if (it != programs.end()) return it->second.get();
         auto p = std::make_unique<Program>();
@@ -1532,6 +1535,9 @@ struct Gles
             }
         }
         std::string fsrc = pr->ps->info.glsl;
+        if (mediump_ps && pr->ps->info.highp_rule && pr->ps->highp_logged++ == 0)
+            glog("[gfx] pixel shader %u hash %08x: highp rule %d, %s\n", psid, pr->ps->info.hash, pr->ps->info.highp_rule,
+                 pr->ps->info.needs_highp ? "highp" : "mediump");
         if (mediump_ps && !pr->ps->info.needs_highp)     // FNV_GFX_MEDIUMP: fp16 pixel arithmetic (Mali: twice the rate)
         {
             size_t a = fsrc.find("precision highp float;");
@@ -1543,6 +1549,11 @@ struct Gles
             if (d != std::string::npos) fsrc.replace(d, 23, "");
             size_t b = fsrc.find("    bool pass = ");
             if (b != std::string::npos) fsrc.erase(b, fsrc.find('\n', b) + 1 - b);
+        }
+        if (drop && fsrc.find("frag_1") == std::string::npos)   // one colour output: discard where the blend keeps the frame
+        {
+            size_t a = fsrc.find("    frag_0 = oC0;");
+            if (a != std::string::npos) fsrc.insert(a, std::string("    if (") + blend_drop_cond(drop) + ") discard;\n");
         }
         if (count)                                       // early depth test, then one atomic increment per fragment
         {                                                // that survives the shader (alpha test, texkill)
@@ -2123,7 +2134,16 @@ struct Gles
         if (!vs || !ps) { ++skipped_ff; return; }
         bool alpha_test = rs[RS_ALPHATESTENABLE] && rs[RS_ALPHAFUNC] != 8;
         const bool counting = occ_count && open_queries() > 0;
-        Program* pr = program(vs, ps, alpha_test, counting);
+        int drop = 0;
+        if (blend_drop && !counting)
+        {
+            const bool has_depth = ds != 0;
+            drop = blend_drop_mode(rs[RS_ALPHABLENDENABLE], has_depth && rs[RS_ZWRITEENABLE], has_depth && rs[RS_STENCILENABLE],
+                                   rs[RS_SEPARATEALPHABLENDENABLE], rs[RS_SRCBLEND], rs[RS_DESTBLEND], rs[RS_BLENDOP],
+                                   rs[RS_COLORWRITEENABLE]);
+            if (drop) ++drop_draws;
+        }
+        Program* pr = program(vs, ps, alpha_test, counting, drop);
         if (!pr->ok) { if (pr->pending) ++skipped_pending; else ++skipped_prog; return; }
         uint32_t tw, th;
         if (!bind_targets(&tw, &th)) { ++skipped_other; return; }
@@ -2761,6 +2781,7 @@ struct Gles
                  chain_textures, chain_bytes / 1e6,
                  cache_hits, cache_misses, compile_ms, by_sha.size(), sh_glsl / 1048576.0);
         }
+        if (frames % 300 == 1 && blend_drop) glog("[gfx] blend drop: %llu draws with a drop rule\n", (unsigned long long)drop_draws);
         if (frames % 300 == 1) log_gpu_memory();
         if (frames % 300 == 1 && bud.set.on && bud.next_uid > 1)
             glog("[gfx] texture streaming: %.1f of %.0f MB resident, %.1f MB in flight; %llu reads (%llu short of the wanted size), "

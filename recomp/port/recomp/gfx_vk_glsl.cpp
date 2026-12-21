@@ -8,9 +8,11 @@ namespace {
 bool starts(const std::string& s, const char* p) { return s.compare(0, strlen(p), p) == 0; }
 }  // namespace
 
-std::string vk_glsl(const D3dShaderInfo& info, const std::string& src, const std::vector<std::string>& ps_ins, bool mediump)
+std::string vk_glsl(const D3dShaderInfo& info, const std::string& src, const std::vector<std::string>& ps_ins, bool mediump,
+                    bool drop)
 {
     const bool vs = info.stage == 0;
+    drop = drop && !vs && src.find("frag_1") == std::string::npos;   // one colour output only
     auto loc_of = [&](const std::string& name) -> int {
         for (size_t i = 0; i < ps_ins.size(); ++i) if (ps_ins[i] == name) return (int)i;
         return -1;
@@ -38,6 +40,7 @@ std::string vk_glsl(const D3dShaderInfo& info, const std::string& src, const std
             // alpha reference as a push constant
             if (vs) out += "layout(constant_id = 1) const int u_bgra = 0;\n";
             else out += "layout(constant_id = 0) const int u_alpha_func = 8;\nlayout(push_constant) uniform Push { highp float u_alpha_ref; highp vec2 u_fcs; };\n";
+            if (drop) out += "layout(constant_id = 2) const int u_drop = 0;\n";
             continue;
         }
         if (l == "uniform int u_bgra;" || l == "uniform int u_alpha_func;" || l == "uniform float u_alpha_ref;" ||
@@ -91,6 +94,13 @@ std::string vk_glsl(const D3dShaderInfo& info, const std::string& src, const std
             size_t z = l.find(".z * 2.0 - ");
             size_t e = z == std::string::npos ? z : l.find(',', z);
             if (e != std::string::npos) { out += l.substr(0, z + 2) + l.substr(e) + "\n"; continue; }
+        }
+        if (drop && l == "    frag_0 = oC0;")
+        {
+            out += "    if (";
+            for (int m = 1; m <= 4; ++m)
+                out += std::string(m > 1 ? " || " : "") + "(u_drop == " + std::to_string(m) + " && (" + blend_drop_cond(m) + "))";
+            out += ") discard;\n";
         }
         out += l + "\n";
     }

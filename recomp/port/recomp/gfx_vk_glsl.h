@@ -14,7 +14,9 @@
 #include "gfx_d3dbc.h"
 
 // `src`: info.glsl, or d3dbc_link_vs(vs, ps) for a vertex shader; `ps_ins`: the pixel shader's info.ins
-std::string vk_glsl(const D3dShaderInfo& info, const std::string& src, const std::vector<std::string>& ps_ins, bool mediump);
+// `drop`: pixel shader gets the blended-fragment drop (gfx_d3dbc.h blend_drop_mode) as specialization constant 2.
+std::string vk_glsl(const D3dShaderInfo& info, const std::string& src, const std::vector<std::string>& ps_ins, bool mediump,
+                    bool drop = false);
 
 enum { VK_SET_UBO = 0, VK_SET_TEX = 1, VK_BIND_VC = 0, VK_BIND_PC = 1, VK_BIND_VI = 2, VK_BIND_PI = 3, VK_VS_SAMPLER_BASE = 16,
        VK_SAMPLERS = 20, VK_INT_BLOCK_BYTES = 512 };
