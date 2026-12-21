@@ -46,7 +46,9 @@ export FNV_FASTMATH=${FNV_FASTMATH:-1} FNV_PCULL=${FNV_PCULL:-3} FNV_OBS_AABB_CA
 if [ -x ./glibc/lib/ld-linux-aarch64.so.1 ]; then
   # no exec here: the frontend restart below must survive the game exiting (or crashing)
   LD_LIBRARY_PATH=$LP ./glibc/lib/ld-linux-aarch64.so.1 ./fnv_a64gfx --exe "$D/FalloutNV.exe" --docs "$D/docs" --log "$D/play.log" >"$D/play.out" 2>&1
+else
+  # no bundle (the system glibc is new enough): run the binary directly
+  LD_LIBRARY_PATH=$LP ./fnv_a64gfx --exe "$D/FalloutNV.exe" --docs "$D/docs" --log "$D/play.log" >"$D/play.out" 2>&1
 fi
-LD_LIBRARY_PATH=$LP ./fnv_a64gfx --exe "$D/FalloutNV.exe" --docs "$D/docs" --log "$D/play.log" >"$D/play.out" 2>&1
 [ -n "$T_FRONTEND_START" ] && eval "$T_FRONTEND_START" 2>/dev/null
 exit 0
