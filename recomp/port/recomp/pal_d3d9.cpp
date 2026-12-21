@@ -660,20 +660,12 @@ void q_GetData(FnvCpu& s)
         memset(gbuf(p), 0, size);
         if (q->type == 9)   // occlusion: the renderer's sample count for the last completed query
         {
+            // Never block waiting for a fresh result: results only land at present(), so polling here
+            // stalls the game thread up to 20 ms per call (measured -25% fps at Save 134). The sun-glare
+            // occlusion percent is slow-moving; one frame of staleness is invisible, as with a non-FLUSH
+            // D3D9 GetData. Initial value 100000 (visible) until the first query completes.
             uint32_t v = 100000;
-            if (g_ring.enabled)
-            {
-                if (q->pending)
-                {
-                    auto t0 = std::chrono::steady_clock::now();
-                    while (g_pal_query_seq[q->id].load(std::memory_order_acquire) == q->last_seq &&
-                           std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count() < 20)
-                        std::this_thread::sleep_for(std::chrono::microseconds(200));
-                    q->last_seq = g_pal_query_seq[q->id].load(std::memory_order_acquire);
-                    q->pending = false;
-                }
-                v = g_pal_query_result[q->id].load(std::memory_order_acquire);
-            }
+            if (g_ring.enabled) v = g_pal_query_result[q->id].load(std::memory_order_acquire);
             M32(p) = v;
         }
         else if (q->type == 8) M32(p) = 1;                          // event: done
