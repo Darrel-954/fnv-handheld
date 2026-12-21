@@ -9,7 +9,7 @@
 //     is GL_CCW here (glFrontFace(GL_CCW) throughout; measured: GL_CW culled every draw).
 #include "gfx_gles.h"
 
-#include <GLES3/gl3.h>
+#include <GLES3/gl31.h>   // gl3.h plus the 3.1 constants (atomic counters); 3.1 calls go through eglGetProcAddress
 #include <EGL/egl.h>
 #ifndef GL_DEPTH_STENCIL_TEXTURE_MODE
 #define GL_DEPTH_STENCIL_TEXTURE_MODE 0x90EA       // GLES 3.1: sample the depth of a depth-stencil texture
@@ -343,35 +343,139 @@ struct Gles
     uint32_t st_occ_mark = 0;            // occlusion maps taken at OP_OCC_MARK (before the transparent passes)
     GLuint qobj[64] = {};                // occlusion queries (OP_QUERY_BEGIN/END, D3DPQ_OCCLUSION)
     int32_t qactive = -1;                // query currently open (GL allows one per target); others are suppressed
-    std::vector<std::pair<uint32_t, GLuint>> qpending;   // ended queries awaiting a result
+    // D3D9 occlusion queries return a sample count, and the game uses it as one: the sun-glare test
+    // (SunQueryAccum::PollQuery 0x00b63540) reads occlusion = 1 - min(count, 1500) / 1500. GLES 3.2 has only boolean
+    // queries (GL_ANY_SAMPLES_PASSED: 0/1, so a sun in plain view read 99.9% occluded and the glare never showed).
+    // With fragment atomic counters (GLES 3.1+), draws inside a query use a program variant that runs the depth
+    // test early (layout(early_fragment_tests)) and increments a counter per surviving fragment after the shader's
+    // own discards: the exact D3D9 count. Counts are scaled from the GL target to the size the game asked for
+    // (a world rendered below the interface's resolution). FNV_OCC_COUNT=0 keeps the boolean queries.
+    static const uint32_t kOccSlots = 256;   // counter ring: one slot per query issued, read once the GPU is past it
+    static const uint32_t kOccScratch = kOccSlots;   // where idle binding points count (never read)
+    static const int kOccLanes = 4;      // queries open at once: the game nests them (query 1 spans the whole world
+                                         // pass; the sun test begins inside it), and GL/Vulkan queries cannot nest
+    bool occ_count = false;
+    int occ_lanes = 0;                   // binding points in use (min of kOccLanes and the driver's limits)
+    GLuint occ_buf = 0;
+    uint32_t occ_next = 0;
+    struct Lane { int32_t id = -1; uint32_t slot = 0; float scale = 0; };
+    Lane lanes[kOccLanes];
+    int open_queries() const { int n = 0; for (int i = 0; i < occ_lanes; ++i) n += lanes[i].id >= 0; return n; }
+    PFNGLMEMORYBARRIERPROC p_memory_barrier = nullptr;
+    struct QPend { uint32_t id; GLuint q; int32_t slot; float scale; GLsync fence; };
+    std::vector<QPend> qpending;         // ended queries awaiting a result
+    void query_count_init()
+    {
+        GLint maj = 0, min = 0, n = 0, nbuf = 0, nbind = 0;
+        glGetIntegerv(GL_MAJOR_VERSION, &maj);
+        glGetIntegerv(GL_MINOR_VERSION, &min);
+        if (maj * 10 + min >= 31)
+        {
+            glGetIntegerv(GL_MAX_FRAGMENT_ATOMIC_COUNTERS, &n);
+            glGetIntegerv(GL_MAX_FRAGMENT_ATOMIC_COUNTER_BUFFERS, &nbuf);
+            glGetIntegerv(GL_MAX_ATOMIC_COUNTER_BUFFER_BINDINGS, &nbind);
+        }
+        p_memory_barrier = (PFNGLMEMORYBARRIERPROC)eglGetProcAddress("glMemoryBarrier");
+        const char* e = getenv("FNV_OCC_COUNT");
+        const bool want = !(e && !atoi(e));
+        occ_lanes = std::min<int>(kOccLanes, std::min<int>(n, std::min<int>(nbuf, nbind)));
+        if (want && occ_lanes >= 1 && p_memory_barrier)
+        {
+            std::vector<uint32_t> z(kOccSlots + 1, 0);
+            glGenBuffers(1, &occ_buf);
+            glBindBuffer(GL_ATOMIC_COUNTER_BUFFER, occ_buf);
+            glBufferData(GL_ATOMIC_COUNTER_BUFFER, (kOccSlots + 1) * 4, z.data(), GL_DYNAMIC_READ);
+            for (int i = 0; i < occ_lanes; ++i) glBindBufferRange(GL_ATOMIC_COUNTER_BUFFER, i, occ_buf, kOccScratch * 4, 4);
+            occ_count = glGetError() == GL_NO_ERROR;
+        }
+        glog("[gfx] occlusion queries: %s (GLES %d.%d, fragment atomic counters %d in %d buffers, %d bindings; %d nested)\n",
+             occ_count ? "sample counts" : "boolean", maj, min, n, nbuf, nbind, occ_count ? occ_lanes : 1);
+    }
     void query_begin(uint32_t id)
     {
-        if (id >= 64 || qactive >= 0) return;   // nested begins: the outer query keeps counting
+        if (id >= 64) return;
+        if (occ_count)
+        {
+            int k = -1;
+            for (int i = 0; i < occ_lanes; ++i)
+            {
+                if (lanes[i].id == (int32_t)id) return;   // already open
+                if (k < 0 && lanes[i].id < 0) k = i;
+            }
+            if (k < 0) { if (occ_log && occ_logged < 200) { ++occ_logged; glog("[gfx] occlusion query %u: begin dropped (%d open)\n", id, occ_lanes); } return; }
+            Lane& l = lanes[k];
+            l.id = (int32_t)id; l.slot = occ_next++ % kOccSlots; l.scale = 0;
+            const uint32_t zero = 0;
+            glBindBuffer(GL_ATOMIC_COUNTER_BUFFER, occ_buf);
+            glBufferSubData(GL_ATOMIC_COUNTER_BUFFER, l.slot * 4, 4, &zero);
+            glBindBufferRange(GL_ATOMIC_COUNTER_BUFFER, k, occ_buf, l.slot * 4, 4);
+            if (occ_log && occ_begin_logged < 8) { ++occ_begin_logged; glog("[gfx] occlusion query %u: begin (lane %d, frame %u)\n", id, k, frames); }
+            return;
+        }
+        if (qactive >= 0) return;   // boolean queries cannot nest: the outer query keeps counting
         if (!qobj[id]) glGenQueries(1, &qobj[id]);
         glBeginQuery(GL_ANY_SAMPLES_PASSED, qobj[id]);
         qactive = (int32_t)id;
     }
     void query_end(uint32_t id)
     {
+        if (occ_count)
+        {
+            for (int k = 0; k < occ_lanes; ++k)
+                if (lanes[k].id == (int32_t)id)
+                {
+                    Lane& l = lanes[k];
+                    p_memory_barrier(GL_ATOMIC_COUNTER_BARRIER_BIT | GL_BUFFER_UPDATE_BARRIER_BIT);
+                    qpending.push_back({id, 0, (int32_t)l.slot, l.scale > 0 ? l.scale : 1.f, glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0)});
+                    glBindBufferRange(GL_ATOMIC_COUNTER_BUFFER, k, occ_buf, kOccScratch * 4, 4);
+                    l.id = -1;
+                    return;
+                }
+            return;   // its begin was dropped
+        }
         if ((int32_t)id != qactive) return;
         glEndQuery(GL_ANY_SAMPLES_PASSED);
-        qpending.emplace_back(id, qobj[id]);
+        qpending.push_back({id, qobj[id], -1, 1.f, nullptr});
         qactive = -1;
     }
     void query_poll()   // publish finished results into the PAL slots (pal_d3d9.h)
     {
         for (size_t i = 0; i < qpending.size();)
         {
-            GLuint avail = 0;
-            glGetQueryObjectuiv(qpending[i].second, GL_QUERY_RESULT_AVAILABLE, &avail);
-            if (!avail) { ++i; continue; }
-            GLuint res = 0;
-            glGetQueryObjectuiv(qpending[i].second, GL_QUERY_RESULT, &res);
-            g_pal_query_result[qpending[i].first].store((uint32_t)res, std::memory_order_release);
-            g_pal_query_seq[qpending[i].first].fetch_add(1, std::memory_order_release);
+            QPend& p = qpending[i];
+            uint32_t res = 0;
+            if (p.slot >= 0)
+            {
+                GLint st = GL_UNSIGNALED;
+                glGetSynciv(p.fence, GL_SYNC_STATUS, 1, nullptr, &st);
+                if (st != GL_SIGNALED) { ++i; continue; }
+                glDeleteSync(p.fence);
+                uint32_t v = 0;
+                glBindBuffer(GL_ATOMIC_COUNTER_BUFFER, occ_buf);
+                if (const void* m = glMapBufferRange(GL_ATOMIC_COUNTER_BUFFER, p.slot * 4, 4, GL_MAP_READ_BIT))
+                {
+                    memcpy(&v, m, 4);
+                    glUnmapBuffer(GL_ATOMIC_COUNTER_BUFFER);
+                }
+                res = (uint32_t)((double)v * p.scale + 0.5);
+                if (occ_log && occ_logged < 120) { ++occ_logged; glog("[gfx] occlusion query %u: %u samples x %.2f = %u\n", p.id, v, p.scale, res); }
+            }
+            else
+            {
+                GLuint avail = 0;
+                glGetQueryObjectuiv(p.q, GL_QUERY_RESULT_AVAILABLE, &avail);
+                if (!avail) { ++i; continue; }
+                GLuint r = 0;
+                glGetQueryObjectuiv(p.q, GL_QUERY_RESULT, &r);
+                res = r ? 100000 : 0;   // boolean fallback: any sample passed = fully visible (1 would read 99.9% occluded)
+            }
+            g_pal_query_result[p.id].store(res, std::memory_order_release);
+            g_pal_query_seq[p.id].fetch_add(1, std::memory_order_release);
             qpending.erase(qpending.begin() + i);
         }
     }
+    const bool occ_log = getenv("FNV_OCC_LOG") && atoi(getenv("FNV_OCC_LOG"));
+    int occ_logged = 0, occ_draw_logged = 0, occ_begin_logged = 0, occ_try_logged = 0;
     bool sub_alloc(uint32_t size, int& arena, uint32_t& base)
     {
         uint32_t sz = (size + 15) & ~15u;
@@ -460,6 +564,7 @@ struct Gles
         g_float_rt = ext && (strstr(ext, "GL_EXT_color_buffer_float") || strstr(ext, "GL_EXT_color_buffer_half_float"));
         glog("[gfx] extensions: %s\n", ext ? ext : "(none)");
         glGetIntegerv(GL_MAX_COMBINED_TEXTURE_IMAGE_UNITS, &max_units);
+        query_count_init();
         if (max_units > 32) max_units = 32;
         if (const char* s = getenv("FNV_TEX_SKIP")) tex_skip = (uint32_t)atoi(s);
         bud.set.load();
@@ -1404,9 +1509,10 @@ struct Gles
     // `alpha_test`: the variant with the alpha-test discard. Without it the pixel shader has no discard (unless the
     // game's own texkill), which keeps the Mali's early depth test and forward pixel kill working: measured, the
     // discard in every shader cost most of the frame.
-    Program* program(uint32_t vsid, uint32_t psid, bool alpha_test)
+    // `count`: the occlusion-counting variant (see query_count_init), used for draws inside an occlusion query.
+    Program* program(uint32_t vsid, uint32_t psid, bool alpha_test, bool count = false)
     {
-        auto key = std::make_pair(vsid, psid | (alpha_test ? 0x80000000u : 0u));
+        auto key = std::make_pair(vsid, psid | (alpha_test ? 0x80000000u : 0u) | (count ? 0x40000000u : 0u));
         auto it = programs.find(key);
         if (it != programs.end()) return it->second.get();
         auto p = std::make_unique<Program>();
@@ -1437,6 +1543,61 @@ struct Gles
             if (d != std::string::npos) fsrc.replace(d, 23, "");
             size_t b = fsrc.find("    bool pass = ");
             if (b != std::string::npos) fsrc.erase(b, fsrc.find('\n', b) + 1 - b);
+        }
+        if (count)                                       // early depth test, then one atomic increment per fragment
+        {                                                // that survives the shader (alpha test, texkill)
+            for (std::string* src : {&vsrc, &fsrc})
+            {
+                size_t a = src->find("#version 300 es");
+                if (a != std::string::npos) src->replace(a, 15, "#version 310 es");
+            }
+            // early_fragment_tests is not allowed with gl_FragDepth. The sun test writes a constant depth (1.0: it
+            // passes only where nothing was drawn); a constant moves to the vertex shader's z with the same result.
+            bool early = true;
+            const char kFD[] = "    gl_FragDepth = clamp(oDepth.x, 0.0, 1.0);\n";
+            size_t fd = fsrc.find(kFD);
+            if (fd != std::string::npos)
+            {
+                early = false;
+                size_t od = fsrc.find("    oDepth.x = ");
+                size_t ode = od == std::string::npos ? od : fsrc.find(";\n", od);
+                if (ode != std::string::npos)
+                {
+                    std::string rhs = fsrc.substr(od + 15, ode - od - 15), probe = rhs;
+                    for (const char* t : {"vec4", "vec3", "vec2", "float"})
+                        for (size_t k; (k = probe.find(t)) != std::string::npos;) probe.erase(k, strlen(t));
+                    for (size_t k = 0; (k = probe.find('.', k)) != std::string::npos;)   // swizzles
+                    {
+                        size_t e = k + 1;
+                        while (e < probe.size() && strchr("xyzw", probe[e])) ++e;
+                        if (e > k + 1 && (e >= probe.size() || !isalnum((unsigned char)probe[e]))) probe.erase(k + 1, e - k - 1);
+                        ++k;
+                    }
+                    bool constant = true;
+                    for (char c : probe) if (isalpha((unsigned char)c) || c == '_') constant = false;
+                    size_t vend = vsrc.rfind('}');
+                    if (constant && vend != std::string::npos)
+                    {
+                        vsrc.insert(vend, "    gl_Position.z = gl_Position.w * (2.0 * clamp(" + rhs + ", 0.0, 1.0) - 1.0);\n");
+                        fsrc.erase(fd, sizeof kFD - 1);
+                        early = true;
+                    }
+                }
+                if (!early) warn("occlusion query draw with a computed depth: counted without the early depth test");
+            }
+            size_t eol = fsrc.find('\n');
+            size_t end = fsrc.rfind('}');
+            if (eol != std::string::npos && end != std::string::npos && end > eol)
+            {
+                std::string decl = early ? "layout(early_fragment_tests) in;\n" : "", inc;
+                for (int i = 0; i < occ_lanes; ++i)   // idle lanes are bound to the scratch counter
+                {
+                    decl += "layout(binding = " + std::to_string(i) + ", offset = 0) uniform atomic_uint fnv_occ" + std::to_string(i) + ";\n";
+                    inc += "    atomicCounterIncrement(fnv_occ" + std::to_string(i) + ");\n";
+                }
+                fsrc.insert(end, inc);
+                fsrc.insert(eol + 1, decl);
+            }
         }
         if (pc_vis)                                      // FNV_PC_VIS: blend the draw's debug tint (OP_DBG_TINT) in
         {
@@ -1954,12 +2115,28 @@ struct Gles
 
     void draw(uint32_t op, const uint32_t* w, uint32_t bytes)
     {
+        if (occ_log && occ_try_logged < 40 && open_queries() > 0)
+        {
+            ++occ_try_logged;
+            glog("[gfx] occlusion draw attempt: frame %u vs %u ps %u fvf %x decl %u op %u target %u\n", frames, vs, ps, fvf, decl, op, rt[0].id);
+        }
         if (!vs || !ps) { ++skipped_ff; return; }
         bool alpha_test = rs[RS_ALPHATESTENABLE] && rs[RS_ALPHAFUNC] != 8;
-        Program* pr = program(vs, ps, alpha_test);
+        const bool counting = occ_count && open_queries() > 0;
+        Program* pr = program(vs, ps, alpha_test, counting);
         if (!pr->ok) { if (pr->pending) ++skipped_pending; else ++skipped_prog; return; }
         uint32_t tw, th;
         if (!bind_targets(&tw, &th)) { ++skipped_other; return; }
+        if (counting && cur_sx > 0 && cur_sy > 0)       // the first draw of each open query fixes its scale
+            for (int i = 0; i < occ_lanes; ++i)
+                if (lanes[i].id >= 0 && lanes[i].scale == 0) lanes[i].scale = 1.f / (cur_sx * cur_sy);
+        if (counting && occ_log && occ_draw_logged < 40)
+        {
+            ++occ_draw_logged;
+            glog("[gfx] occlusion draw (%d open): frame %u target %u %ux%u z %u func %u write %u colormask %x vs %u ps %u op %u prims %u\n",
+                 open_queries(), frames, rt[0].id, tw, th, rs[RS_ZENABLE], rs[RS_ZFUNC], rs[RS_ZWRITEENABLE], rs[RS_COLORWRITEENABLE], vs, ps,
+                 op, w[op == OP_DRAW ? 2 : 5]);
+        }
         const std::vector<Elem>* el = elements();
         if (!el) { ++skipped_other; return; }
 

@@ -661,11 +661,21 @@ struct Vk
     bool qopen[64] = {};                  // BeginQuery issued in the current command buffer
     bool qdefer[64] = {};                 // BEGIN seen, not yet issued (waiting for the first draw)
     bool qsuppressed[64] = {};            // BEGIN skipped; its END is ignored too
+    bool qprecise = false;                // occlusionQueryPrecise: exact sample counts (the game reads the count, see
+                                          // gfx_gles.cpp query_count_init), else any non-zero value may mean "passed"
+    float qscale[64] = {};                // game-size / GL-size area of the target the query ended on
     void query_begin(uint32_t id)
     {
         if (!qpool || id >= 64 || qopen[id] || qdefer[id]) return;
+        static const bool qlog = getenv("FNV_OCC_LOG") && atoi(getenv("FNV_OCC_LOG"));
+        static int qlogged = 0;
         for (int i = 0; i < 64; ++i)   // one open query at a time: the blob faults on overlapping queries
-            if (qopen[i] || qdefer[i]) { qsuppressed[id] = true; return; }
+            if (qopen[i] || qdefer[i])
+            {
+                if (qlog && qlogged < 100) { ++qlogged; vlog("[vk] occlusion query %u: begin dropped (query %d open)\n", id, i); }
+                qsuppressed[id] = true;
+                return;
+            }
         for (uint32_t p : qpending)   // previous result not collected yet: resetting would fault the driver
             if (p == id) { qsuppressed[id] = true; return; }
         qdefer[id] = true;   // issued at the first draw, so Begin/End always share a command buffer
@@ -677,7 +687,7 @@ struct Vk
             {
                 close_pass();   // vkCmdResetQueryPool must be outside a render pass
                 vkCmdResetQueryPool(main_cb(), qpool, id, 1);
-                vkCmdBeginQuery(main_cb(), qpool, id, 0);
+                vkCmdBeginQuery(main_cb(), qpool, id, qprecise ? VK_QUERY_CONTROL_PRECISE_BIT : 0);
                 qdefer[id] = false;
                 qopen[id] = true;
             }
@@ -690,6 +700,7 @@ struct Vk
         if (!qopen[id]) return;   // END without a seen BEGIN: ignore (driver faults on it)
         vkCmdEndQuery(main_cb(), qpool, id);
         qopen[id] = false;
+        qscale[id] = cur_sx > 0 && cur_sy > 0 ? 1.f / (cur_sx * cur_sy) : 1.f;
         qpending.push_back(id);
     }
     void query_close_all()   // before vkEndCommandBuffer: a query must not straddle Present
@@ -697,7 +708,13 @@ struct Vk
         for (int id = 0; id < 64; ++id)
         {
             qdefer[id] = false;
-            if (qopen[id]) { vkCmdEndQuery(main_cb(), qpool, id); qopen[id] = false; qpending.push_back(id); }
+            if (qopen[id])
+            {
+                vkCmdEndQuery(main_cb(), qpool, id);
+                qopen[id] = false;
+                qscale[id] = cur_sx > 0 && cur_sy > 0 ? 1.f / (cur_sx * cur_sy) : 1.f;
+                qpending.push_back(id);
+            }
         }
     }
     void query_poll()   // publish finished results into the PAL slots (pal_d3d9.h); called after submit
@@ -708,7 +725,8 @@ struct Vk
             VkResult r = vkGetQueryPoolResults(dev, qpool, qpending[i], 1, sizeof(uint64_t), &res, sizeof(uint64_t),
                                                VK_QUERY_RESULT_64_BIT);
             if (r != VK_SUCCESS) { ++i; continue; }
-            g_pal_query_result[qpending[i]].store((uint32_t)res, std::memory_order_release);
+            const float sc = qscale[qpending[i]] > 0 ? qscale[qpending[i]] : 1.f;
+            g_pal_query_result[qpending[i]].store((uint32_t)((double)res * sc + 0.5), std::memory_order_release);
             g_pal_query_seq[qpending[i]].fetch_add(1, std::memory_order_release);
             qpending.erase(qpending.begin() + i);
         }
@@ -3447,6 +3465,9 @@ Vk* vk_create(SDL_Window* win, int window_w, int window_h)
     VkPhysicalDeviceFeatures have{}, want{};
     vkGetPhysicalDeviceFeatures(v->pd, &have);
     want.textureCompressionETC2 = have.textureCompressionETC2;
+    want.occlusionQueryPrecise = have.occlusionQueryPrecise;
+    v->qprecise = have.occlusionQueryPrecise;
+    vlog("[vk] occlusion queries: %s\n", v->qprecise ? "precise sample counts" : "imprecise (driver may return any non-zero count)");
     v->etc2 = have.textureCompressionETC2 && !(getenv("FNV_VK_NO_ETC2") && atoi(getenv("FNV_VK_NO_ETC2")));
     uint32_t nq = 0;
     vkGetPhysicalDeviceQueueFamilyProperties(v->pd, &nq, nullptr);

@@ -644,8 +644,10 @@ void q_Issue(FnvCpu& s)
     q_count(g_query_issued, q->type);
     if (q->type == 9 && g_ring.enabled)   // occlusion: bracket the draws with renderer queries
     {
-        if (A(1) == 1) emit(OP_QUERY_BEGIN, {q->id});
-        else if (A(1) == 2) { emit(OP_QUERY_END, {q->id}); q->pending = true; }
+        // D3DISSUE_END = 1, D3DISSUE_BEGIN = 2 (d3d9.h). These were swapped, so each query counted the whole
+        // frame between the game's END and its next BEGIN, instead of the sun-test draws inside it.
+        if (A(1) & 2) emit(OP_QUERY_BEGIN, {q->id});
+        else if (A(1) & 1) { emit(OP_QUERY_END, {q->id}); q->pending = true; }
     }
     RET(0, 2);
 }
@@ -1485,6 +1487,7 @@ void dv_CreateQuery(FnvCpu& s)
     Query* q = new Query{type, 0, D(s)};
     static uint32_t next_id = 0;
     q->id = (++next_id) & 63;   // renderer result slot (only a handful of queries are ever live)
+    if (type == 9) g_pal_query_result[q->id].store(100000, std::memory_order_release);   // "visible" until its first result
     q_count(g_query_created, type);
     if (getenv("FNV_QUERY_LOG"))
     {
