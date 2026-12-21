@@ -25,6 +25,10 @@ with rumble. No video playback (Bink is skipped).
 - Typical frame rates with saved settings (320x240 world to isolate the CPU): H700 GLES Strip ~14, gate ~24.6,
   Ultra-Luxe ~19; clone Vulkan Strip ~13.4, Ultra-Luxe ~14.5, saloon ~23.6. Both devices are mostly game-thread-bound
   once the renderer uses Vulkan.
+- Pixel shaders run at half precision (mediump) except those that square an interpolated vector (normalize it, or
+  dot it with itself), which overflow fp16 past ~256 units: the water "disc seam" and pale far water.
+  `FNV_HIGHP_RULE=2` restores the broader 2026-12-20 rule (it also covered the common lit surface shaders: -3.5% on
+  the H700 Strip), `FNV_HIGHP_FORCE=<hash>,...` forces single shaders (the logs print each flagged shader's hash).
 - Known issues: an intermittent Havok island-sort race on cell changes (mitigated by the `FNV_HAVOK_STRIP` island
   filter, default on); occasional NPC ground bobbing; the R6025 abort with a full PC `FalloutPrefs.ini`; dashed lines
   across the sky at Novac (image space on).
@@ -170,6 +174,9 @@ Saves you must make by playing (copy them to the name given):
 - **Headless porch bench**: `scripts/build_deploy.sh <variant> --bench` or on the device
   `sh devbench.sh <tag> ./fnv_<variant> [ENV=..]`: quick start, `FNV_BENCH=60`, prints the `[bench]` line (fps,
   swap; swap > 0 means two runs overlapped). aarch64 + graphics builds: add `FNV_HEADLESS=1`.
+  **devbench draws nothing on the GPU** (it stops the compositor and sets no Wayland display): CPU-side numbers only.
+  For GPU-side A/Bs (shaders, blending, precision) use `devgfx.sh <tag> ./bin "300" FNV_BENCH=60 ...`: the game
+  exits after its `[bench]` line.
 - **i686 bench**: `scripts/remote_bench.sh <variant> [runs]` builds static i686 and runs it on another machine
   (full clock hits the game's ~100 fps limiter: use a capped-clock number).
 - **Profiles**: `devprof.sh <tag> ./bin` (perf stat counters for 20 s + perf record 40 s on the porch),
@@ -247,9 +254,14 @@ Done:
 7. Texture streaming with mip chains and a fixed pool budget; memory-reclaim GC trigger (wall-clock gated, proactive
    soft floor at 650 MB rss+swap); Vulkan suballocator menu-churn ratchet fix (`FNV_VK_ALLOC` bits 7+8).
 8. Parallel culling (`FNV_PCULL=3`, default), native math leaves (`FNV_FASTMATH`), radius-tiered small-object cull
-   (`FNV_SMALL_DIST`, default 3500), Strip Draw Distance option, async Vulkan shader compilation.
+   (`FNV_SMALL_DIST`, default 3500), Strip Draw Distance option, async Vulkan shader compilation, the
+   NavMeshObstacleManager shape-AABB cache (`FNV_OBS_AABB_CACHE=1` in play.sh; entries dropped when Havok frees the
+   shape, fingerprint-checked; +8% CPU-side where the obstacle manager is busy), working occlusion queries (sun glare),
+   half-precision shaders except the squaring ones (+3.5% on the H700 Strip).
 9. Public build: Steam and GOG exes (GOG is copied directly, no Steamless), bundled glibc runtime for distros
-   without a new enough system glibc, `update.sh`/`update.bat` for updating a clone or zip install.
+   without a new enough system glibc, `update.sh`/`update.bat` for updating a clone or zip install (choices saved in
+   `.fnv-update.conf`), `build.bat`/`update.bat` pick an Ubuntu/Debian WSL distribution by name
+   (`setup/wsl_distro.bat`, `FNV_WSL_DISTRO` overrides).
 
 Where the main thread's time goes (device, porch): ~31% render submission
 (`BSShaderAccumulator_FinishAccumulating*` -> `RenderBatches` / `UpdateVisibility` -> `DrawGeometryPass`), 13.2%
@@ -264,15 +276,23 @@ renderer-thread-bound (~45 us per draw in the driver).
 - **Single-pass lighting shader** for `BSShaderPPLightingProperty` (replace the SM2 pass chain with one GLSL pass,
   up to ~8 lights): the biggest interior lever. Hook point: `GetRenderPasses_2x` (0x00bdf790), already used by the
   light cap.
-- **More draws removed**: per-cell static merging (precombines) is feasible as a build-time generator but needs a
-  NIF codec; a runtime merge hook is deep RE. Draw count drives every stage (~13 us of game-thread CPU and ~35-45 us
-  of driver time per draw).
+- **More draws removed**: draw count drives every stage (~13 us of game-thread CPU and ~35-45 us of renderer-thread
+  time per draw). A precombine generator exists in the development tree: the 1:1 mode (only never-fading models
+  merged) gives +1-2% / +2.5-7% on the Strip; merging fading objects too ("grouped", by fade bucket) ended with
+  nearly one tile per object (0-7% fewer draws) and was dropped. An idea not started: 2D impostors (baked cards from
+  one atlas, batched into one draw per cell) for static Strip objects past the Strip Low distance, which would keep
+  the skyline that Strip Low drops; a placeholder-card test would show the ceiling first.
+- **Cheaper per-draw renderer work**: on the Strip the renderer thread is the limit, and our own GLES/Vulkan
+  backend is ~25% of it (the Mali blob ~63%). Profile it (`perf` on the renderer thread) and trim per-draw work:
+  pipeline-key lookups, descriptor and constant uploads. Game-thread submission is flat (no lifted function above
+  ~5%): single native rewrites give ~1% each.
 - **PGO profile refresh** from real graphics play (exteriors, interiors, combat, menus); the current profile is
   headless-porch biased.
 - **Dynamic resolution**: scale the 3D view between e.g. 360p and 480x360 by GPU time (HUD stays native). Best
   quality/fps trade for a GPU-bound device.
-- **NavMeshObstacleManager AABB recompute** off the AI thread (needs bit-exact replication of the HK2NI/euler/cross
-  helpers with shadow validation); registration decision precompute and water visibility scan need RE proof first.
+- Registration decision precompute and water visibility scan (AI/obstacle thread) need RE proof first.
+- **`FNV_BLEND_DROP=1`** (off): blended draws skip fragments whose source term is exactly 0 (after NVForever). Not
+  measured on the GPU yet; expect little on Mali (the drop is at the end of the shader, tile-memory blending).
 - **Thermal auto-adjustment**: temporary FPS cap / cheaper world resolution while throttling, recovering after a cool
   period, without rewriting saved settings. Blocked on runtime world-resolution resize of the stand-in (Resolution
   is restart-only today).
@@ -290,8 +310,10 @@ renderer-thread-bound (~45 us per draw in the driver).
   statically per push/pop, `difftest.py` (run each function natively and under Unicorn from the same random state and
   compare).
 - **NVForever / New Vitas / newvegas-smart-pro**: clean-room Rust reimplementations of the engine (Bevy/wgpu; Vita
-  port on vitaGL/GXM). Borrowed: radius-tiered clutter cull, ABBA benchmark ordering, texture upload time budget.
-  Not applicable: generated distant LOD, physics interpolation, FSR/DLSS (no Mali G31 support).
+  port on vitaGL/GXM). Borrowed: radius-tiered clutter cull, ABBA benchmark ordering, texture upload time budget,
+  the blended-fragment drop (`FNV_BLEND_DROP`, unmeasured). Not applicable: generated distant LOD, physics
+  interpolation, FSR/DLSS (no Mali G31 support), drawing terrain layers only where they paint (the original game
+  draws each land quadrant in one pass with all its layers, `BSSM_LAND1O`..`LAND7O`).
 
 ## Rules
 
