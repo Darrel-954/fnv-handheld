@@ -184,6 +184,8 @@ def shrink_archive(src: Path, dst: Path, cap, pool, stream=frozenset(), stream_c
                     o.write(new)
                     at += len(new)
                     changed += did
+                if (i // 512) % 10 == 9:               # a sign of life on slow PCs: the big archives take minutes
+                    print(f'  {src.name}: {min(i + 512, len(order))} / {len(order)} files', flush=True)
             o.seek(0)
             o.write(header)
     os.replace(tmp, dst)

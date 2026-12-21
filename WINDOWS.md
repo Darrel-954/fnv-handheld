@@ -32,6 +32,14 @@ Linux), a Linux environment that is part of Windows 10 and 11. You set WSL up on
 If `wsl --install` says WSL is already installed, run `wsl --install -d Ubuntu` anyway: the build needs a Linux
 distribution, and Ubuntu is the one it is tested with (any Debian-based one works).
 
+`build.bat` does not use WSL's default distribution (that may be one without apt-get, such as Docker Desktop's). It
+uses the one named `Ubuntu`, else the first `Ubuntu-...` (the Microsoft Store versions, e.g. `Ubuntu-24.04`) or
+`Debian` one, and shows which in its first lines. To pick another one with apt-get, run
+`set FNV_WSL_DISTRO=<name>` in a command prompt (`wsl -l -v` lists the names), then `build.bat` from that prompt.
+
+If `wsl` itself fails with "Catastrophic failure" (`E_UNEXPECTED`), update WSL: `wsl --shutdown`, then
+`wsl --update`.
+
 ## 2. Get this repository
 
 Download it as a ZIP (the green **Code** button on GitHub > Download ZIP) and extract it, for example to
@@ -48,8 +56,10 @@ Double-click **`build.bat`** in that folder.
    Otherwise, in Steam, right-click the game > **Manage** > **Browse local files**, copy the path from Explorer's
    address bar, paste it into the window (right-click pastes) and press Enter.
 2. It installs the build tools in Ubuntu (clang, Python and a few others). This needs no password.
-3. It builds. This takes 30-90 minutes, depending on the PC. The window shows each step. You can close it at any point
-   and run `build.bat` again later: finished steps are skipped.
+3. It builds. This takes 30-90 minutes, depending on the PC. The window shows each step (`==> ...`) and progress
+   lines within the long ones, but some parts stay quiet for several minutes (downloading the toolchain, recompiling
+   the exe, the texture pack): the build is still working as long as no prompt has come back. You can close it at any
+   point and run `build.bat` again later: finished steps are skipped.
 4. When it is done, it opens the `output` folder. Copy its contents to the SD card as described in README.md, "Copy to
    the SD card".
 

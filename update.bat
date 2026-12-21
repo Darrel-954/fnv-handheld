@@ -50,14 +50,16 @@ for %%I in ("%OUT%") do set "OUT=%%~fI"
 
 where wsl.exe >nul 2>&1 || goto :nowsl
 set "WSLENV=FNV_JOBS:FNV_SKIP_DATA:FNV_DEVICE:FNV_DISTRO:%WSLENV%"
-wsl.exe -d Ubuntu -e true >nul 2>&1 || goto :nodistro
+call "%REPO%\setup\wsl_distro.bat"
+if not defined WSLD goto :nodistro
 
 echo.
+echo WSL:    %WSLD%
 echo Game:   %GAME%
 echo Output: %OUT%
 echo.
 echo Updating to the latest version and rebuilding...
-wsl.exe -d Ubuntu --cd "%REPO%" -e bash setup/wsl.sh update "%GAME%" "%OUT%" "%TEMP%" || goto :fail
+wsl.exe -d "%WSLD%" --cd "%REPO%" -e bash setup/wsl.sh update "%GAME%" "%OUT%" "%TEMP%" || goto :fail
 
 echo.
 echo ==========================================================================================
@@ -76,7 +78,10 @@ echo error: WSL is not installed. See WINDOWS.md (in an administrator PowerShell
 goto :fail
 
 :nodistro
-echo error: WSL has no Ubuntu distribution yet. See WINDOWS.md (wsl --install -d Ubuntu, then open Ubuntu once).
+echo error: WSL has no Ubuntu or Debian distribution that starts. See WINDOWS.md (wsl --install -d Ubuntu, then
+echo open Ubuntu once). "wsl -l -v" lists what is installed; to use another distribution with apt-get, run
+echo   set FNV_WSL_DISTRO=^<its name^>
+echo in a command prompt, then update.bat from that prompt.
 goto :fail
 
 :fail

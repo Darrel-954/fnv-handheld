@@ -183,7 +183,7 @@ def main():
                 print('compile failed: %s\n%s' % (src, err), flush=True)
             elif dt > 60:
                 slow.append('%s %.0fs' % (src.name, dt))
-            if n % 16 == 0 or n == len(jobs):
+            if n % 4 == 0 or n == len(jobs):
                 print('  compiled %d/%d sources (%.0f s)' % (n, len(jobs), time.time() - t0), flush=True)
     if slow:
         print('slow: ' + ', '.join(slow))
