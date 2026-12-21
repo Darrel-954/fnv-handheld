@@ -30,24 +30,27 @@ while [ $# -gt 0 ]; do
 done
 set -- "${POS[@]+"${POS[@]}"}"
 
-# saved choices from a previous run
-[ -f "$CONF" ] && . "$CONF"
-GAME=${1:-${GAME:-}}; OUT=${2:-${OUT:-$R/output}}
-DEV=${DEV:-${FNV_DEVICE:-}}; DISTRO=${DISTRO:-${FNV_DISTRO:-}}
-if [ -z "$GAME" ]; then
-  echo "error: no game folder given and none saved in $CONF" >&2
-  echo "usage: ./setup/update.sh [--device NAME] [--distro NAME] \"<Fallout New Vegas folder>\" [<out folder>]" >&2
-  exit 1
+# saved choices from a previous run: plain KEY=value lines, read (not sourced) so paths with spaces work and nothing
+# in the file runs. Order: arguments, then FNV_DEVICE/FNV_DISTRO, then the saved values.
+S_GAME=; S_OUT=; S_DEVICE=; S_DISTRO=
+if [ -f "$CONF" ]; then
+  while IFS='=' read -r k v; do
+    case $k in GAME) S_GAME=$v ;; OUT) S_OUT=$v ;; DEVICE) S_DEVICE=$v ;; DISTRO) S_DISTRO=$v ;; esac
+  done < "$CONF"
 fi
-[ -f "$GAME/FalloutNV.exe" ] || { echo "error: \"$GAME\" is not a Fallout New Vegas folder (no FalloutNV.exe)" >&2; exit 1; }
-if [ -z "$DEV" ] || [ -z "$DISTRO" ]; then
-  echo "error: no device/distribution saved; pass --device and --distro once (./build.sh --list shows them)" >&2
-  exit 1
+GAME=${1:-$S_GAME}; OUT=${2:-${S_OUT:-$R/output}}
+DEV=${DEV:-${FNV_DEVICE:-$S_DEVICE}}; DISTRO=${DISTRO:-${FNV_DISTRO:-$S_DISTRO}}
+# a game folder is optional: without one, build.sh looks in the Steam libraries and asks
+if [ -n "$GAME" ] && [ ! -f "$GAME/FalloutNV.exe" ]; then
+  echo "error: \"$GAME\" is not a Fallout New Vegas folder (no FalloutNV.exe)" >&2; exit 1
 fi
-# remember for next time (only the values actually used)
-{ echo "GAME=$GAME"; echo "OUT=$OUT"; echo "DEVICE=$DEV"; echo "DISTRO=$DISTRO"; } > "$CONF"
+# remember for next time (only what is known; build.sh asks for the rest)
+{ [ -n "$GAME" ] && echo "GAME=$GAME"; echo "OUT=$OUT"; [ -n "$DEV" ] && echo "DEVICE=$DEV"; [ -n "$DISTRO" ] && echo "DISTRO=$DISTRO"; true; } > "$CONF"
 
-command -v pgrep >/dev/null && pgrep -f 'build\.sh|recomp_build_linux\.py' >/dev/null 2>&1 && { echo "error: a build is already running" >&2; exit 1; }
+# a build in progress: bash running build.sh, or its compile step (not any process that merely mentions build.sh,
+# such as an editor or a shell command line)
+command -v pgrep >/dev/null && pgrep -f '^([^ ]*/)?bash ([^ ]*/)?build\.sh|recomp_build_linux\.py' >/dev/null 2>&1 &&
+  { echo "error: a build is already running" >&2; exit 1; }
 
 # ---- fetch the latest sources ------------------------------------------------------------------------------------
 # git clones pull; anything else (zip download, or git missing from PATH) takes the zipball overlay.
@@ -73,5 +76,9 @@ else
 fi
 
 # ---- rebuild -----------------------------------------------------------------------------------------------------
-echo "==> rebuilding ($DEV / $DISTRO, game: $GAME, out: $OUT)"
-exec bash "$R/build.sh" --device "$DEV" --distro "$DISTRO" "$GAME" "$OUT"
+ARGS=()
+[ -n "$DEV" ] && ARGS+=(--device "$DEV")
+[ -n "$DISTRO" ] && ARGS+=(--distro "$DISTRO")
+[ -z "$DEV" ] && echo "note: build.sh will ask for the device; ./setup/update.sh --device NAME --distro NAME saves the answer (./build.sh --list)"
+echo "==> rebuilding (${DEV:-device: ask} / ${DISTRO:-distribution: ask}, game: ${GAME:-find}, out: $OUT)"
+exec bash "$R/build.sh" "${ARGS[@]+"${ARGS[@]}"}" "$GAME" "$OUT"   # an empty game folder: build.sh finds or asks

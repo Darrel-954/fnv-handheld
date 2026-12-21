@@ -132,8 +132,16 @@ Put the card back, restart the device (or update the game lists from EmulationSt
 **Fallout New Vegas** from **Ports**. The first start takes about a minute to reach the main menu. New areas are slower
 the first time while the shader cache fills.
 
-To update the port later: back up `roms/ports/fnv/docs/` (your settings and saves), replace the two items, then put
-`docs/` back.
+To update the port later:
+
+1. Get the latest version and rebuild. On Linux run `./setup/update.sh` in this folder; on Windows double-click
+   `update.bat`. It pulls the latest changes (a `git clone`) or downloads the latest source ZIP over this folder (a ZIP
+   download), then runs the build again. The first time, pass your choices so it can remember them:
+   `./setup/update.sh --device r36s --distro arkos "<Fallout New Vegas folder>"` (`./build.sh --list` shows the
+   names); later runs need no arguments. Downloads and the texture pack are kept, so an update only recompiles the
+   game (about 10-30 minutes, depending on the PC).
+2. On the SD card, back up `roms/ports/fnv/docs/` (your settings and saves), replace the two items, then put `docs/`
+   back.
 
 ### Graphics driver (H700): Mali blob or Panfrost
 
