@@ -56,7 +56,8 @@ Double-click **`build.bat`** in that folder.
    Otherwise, in Steam, right-click the game > **Manage** > **Browse local files**, copy the path from Explorer's
    address bar, paste it into the window (right-click pastes) and press Enter.
 2. It installs the build tools in Ubuntu (clang, Python and a few others). This needs no password.
-3. It builds. This takes 30-90 minutes, depending on the PC. The window shows each step (`==> ...`) and progress
+3. It builds. This takes about 20-60 minutes, depending on the PC (reading the game from the Windows drive and
+   writing the 8 GB result back are slower from WSL than on Linux). The window shows each step (`==> ...`) and progress
    lines within the long ones, but some parts stay quiet for several minutes (downloading the toolchain, recompiling
    the exe, the texture pack): the build is still working as long as no prompt has come back. You can close it at any
    point and run `build.bat` again later: finished steps are skipped.

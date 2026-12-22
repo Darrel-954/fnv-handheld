@@ -252,7 +252,7 @@ fi
 echo "ok: game/FalloutNV.exe"
 
 # ---- 3. recompile and build -----------------------------------------------------------------------------------------
-step "recompiling FalloutNV.exe to C++ (a few minutes)"
+step "recompiling FalloutNV.exe to C++ (1-5 min)"
 cd "$R/recomp"
 export FNV_DECOMP="$R/fnv_decomp"
 mkdir -p out/recomp
@@ -260,7 +260,7 @@ mkdir -p out/recomp
 # sources then fail to link with a duplicate symbol)
 if [ ! -f out/recomp/recomp_63.cpp ] || [ out/recomp/recomp_63.cpp -ot "$R/game/FalloutNV.exe" ] ||
    [ -n "$(find tools/recomp.py tools/lift_stubs.py port/recomp -maxdepth 1 -name '*.py' -o -maxdepth 1 -name '*.txt' 2>/dev/null | while read f; do [ "$f" -nt out/recomp/recomp_63.cpp ] && echo "$f"; done)" ]; then
-  "$R/venv/bin/python" -B tools/recomp.py --exe "$R/game/FalloutNV.exe" --shards 64
+  FNV_LIFT_JOBS=$JOBS "$R/venv/bin/python" -B tools/recomp.py --exe "$R/game/FalloutNV.exe" --shards 64
 fi
 "$R/venv/bin/python" -B tools/gen_import_table.py --exe "$R/game/FalloutNV.exe"
 cp -f port/pregen/com_tables.inc port/pregen/d3d9_caps.inc out/recomp/
@@ -304,7 +304,7 @@ done
 # streams the rest from the pack into a pool the size of Settings > Display > Texture Size (Small 32 MB by default).
 # (work/textures.etc2pack, from builds before 2026-12-17, is the old version-1 pack and is no longer used.)
 if [ ! -f work/textures2.etc2pack ] || [ ! -f work/stream-list.txt ]; then
-  step "ETC2 texture pack with mip chains (20-60 min)"
+  step "ETC2 texture pack with mip chains (1-10 min, mostly disk reads and writes)"
   OUT="$R/work/texpack-tool" sh recomp/tools/texpack/build.sh
   work/texpack-tool/texpack --out work/textures2.etc2pack.part --skip 0 --max 1024 --keymax 64 \
     --stream-list work/stream-list.txt.part --jobs "$JOBS" "${BSAS[@]}"

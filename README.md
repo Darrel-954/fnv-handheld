@@ -80,8 +80,10 @@ supported pair. Each pair is one small profile in [setup/targets/](setup/targets
 the display, the controller database, the glibc); a distribution that is not listed yet can be added by copying the
 closest profile.
 
-It takes 30-90 minutes. A rerun skips the steps that are already done. The game data is the same for every device:
-building for another device or distribution later only rebuilds the binary and rewrites the launcher in `output/`.
+It takes about 10-20 minutes on a typical 6-8 core PC (under 10 on a fast one; a hard disk or Windows' WSL makes it
+slower), plus the downloads on the first run. A rerun skips the steps that are already done. The game data is the
+same for every device: building for another device or distribution later only rebuilds the binary and rewrites the
+launcher in `output/`.
 The steps:
 
 1. Downloads the tools listed above.
@@ -139,7 +141,7 @@ To update the port later:
    download), then runs the build again. The first time, pass your choices so it can remember them:
    `./setup/update.sh --device r36s --distro arkos "<Fallout New Vegas folder>"` (`./build.sh --list` shows the
    names); later runs need no arguments. Downloads and the texture pack are kept, so an update only recompiles the
-   game (about 10-30 minutes, depending on the PC).
+   game (about 5-10 minutes, depending on the PC).
 2. On the SD card, back up `roms/ports/fnv/docs/` (your settings and saves), replace the two items, then put `docs/`
    back.
 

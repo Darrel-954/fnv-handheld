@@ -36,6 +36,68 @@ from relink import Image  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
 OUT = ROOT / 'out/recomp'
+
+
+# ---- parallel workers ----------------------------------------------------------------------------------------------
+# The three slow passes run in forked worker processes (copy-on-write: they read the parent's state without copying
+# it): lifting (each function's body depends only on static facts about the exe, which is also why the per-function
+# cache in run() is valid), the per-shard register/x87 rewrite and the saved-register scan. The output is identical to
+# a serial run. FNV_LIFT_JOBS (default: FNV_JOBS, else the CPU count, limited by memory) sets the worker count; 1 runs
+# everything in this process.
+_W = {}                                     # state the forked workers read (set just before each pool starts)
+
+
+def lift_jobs():
+    j = os.environ.get('FNV_LIFT_JOBS') or os.environ.get('FNV_JOBS')
+    if j:
+        return max(1, int(j))
+    n = os.cpu_count() or 1
+    try:                                    # each worker grows by up to ~1 GB as it touches shared objects
+        with open('/proc/meminfo') as f:
+            avail = next(int(l.split()[1]) for l in f if l.startswith('MemAvailable:')) // (1024 * 1024)
+        n = min(n, max(1, avail - 2))
+    except (OSError, StopIteration, ValueError):
+        pass
+    return n
+
+
+def _pool(jobs):
+    import gc
+    import multiprocessing as mp
+    gc.collect()
+    gc.freeze()                             # keep the collector from touching (and so copying) every shared object
+    return mp.get_context('fork').Pool(jobs)
+
+
+def _lift_chunk(chunk):
+    """Lifts some entries in a worker. Each one is lifted with empty lifted/queued sets, so its queue holds every
+    address it referenced (first occurrence, in order); run() replays the serial queue from these lists, which puts
+    lifted in the serial order (later passes depend on that order)."""
+    rc = _W['rc']
+    keep = rc.lifted, rc.queued
+    cn0, un0, tr0, h0 = len(rc.cache_new), set(rc.unsupported), set(rc.traps), rc.cache_hits
+    bodies, pops, wants = {}, {}, {}
+    for e in chunk:
+        rc.lifted, rc.queued, rc.queue = {}, set(), []
+        rc.lift(e)
+        bodies[e] = rc.lifted[e]
+        if e in rc.ret_pop:
+            pops[e] = rc.ret_pop[e]
+        wants[e] = rc.queue
+    rc.lifted, rc.queued = keep
+    rc.queue = []
+    # cache entries without the body (the parent has it): (key, ret pop, unsupported, query log)
+    cache = [(k, v[1], v[2], v[3]) for k, v in list(rc.cache_new.items())[cn0:]]
+    return (bodies, pops, {a: v for a, v in rc.unsupported.items() if a not in un0}, rc.traps - tr0, cache,
+            rc.cache_hits - h0, wants)
+
+
+def _shard_body(k):
+    lifted, summ, unaligned = _W['lifted'], _W['summ'], _W['unaligned']
+    stats = [0, 0]
+    body = '\n'.join(local_regs(unaligned_fp(lifted[a]) if a in unaligned else lifted[a], summ, stats)
+                     for a in _W['groups'][k])
+    return body, stats
 # CRT helpers whose register/x87 conventions the Phase 1 lowering handles inline (by the decomp's name)
 INLINE_HELPERS = re.compile(r'^(ftol2_sse|ftol2|ftol|allshl|aullshr|allshr|ci(acos|asin|atan|cos|sin|tan|sqrt|log|'
                             r'log10|exp|cosh|sinh|tanh|pow|fmod|atan2))$|chkstk|alloca_probe')
@@ -341,17 +403,49 @@ class Recompiler(ls.Lifter):
         if path and path.exists():
             self.cache = pickle.loads(path.read_bytes())
         self.stub_starts = set()                # no stub boundaries: every function is lifted
-        self.queue = sorted(entries, reverse=True)
         self.queued = set(entries)
-        done = 0
+        jobs = lift_jobs()
         t0 = time.time()
-        while self.queue:
-            e = self.queue.pop()
-            if e not in self.lifted:
-                self.lift(e)
-                done += 1
-                if done % 5000 == 0:
-                    print('  %d lifted, %d queued, %.0f s' % (done, len(self.queue), time.time() - t0), flush=True)
+        if jobs == 1:
+            self.queue = sorted(entries, reverse=True)
+            while self.queue:
+                e = self.queue.pop()
+                if e not in self.lifted:
+                    self.lift(e)
+        else:
+            # in rounds: lift every known entry, then the entries those bodies referenced, until none is new
+            bodies, wants = {}, {}
+            todo = sorted(set(entries))
+            while todo:
+                n = jobs * 8                    # contiguous chunks: neighbouring functions share disassembly ranges
+                chunks = [c for c in (todo[k * len(todo) // n:(k + 1) * len(todo) // n] for k in range(n)) if c]
+                _W['rc'] = self
+                with _pool(jobs) as pool:
+                    for b, pops, unsup, traps, cache, hits, w in pool.imap_unordered(_lift_chunk, chunks):
+                        bodies.update(b)
+                        wants.update(w)
+                        self.ret_pop.update(pops)
+                        self.unsupported.update(unsup)
+                        self.traps |= traps
+                        for key, pop, un, log in cache:
+                            self.cache_new[key] = (bodies[key[0]], pop, un, log)
+                        self.cache_hits += hits
+                        print('  %d lifted, %.0f s' % (len(bodies), time.time() - t0), flush=True)
+                _W.clear()
+                todo = sorted({a for e in todo for a in wants[e] if a not in bodies})
+            # the serial order: replay the LIFO queue with each body's references
+            queue, queued = sorted(entries, reverse=True), set(entries)
+            while queue:
+                e = queue.pop()
+                if e in self.lifted:
+                    continue
+                self.lifted[e] = bodies[e]
+                for a in wants[e]:
+                    if a not in self.lifted and a not in queued:
+                        queue.append(a)
+                        queued.add(a)
+            self.queued = queued
+        print('lifted %d functions in %.0f s (%d jobs)' % (len(self.lifted), time.time() - t0, jobs), flush=True)
         if path and self.cache_new != self.cache:
             path.parent.mkdir(parents=True, exist_ok=True)
             for old in path.parent.glob('recomp_*.pickle'):
@@ -384,9 +478,22 @@ class Recompiler(ls.Lifter):
             print('ssp: %d accesses promoted in %d functions' % (n_a, n_f), flush=True)
         summ = {} if os.environ.get('FNV_X87_DYNAMIC') else x87_static.summaries(lifted, skip=lambda a: a >= CRT_LO)
         self.x87_stats = [0, 0]
+        jobs = lift_jobs()
+        if jobs > 1:
+            _W.update(lifted=lifted, summ=summ, unaligned=unaligned, groups=groups)
+            with _pool(jobs) as pool:
+                bodies = pool.map(_shard_body, range(n))
+            _W.clear()
+        else:
+            bodies = [None] * n
         for k, funcs in enumerate(groups):
-            body = '\n'.join(local_regs(unaligned_fp(lifted[a]) if a in unaligned else lifted[a], summ, self.x87_stats)
-                             for a in funcs)
+            if bodies[k] is None:
+                body = '\n'.join(local_regs(unaligned_fp(lifted[a]) if a in unaligned else lifted[a], summ,
+                                             self.x87_stats) for a in funcs)
+            else:
+                body, st = bodies[k]
+                self.x87_stats[0] += st[0]
+                self.x87_stats[1] += st[1]
             # hooked functions: the lifted body becomes f_X_orig; port/recomp/fnv_hooks.cpp defines f_X (and calls
             # the original), so direct calls and the dispatch table both reach the hook
             for a in funcs:
@@ -604,29 +711,24 @@ def entries_of(img, units, text):
 SAVED_BITS = {'ebx': 8, 'ebp': 32, 'esi': 64, 'edi': 128}     # FnvLocal mask bits of the callee-saved registers
 
 
-def saved_inputs(img, entries, sizes, text):
-    """Callee-saved registers each function reads as inputs, as FnvLocal mask bits. MSVC's whole-program
-    optimisation gives some internal functions custom conventions that pass values in esi/edi/ebx; calls to those must
-    store the registers (RCALLKS). For each register, the first instruction in address order that touches it other
-    than the `push` that saves it decides: a read (not a zeroing idiom) means input. Address order is not path order,
-    so a read in an earlier-placed block also counts: the error is towards storing more, which is safe."""
+def _saved_scan(chunk):
+    """saved_inputs' per-function scan for some entries: ({entry: mask}, {entry: [(callee, registers)]})."""
     import capstone
     from capstone import x86_const as X
+    code, tstart, sizes, text = _W['si']
     cs = capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_32)
     cs.detail = True
     reg_id = {'ebx': X.X86_REG_EBX, 'ebp': X.X86_REG_EBP, 'esi': X.X86_REG_ESI, 'edi': X.X86_REG_EDI}
     subs = {X.X86_REG_EBX: (X.X86_REG_BX, X.X86_REG_BL, X.X86_REG_BH), X.X86_REG_ESI: (X.X86_REG_SI,),
             X.X86_REG_EDI: (X.X86_REG_DI,), X.X86_REG_EBP: (X.X86_REG_BP,)}
-    tsec = next(s for s in img.sections if s['name'] == '.text')
-    code = img.data[tsec['raw']:tsec['raw'] + tsec['rsize']]
     out, edges = {}, {}                         # edges: f -> [(callee, registers still unwritten at the call)]
-    for e in entries:
+    for e in chunk:
         if not (text[0] <= e < text[1]):
             continue
         end = e + sizes[e] if sizes.get(e) else min(e + 0x4000, text[1])
         pending, mask = dict(reg_id), 0
         n = 0
-        for ins in cs.disasm(code[e - tsec['start']:end - tsec['start']], e):
+        for ins in cs.disasm(code[e - tstart:end - tstart], e):
             n += 1
             try:
                 rd, wr = ins.regs_access()
@@ -655,6 +757,30 @@ def saved_inputs(img, entries, sizes, text):
                 break
         if mask:
             out[e] = mask
+    return out, edges
+
+
+def saved_inputs(img, entries, sizes, text):
+    """Callee-saved registers each function reads as inputs, as FnvLocal mask bits. MSVC's whole-program
+    optimisation gives some internal functions custom conventions that pass values in esi/edi/ebx; calls to those must
+    store the registers (RCALLKS). For each register, the first instruction in address order that touches it other
+    than the `push` that saves it decides: a read (not a zeroing idiom) means input. Address order is not path order,
+    so a read in an earlier-placed block also counts: the error is towards storing more, which is safe."""
+    tsec = next(s for s in img.sections if s['name'] == '.text')
+    _W['si'] = (img.data[tsec['raw']:tsec['raw'] + tsec['rsize']], tsec['start'], sizes, text)
+    ent = sorted(entries)
+    jobs = lift_jobs()
+    if jobs > 1:
+        n = jobs * 8
+        with _pool(jobs) as pool:
+            parts = pool.map(_saved_scan, [ent[i * len(ent) // n:(i + 1) * len(ent) // n] for i in range(n)])
+    else:
+        parts = [_saved_scan(ent)]
+    _W.clear()
+    out, edges = {}, {}
+    for o, ed in parts:
+        out.update(o)
+        edges.update(ed)
     # transitive closure: reading through a callee counts as reading
     changed = True
     while changed:

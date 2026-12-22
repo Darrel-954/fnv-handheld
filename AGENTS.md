@@ -73,7 +73,9 @@ and `Data/` (esm/bsa archives, shrunk Textures/Textures2/Sound, `Shaders/`, `Sou
 
 ```sh
 P=<repo>; cd $P/recomp; export FNV_DECOMP=$P/fnv_decomp
-$P/venv/bin/python -B tools/recomp.py --exe $P/game/FalloutNV.exe --shards 64     # ~70 s
+$P/venv/bin/python -B tools/recomp.py --exe $P/game/FalloutNV.exe --shards 64     # 65-90 s cold, 8 workers
+# (FNV_LIFT_JOBS, default FNV_JOBS, else the CPU count limited by free memory; output identical to FNV_LIFT_JOBS=1:
+#  lifted in parallel rounds, then put back in the serial order, which the x87 pass depends on)
 $P/venv/bin/python -B tools/gen_import_table.py --exe $P/game/FalloutNV.exe
 $P/venv/bin/python -B tools/gen_com_tables.py                                     # Wine headers
 # d3d9_caps.inc: i686-w64-mingw32-g++ -O1 -static tools/d3d9_caps_dump.cpp -ld3d9, run under Wine > out/recomp/d3d9_caps.inc
