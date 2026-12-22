@@ -78,7 +78,9 @@ std::string vk_glsl(const D3dShaderInfo& info, const std::string& src, const std
         {
             std::string name = l.substr(9, l.size() - 10);
             int loc = loc_of(name);
-            if (loc >= 0) out += "layout(location = " + std::to_string(loc) + ") " + l + "\n";
+            // `mediump` for a vertex shader: its pixel shader reads its inputs at mediump, so the outputs are stored
+            // at 16 bits (Mali writes every vertex's outputs to memory between the vertex and the fragment stage)
+            if (loc >= 0) out += "layout(location = " + std::to_string(loc) + ") " + (mediump ? "out mediump vec4 " + name + ";" : l) + "\n";
             else out += l.substr(4) + "\n";                         // not read by the pixel shader: a global
             continue;
         }

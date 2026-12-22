@@ -42,6 +42,10 @@ bool fnv_fxaa();   // fnv_hooks.cpp: Settings > Display "Anti-aliasing"
 #include <SDL.h>
 #include <SDL_vulkan.h>
 #include <sys/stat.h>
+#ifdef __linux__
+#include <sys/resource.h>
+#include <sys/syscall.h>
+#endif
 #include <vulkan/vulkan.h>
 #include <fcntl.h>
 #include <stdarg.h>
@@ -89,7 +93,7 @@ void vlog(const char* fmt, ...)
     X(vkCreateSampler) X(vkCreateShaderModule) X(vkCreateRenderPass) X(vkCreateFramebuffer) X(vkDestroyFramebuffer)    \
     X(vkCmdBeginRenderPass) X(vkCmdEndRenderPass) X(vkCreateDescriptorSetLayout) X(vkCreatePipelineLayout)            \
     X(vkCreateDescriptorPool) X(vkResetDescriptorPool) X(vkAllocateDescriptorSets) X(vkUpdateDescriptorSets)          \
-    X(vkCreateGraphicsPipelines) X(vkCreatePipelineCache) X(vkGetPipelineCacheData) X(vkCmdBindPipeline)              \
+    X(vkCreateGraphicsPipelines) X(vkDestroyPipeline) X(vkCreatePipelineCache) X(vkGetPipelineCacheData) X(vkCmdBindPipeline)              \
     X(vkCmdBindDescriptorSets) X(vkCmdBindVertexBuffers) X(vkCmdBindIndexBuffer) X(vkCmdDraw) X(vkCmdDrawIndexed)     \
     X(vkCmdSetViewport) X(vkCmdSetScissor) X(vkCmdSetDepthBias) X(vkCmdSetBlendConstants)                            \
     X(vkCmdSetStencilCompareMask) X(vkCmdSetStencilWriteMask) X(vkCmdSetStencilReference) X(vkCmdPushConstants)       \
@@ -320,6 +324,7 @@ struct Buf
 struct Shader
 {
     uint32_t id = 0, stage = 0;
+    std::string sha;                        // of the D3D bytecode (pipeline list records name shaders by it)
     D3dShaderInfo info;
     bool ok = false;
     VkShaderModule fs = VK_NULL_HANDLE;     // pixel shaders: the module (one per shader; vertex modules are per pair)
@@ -503,7 +508,8 @@ struct Vk
     std::unordered_map<VkBuffer, VkDescriptorSet> ubo_sets;                     // per buffer block
     std::unordered_map<std::vector<uint64_t>, VkPipeline, WordHash> pipelines;
     std::unordered_map<std::vector<uint64_t>, VkDescriptorSet, WordHash> tex_sets;   // this frame's
-    std::vector<uint64_t> kbuf;                                                 // key scratch
+    std::vector<uint64_t> kbuf, last_key;                                       // key scratch, the last draw's key
+    VkPipeline last_pipe = VK_NULL_HANDLE;
     std::unique_ptr<Tex> dummy[3];                                              // 2D, cube, volume
     Range dummy_vb;                                                             // (0, 0, 0, 1) for missing attributes
     bool bgra_vertex = false;
@@ -1167,6 +1173,8 @@ struct Vk
     void begin_frame()
     {
         collect_shaders();
+        pj_collect();
+        warm_step();
         Frame& f = cur();
         if (f.submitted)
         {
@@ -1846,7 +1854,7 @@ struct Vk
         auto found = by_sha.find(sha);
         if (found != by_sha.end()) { shaders[id] = found->second; return; }
         auto s = std::make_shared<Shader>();
-        s->id = id; s->stage = stage;
+        s->id = id; s->stage = stage; s->sha = sha;
         if (n + 32 > bytes) n = bytes > 32 ? bytes - 32 : 0;
         s->ok = d3dbc_translate(w + 8, n / 4, s->info);
         // FNV_WATER_OPAQUE (default on): the water surface hides what is under it (with refractions off, the low
@@ -1932,9 +1940,12 @@ struct Vk
     Program* program(uint32_t vs_id, uint32_t ps_id)
     {
         auto v = shaders.find(vs_id), p = shaders.find(ps_id);
-        if (v == shaders.end() || p == shaders.end() || !v->second->ok || !p->second->ok) return nullptr;
-        Shader* vsh = v->second.get();
-        Shader* psh = p->second.get();
+        if (v == shaders.end() || p == shaders.end()) return nullptr;
+        return program_sh(v->second.get(), p->second.get());
+    }
+    Program* program_sh(Shader* vsh, Shader* psh)
+    {
+        if (!vsh->ok || !psh->ok || vsh->stage || !psh->stage) return nullptr;
         auto key = std::make_pair((const Shader*)vsh, (const Shader*)psh);
         auto it = programs.find(key);
         if (it != programs.end() && it->second.ok) return &it->second;
@@ -1955,7 +1966,11 @@ struct Vk
             psh->fs = module(1, vk_glsl(psh->info, psh->info.glsl, psh->info.ins, mediump_ps && !psh->info.needs_highp, blend_drop));
         }
         pr.fs = psh->fs;
-        pr.vs = module(0, vk_glsl(vsh->info, d3dbc_link_vs(vsh->info, psh->info), psh->info.ins, mediump_ps));
+        // FNV_VK_VARY_MEDIUMP=1: a mediump pixel shader's inputs are stored at 16 bits (half the per-vertex memory and
+        // bandwidth between the stages; the pixel shader reads them at that precision anyway)
+        static const bool vary_mp = getenv("FNV_VK_VARY_MEDIUMP") && atoi(getenv("FNV_VK_VARY_MEDIUMP"));
+        pr.vs = module(0, vk_glsl(vsh->info, d3dbc_link_vs(vsh->info, psh->info), psh->info.ins,
+                                  vary_mp && mediump_ps && !psh->info.needs_highp));
         pr.ok = pr.vs && pr.fs;
         if (pr.ok) ++prog_ok; else ++prog_bad;
         return pr.ok ? &pr : nullptr;
@@ -2161,8 +2176,15 @@ struct Vk
     // attachments: [0..3] colour, 4 depth; `clear` bits as pclear
     VkRenderPass render_pass(Tex* const* att, int ncolor, uint32_t clear)
     {
+        uint32_t fmt[5];
+        for (int i = 0; i < 5; ++i) fmt[i] = att[i] ? (uint32_t)att[i]->format : 0;
+        return render_pass_fmt(fmt, ncolor, clear);
+    }
+    // by attachment formats (0 = none): pipeline list records name their pass this way
+    VkRenderPass render_pass_fmt(const uint32_t* fmt, int ncolor, uint32_t clear)
+    {
         std::vector<uint32_t> key = {(uint32_t)ncolor, clear};
-        for (int i = 0; i < 5; ++i) key.push_back(att[i] ? (uint32_t)att[i]->format : 0);
+        for (int i = 0; i < 5; ++i) key.push_back(fmt[i]);
         auto it = render_passes.find(key);
         if (it != render_passes.end()) return it->second;
         VkAttachmentDescription ad[5];
@@ -2170,15 +2192,15 @@ struct Vk
         uint32_t n = 0;
         for (int i = 0; i < ncolor; ++i)
         {
-            if (!att[i]) { cref[i] = {VK_ATTACHMENT_UNUSED, VK_IMAGE_LAYOUT_UNDEFINED}; continue; }
-            ad[n] = {0, att[i]->format, VK_SAMPLE_COUNT_1_BIT, (clear >> i) & 1 ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD,
+            if (!fmt[i]) { cref[i] = {VK_ATTACHMENT_UNUSED, VK_IMAGE_LAYOUT_UNDEFINED}; continue; }
+            ad[n] = {0, (VkFormat)fmt[i], VK_SAMPLE_COUNT_1_BIT, (clear >> i) & 1 ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD,
                      VK_ATTACHMENT_STORE_OP_STORE, VK_ATTACHMENT_LOAD_OP_DONT_CARE, VK_ATTACHMENT_STORE_OP_DONT_CARE,
                      VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
             cref[i] = {n++, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
         }
-        if (att[4])
+        if (fmt[4])
         {
-            ad[n] = {0, att[4]->format, VK_SAMPLE_COUNT_1_BIT, clear & 16 ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD,
+            ad[n] = {0, (VkFormat)fmt[4], VK_SAMPLE_COUNT_1_BIT, clear & 16 ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD,
                      VK_ATTACHMENT_STORE_OP_STORE, clear & 32 ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD,
                      VK_ATTACHMENT_STORE_OP_STORE, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
                      VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL};
@@ -2188,7 +2210,7 @@ struct Vk
         sd.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
         sd.colorAttachmentCount = (uint32_t)ncolor;
         sd.pColorAttachments = cref;
-        sd.pDepthStencilAttachment = att[4] ? &dref : nullptr;
+        sd.pDepthStencilAttachment = fmt[4] ? &dref : nullptr;
         VkRenderPassCreateInfo ci{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO, nullptr, 0, n, ad, 1, &sd, 0, nullptr};
         VkRenderPass rp = VK_NULL_HANDLE;
         ok(vkCreateRenderPass(dev, &ci, nullptr, &rp), "vkCreateRenderPass");
@@ -2680,26 +2702,41 @@ struct Vk
                                            rs[RS_BLENDOP], rs[RS_COLORWRITEENABLE]);
             if (drop) ++drop_draws;
         }
-        // pipeline key
+        // pipeline
+        PipeDesc& d = pdesc;
+        d.vs = pr->vs; d.fs = pr->fs; d.rp = prp_compat; d.ncolor = (uint32_t)pncolor;
+        d.prim = prim; d.cull = cull; d.ztest = ztest; d.zwrite = zwrite; d.st_on = st_on; d.bias_on = bias_on; d.blend = blend;
+        d.afunc = afunc; d.bgra = bgra; d.drop = drop;
+        desc_from_rs(d);
+        d.na = na; d.nb = nb;
+        memcpy(d.va, va, na * sizeof va[0]);
+        memcpy(d.vb, vb, nb * sizeof vb[0]);
         std::vector<uint64_t>& k = kbuf;
-        k.clear();
-        k.push_back((uint64_t)pr); k.push_back((uint64_t)prp_compat);
-        k.push_back(prim | cull << 4 | ztest << 8 | zwrite << 9 | (ztest ? rs[RS_ZFUNC] : 0) << 10 | st_on << 14 | bias_on << 15 |
-                    (uint64_t)(rs[RS_COLORWRITEENABLE] & 15) << 16 | (uint64_t)afunc << 20 | (uint64_t)bgra << 32 | (uint64_t)drop << 48);
-        if (blend)
-            k.push_back(1 | rs[RS_SRCBLEND] << 1 | rs[RS_DESTBLEND] << 6 | rs[RS_BLENDOP] << 11 |
-                        (rs[RS_SEPARATEALPHABLENDENABLE] ? (uint64_t)(rs[RS_SRCBLENDALPHA] | rs[RS_DESTBLENDALPHA] << 5 | rs[RS_BLENDOPALPHA] << 10 | 1u << 15) << 16 : 0));
-        if (st_on)
-            k.push_back(rs[RS_STENCILFUNC] | rs[RS_STENCILFAIL] << 4 | rs[RS_STENCILZFAIL] << 8 | rs[RS_STENCILPASS] << 12 |
-                        (rs[RS_TWOSIDEDSTENCILMODE] ? 1u : 0u) << 16 |
-                        (uint64_t)(rs[RS_CCW_STENCILFUNC] | rs[RS_CCW_STENCILFAIL] << 4 | rs[RS_CCW_STENCILZFAIL] << 8 | rs[RS_CCW_STENCILPASS] << 12) << 20);
-        for (uint32_t i = 0; i < na; ++i) k.push_back(va[i].location | va[i].binding << 5 | (uint64_t)va[i].format << 10 | (uint64_t)va[i].offset << 32);
-        for (uint32_t i = 0; i < nb; ++i) k.push_back(vb[i].binding | vb[i].inputRate << 5 | (uint64_t)vb[i].stride << 8 | 1ull << 63);
-        VkPipeline& pipe = pipelines[k];
-        if (!pipe)
+        pipe_key(k, pr, d);
+        VkPipeline pipe;
+        if (k == last_key && last_pipe) pipe = last_pipe;   // consecutive draws with the same state skip the map
+        else
         {
-            pipe = make_pipeline(pr, prim, cull, ztest, zwrite, st_on, bias_on, blend, afunc, bgra, drop, va, na, vb, nb);
-            if (!pipe) { ++skip_other; pipelines.erase(k); return; }
+            auto pit = pipelines.find(k);
+            pipe = pit != pipelines.end() ? pit->second : VK_NULL_HANDLE;
+            if (!pipe)
+            {
+                record_pipeline(vsh, psh, d);
+                if (pipe_async || pj_flight.count(k))
+                {
+                    // the worker builds it (or is already building it for the warm-up): skip this draw meanwhile
+                    if (!pj_flight.count(k)) pj_submit(k, d, false);
+                    ++async_skips; ++skip_other;
+                    return;
+                }
+                double ms = 0;
+                pipe = build_pipeline(d, &ms);
+                if (!pipe) { warn("vkCreateGraphicsPipelines failed"); ++skip_other; return; }
+                pipe_ms += ms;
+                ++new_pipelines;
+                pipelines[k] = pipe;
+            }
+            last_key = k; last_pipe = pipe;
         }
         if (pipe != cur_pipe) { vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe); cur_pipe = pipe; }
 
@@ -2835,61 +2872,95 @@ struct Vk
         if (g_pal_occlusion && ds) ++ds_draws[ds];
     }
 
-    VkPipeline make_pipeline(const Program* pr, uint32_t prim, uint32_t cull, uint32_t ztest, uint32_t zwrite, uint32_t st_on,
-                             uint32_t bias_on, uint32_t blend, uint32_t afunc, uint32_t bgra, uint32_t drop,
-                             const VkVertexInputAttributeDescription* va,
-                             uint32_t na, const VkVertexInputBindingDescription* vb, uint32_t nb)
+    // Everything a graphics pipeline is made from, by value: the draw path fills it from the D3D state, a pipeline list
+    // record from its text, and the pipeline worker builds from it alone (no renderer state read there).
+    struct PipeDesc
+    {
+        VkShaderModule vs = VK_NULL_HANDLE, fs = VK_NULL_HANDLE;
+        VkRenderPass rp = VK_NULL_HANDLE;
+        uint32_t ncolor = 0;
+        uint32_t prim = 0, cull = 0, ztest = 0, zwrite = 0, st_on = 0, bias_on = 0, blend = 0, afunc = 8, bgra = 0, drop = 0;
+        uint32_t zfunc = 0, cw = 15, sb = 0, db = 0, bo = 0, sep = 0, sba = 0, dba = 0, boa = 0;
+        uint32_t sfunc = 0, sfail = 0, szfail = 0, spass = 0, two = 0, csfunc = 0, csfail = 0, cszfail = 0, cspass = 0;
+        uint32_t na = 0, nb = 0;
+        VkVertexInputAttributeDescription va[16];
+        VkVertexInputBindingDescription vb[16];
+    };
+    PipeDesc pdesc;                            // draw-path scratch
+    // the D3D render states a pipeline depends on (the rest come from the draw)
+    void desc_from_rs(PipeDesc& d) const
+    {
+        d.zfunc = rs[RS_ZFUNC]; d.cw = rs[RS_COLORWRITEENABLE] & 15;
+        d.sb = rs[RS_SRCBLEND]; d.db = rs[RS_DESTBLEND]; d.bo = rs[RS_BLENDOP]; d.sep = rs[RS_SEPARATEALPHABLENDENABLE] != 0;
+        d.sba = rs[RS_SRCBLENDALPHA]; d.dba = rs[RS_DESTBLENDALPHA]; d.boa = rs[RS_BLENDOPALPHA];
+        d.sfunc = rs[RS_STENCILFUNC]; d.sfail = rs[RS_STENCILFAIL]; d.szfail = rs[RS_STENCILZFAIL]; d.spass = rs[RS_STENCILPASS];
+        d.two = rs[RS_TWOSIDEDSTENCILMODE] != 0;
+        d.csfunc = rs[RS_CCW_STENCILFUNC]; d.csfail = rs[RS_CCW_STENCILFAIL]; d.cszfail = rs[RS_CCW_STENCILZFAIL]; d.cspass = rs[RS_CCW_STENCILPASS];
+    }
+    // the pipelines map key (the program and compatible render pass by pointer, the state by value)
+    static void pipe_key(std::vector<uint64_t>& k, const Program* pr, const PipeDesc& d)
+    {
+        k.clear();
+        k.push_back((uint64_t)pr); k.push_back((uint64_t)d.rp);
+        k.push_back(d.prim | d.cull << 4 | d.ztest << 8 | d.zwrite << 9 | (d.ztest ? d.zfunc : 0) << 10 | d.st_on << 14 | d.bias_on << 15 |
+                    (uint64_t)(d.cw & 15) << 16 | (uint64_t)d.afunc << 20 | (uint64_t)d.bgra << 32 | (uint64_t)d.drop << 48);
+        if (d.blend)
+            k.push_back(1 | d.sb << 1 | d.db << 6 | d.bo << 11 |
+                        (d.sep ? (uint64_t)(d.sba | d.dba << 5 | d.boa << 10 | 1u << 15) << 16 : 0));
+        if (d.st_on)
+            k.push_back(d.sfunc | d.sfail << 4 | d.szfail << 8 | d.spass << 12 | (d.two ? 1u : 0u) << 16 |
+                        (uint64_t)(d.csfunc | d.csfail << 4 | d.cszfail << 8 | d.cspass << 12) << 20);
+        for (uint32_t i = 0; i < d.na; ++i) k.push_back(d.va[i].location | d.va[i].binding << 5 | (uint64_t)d.va[i].format << 10 | (uint64_t)d.va[i].offset << 32);
+        for (uint32_t i = 0; i < d.nb; ++i) k.push_back(d.vb[i].binding | d.vb[i].inputRate << 5 | (uint64_t)d.vb[i].stride << 8 | 1ull << 63);
+    }
+    // any thread: vkCreateGraphicsPipelines on the shared (internally synchronised) pipeline cache
+    VkPipeline build_pipeline(const PipeDesc& d, double* ms) const
     {
         VkSpecializationMapEntry me[3] = {{0, 0, 4}, {1, 4, 4}, {2, 8, 4}};
-        int32_t spec[3] = {(int32_t)afunc, (int32_t)bgra, (int32_t)drop};
+        int32_t spec[3] = {(int32_t)d.afunc, (int32_t)d.bgra, (int32_t)d.drop};
         VkSpecializationInfo si{3, me, 12, spec};
         VkPipelineShaderStageCreateInfo stages[2] = {
-            {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_VERTEX_BIT, pr->vs, "main", &si},
-            {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_FRAGMENT_BIT, pr->fs, "main", &si}};
-        VkPipelineVertexInputStateCreateInfo vi{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO, nullptr, 0, nb, vb, na, va};
-        VkPipelineInputAssemblyStateCreateInfo ia{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO, nullptr, 0, topology(prim), VK_FALSE};
+            {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_VERTEX_BIT, d.vs, "main", &si},
+            {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_FRAGMENT_BIT, d.fs, "main", &si}};
+        VkPipelineVertexInputStateCreateInfo vi{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO, nullptr, 0, d.nb, d.vb, d.na, d.va};
+        VkPipelineInputAssemblyStateCreateInfo ia{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO, nullptr, 0, topology(d.prim), VK_FALSE};
         VkPipelineViewportStateCreateInfo vps{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO, nullptr, 0, 1, nullptr, 1, nullptr};
         VkPipelineRasterizationStateCreateInfo rz{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
         rz.polygonMode = VK_POLYGON_MODE_FILL;
         // D3DCULL_CCW (3) culls D3D's counter-clockwise faces = back faces, D3D's front being clockwise
-        rz.cullMode = cull == 3 ? VK_CULL_MODE_BACK_BIT : cull == 2 ? VK_CULL_MODE_FRONT_BIT : VK_CULL_MODE_NONE;
-        rz.frontFace = getenv("FNV_VK_CCW") ? VK_FRONT_FACE_COUNTER_CLOCKWISE : VK_FRONT_FACE_CLOCKWISE;
-        rz.depthBiasEnable = bias_on;
+        rz.cullMode = d.cull == 3 ? VK_CULL_MODE_BACK_BIT : d.cull == 2 ? VK_CULL_MODE_FRONT_BIT : VK_CULL_MODE_NONE;
+        static const bool ccw = getenv("FNV_VK_CCW") != nullptr;
+        rz.frontFace = ccw ? VK_FRONT_FACE_COUNTER_CLOCKWISE : VK_FRONT_FACE_CLOCKWISE;
+        rz.depthBiasEnable = d.bias_on;
         rz.lineWidth = 1;
-        VkPipelineMultisampleStateCreateInfo ms{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
-        ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+        VkPipelineMultisampleStateCreateInfo ms_{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
+        ms_.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
         VkPipelineDepthStencilStateCreateInfo dss{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
-        dss.depthTestEnable = ztest;
-        dss.depthWriteEnable = zwrite;
-        dss.depthCompareOp = ztest ? cmp_op(rs[RS_ZFUNC]) : VK_COMPARE_OP_ALWAYS;
-        dss.stencilTestEnable = st_on;
-        if (st_on)
+        dss.depthTestEnable = d.ztest;
+        dss.depthWriteEnable = d.zwrite;
+        dss.depthCompareOp = d.ztest ? cmp_op(d.zfunc) : VK_COMPARE_OP_ALWAYS;
+        dss.stencilTestEnable = d.st_on;
+        if (d.st_on)
         {
-            bool two = rs[RS_TWOSIDEDSTENCILMODE] != 0;
-            dss.front = {stencil_op(rs[RS_STENCILFAIL]), stencil_op(rs[RS_STENCILPASS]), stencil_op(rs[RS_STENCILZFAIL]),
-                         cmp_op(rs[RS_STENCILFUNC]), 0xff, 0xff, 0};
-            dss.back = two ? VkStencilOpState{stencil_op(rs[RS_CCW_STENCILFAIL]), stencil_op(rs[RS_CCW_STENCILPASS]),
-                                              stencil_op(rs[RS_CCW_STENCILZFAIL]), cmp_op(rs[RS_CCW_STENCILFUNC]), 0xff, 0xff, 0}
-                           : dss.front;
+            dss.front = {stencil_op(d.sfail), stencil_op(d.spass), stencil_op(d.szfail), cmp_op(d.sfunc), 0xff, 0xff, 0};
+            dss.back = d.two ? VkStencilOpState{stencil_op(d.csfail), stencil_op(d.cspass), stencil_op(d.cszfail), cmp_op(d.csfunc), 0xff, 0xff, 0}
+                             : dss.front;
         }
         VkPipelineColorBlendAttachmentState ba[4];
         for (int i = 0; i < 4; ++i)
         {
             VkPipelineColorBlendAttachmentState& a = ba[i];
             a = {};
-            a.colorWriteMask = rs[RS_COLORWRITEENABLE] & 15;
-            a.blendEnable = blend;
-            if (blend)
+            a.colorWriteMask = d.cw & 15;
+            a.blendEnable = d.blend;
+            if (d.blend)
             {
-                VkBlendFactor s_ = blend_factor(rs[RS_SRCBLEND]), d = blend_factor(rs[RS_DESTBLEND]);
-                if (rs[RS_SRCBLEND] == 12) d = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
-                if (rs[RS_SRCBLEND] == 13) d = VK_BLEND_FACTOR_SRC_ALPHA;
-                VkBlendFactor sa = s_, da = d;
-                VkBlendOp op = blend_op(rs[RS_BLENDOP]), opa = op;
-                if (rs[RS_SEPARATEALPHABLENDENABLE])
-                {
-                    sa = blend_factor(rs[RS_SRCBLENDALPHA]); da = blend_factor(rs[RS_DESTBLENDALPHA]); opa = blend_op(rs[RS_BLENDOPALPHA]);
-                }
+                VkBlendFactor s_ = blend_factor(d.sb), dd = blend_factor(d.db);
+                if (d.sb == 12) dd = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+                if (d.sb == 13) dd = VK_BLEND_FACTOR_SRC_ALPHA;
+                VkBlendFactor sa = s_, da = dd;
+                VkBlendOp op = blend_op(d.bo), opa = op;
+                if (d.sep) { sa = blend_factor(d.sba); da = blend_factor(d.dba); opa = blend_op(d.boa); }
                 // alpha factors cannot be colour ones
                 auto alpha_of = [](VkBlendFactor f) {
                     switch (f)
@@ -2901,12 +2972,12 @@ struct Vk
                     default: return f;
                     }
                 };
-                a.srcColorBlendFactor = s_; a.dstColorBlendFactor = d; a.colorBlendOp = op;
+                a.srcColorBlendFactor = s_; a.dstColorBlendFactor = dd; a.colorBlendOp = op;
                 a.srcAlphaBlendFactor = alpha_of(sa); a.dstAlphaBlendFactor = alpha_of(da); a.alphaBlendOp = opa;
             }
         }
         VkPipelineColorBlendStateCreateInfo cbs{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
-        cbs.attachmentCount = (uint32_t)pncolor;
+        cbs.attachmentCount = d.ncolor;
         cbs.pAttachments = ba;
         VkDynamicState dyn[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR, VK_DYNAMIC_STATE_DEPTH_BIAS,
                                 VK_DYNAMIC_STATE_BLEND_CONSTANTS, VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK,
@@ -2919,18 +2990,234 @@ struct Vk
         ci.pInputAssemblyState = &ia;
         ci.pViewportState = &vps;
         ci.pRasterizationState = &rz;
-        ci.pMultisampleState = &ms;
+        ci.pMultisampleState = &ms_;
         ci.pDepthStencilState = &dss;
         ci.pColorBlendState = &cbs;
         ci.pDynamicState = &ds_;
         ci.layout = playout;
-        ci.renderPass = prp_compat;
+        ci.renderPass = d.rp;
         uint64_t t0 = SDL_GetPerformanceCounter();
         VkPipeline p = VK_NULL_HANDLE;
-        if (!ok(vkCreateGraphicsPipelines(dev, pcache, 1, &ci, nullptr, &p), "vkCreateGraphicsPipelines")) return VK_NULL_HANDLE;
-        pipe_ms += (SDL_GetPerformanceCounter() - t0) * 1000.0 / SDL_GetPerformanceFrequency();
-        ++new_pipelines;
+        if (vkCreateGraphicsPipelines(dev, pcache, 1, &ci, nullptr, &p) != VK_SUCCESS) p = VK_NULL_HANDLE;
+        if (ms) *ms = (SDL_GetPerformanceCounter() - t0) * 1000.0 / SDL_GetPerformanceFrequency();
         return p;
+    }
+
+    // ---- pipeline list and worker (FNV_VK_PIPELIST / FNV_VK_PREWARM / FNV_VK_PIPE_ASYNC) ------------------------------
+    // Every pipeline a session creates is appended to <cache>/pipelines.txt as a text record (shaders by bytecode
+    // hash, attachment formats, the state of PipeDesc), so the list survives driver or cache changes and can be
+    // shipped. At start-up the listed pipelines are built on a low-priority worker while the menu and loading
+    // screens run and destroyed again: that fills the driver's pipeline cache, so a first use costs a cache hit
+    // (~0.3 ms on the H700) instead of a compile (~70 ms), and holds no memory for pipelines the area never uses
+    // (FNV_VK_PREWARM, default 2; 1 = keep them, ~0.16 MB each; 0 = off);
+    // FNV_VK_PIPELIST names more list files (comma-separated) to warm from (default: vkpipelines.txt in the game
+    // folder, if there is one). FNV_VK_PIPE_ASYNC=1: a draw that needs a
+    // pipeline nobody has built skips while the worker builds it (no stall; the object is missing for a few frames).
+    struct PipeJob { std::vector<uint64_t> key; PipeDesc d; bool warm = false; };
+    struct PipeRes { std::vector<uint64_t> key; VkPipeline p = VK_NULL_HANDLE; double ms = 0; bool warm = false; };
+    std::mutex pj_mx; std::condition_variable pj_cv;
+    std::deque<PipeJob> pj_jobs; std::deque<PipeRes> pj_results;
+    std::unordered_set<std::vector<uint64_t>, WordHash> pj_flight;   // keys queued or building (renderer thread only)
+    std::thread pj_thread;
+    bool pj_started = false;
+    const int prewarm = getenv("FNV_VK_PREWARM") ? atoi(getenv("FNV_VK_PREWARM")) : 2;
+    const bool pipe_async = getenv("FNV_VK_PIPE_ASYNC") && atoi(getenv("FNV_VK_PIPE_ASYNC"));
+    const bool pipe_record = !getenv("FNV_VK_PIPELIST_RECORD") || atoi(getenv("FNV_VK_PIPELIST_RECORD"));
+    struct WarmRec { std::string vs, ps, line; uint32_t fmt[5] = {}; PipeDesc d; uint64_t retry = 0; };
+    std::vector<WarmRec> warm;                 // records not yet built (renderer thread)
+    size_t warm_cur = 0;
+    std::unordered_set<std::string> rec_seen;  // records already in the local list
+    uint64_t warm_built = 0, warm_hit = 0, warm_dropped = 0, warm_total = 0, async_skips = 0, async_built = 0, pj_dups = 0;
+    double warm_ms = 0, async_ms = 0;
+    double warm_t0 = 0, warm_t1 = 0;           // seconds since start: first warm job, list finished
+
+    void pj_start()
+    {
+        if (pj_started) return;   // (detached: joinable() is false afterwards)
+        pj_started = true;
+        pj_thread = std::thread([this] {
+#ifdef __linux__
+            setpriority(PRIO_PROCESS, (id_t)syscall(SYS_gettid), 10);   // behind the game, renderer and culling threads
+#endif
+            for (;;)
+            {
+                PipeJob j;
+                {
+                    std::unique_lock<std::mutex> lk(pj_mx);
+                    pj_cv.wait(lk, [&] { return !pj_jobs.empty(); });
+                    j = std::move(pj_jobs.front()); pj_jobs.pop_front();
+                }
+                PipeRes r; r.key = std::move(j.key); r.warm = j.warm;
+                r.p = build_pipeline(j.d, &r.ms);
+                if (r.p && j.warm && prewarm == 2) { vkDestroyPipeline(dev, r.p, nullptr); r.p = VK_NULL_HANDLE; }
+                std::lock_guard<std::mutex> lk(pj_mx);
+                pj_results.push_back(std::move(r));
+            }
+        });
+        pj_thread.detach();
+    }
+    void pj_submit(const std::vector<uint64_t>& key, const PipeDesc& d, bool w)
+    {
+        pj_start();
+        pj_flight.insert(key);
+        std::lock_guard<std::mutex> lk(pj_mx);
+        pj_jobs.push_back(PipeJob{key, d, w});
+        pj_cv.notify_one();
+    }
+    // renderer thread, each frame: install finished pipelines
+    void pj_collect()
+    {
+        if (pj_flight.empty()) return;
+        std::deque<PipeRes> done;
+        {
+            std::lock_guard<std::mutex> lk(pj_mx);
+            done.swap(pj_results);
+        }
+        for (auto& r : done)
+        {
+            pj_flight.erase(r.key);
+            if (r.warm) { ++warm_built; warm_ms += r.ms; } else { ++async_built; async_ms += r.ms; }
+            ++new_pipelines;   // (also for prewarm 2's destroyed ones: the driver cache grew, save it)
+            if (!r.p) continue;
+            VkPipeline& slot = pipelines[r.key];
+            if (slot) { vkDestroyPipeline(dev, r.p, nullptr); ++pj_dups; }   // the draw path built it meanwhile
+            else slot = r.p;
+        }
+        if (warm_t0 && !warm_t1 && warm.empty() && pj_flight.empty())
+        {
+            warm_t1 = SDL_GetTicks() / 1000.0;
+            vlog("[vk] pipeline warm-up done at %.1f s: %llu built (%.0f ms on the worker), %llu already present, %llu dropped (shaders "
+                 "not loaded)\n", warm_t1, (unsigned long long)warm_built, warm_ms, (unsigned long long)warm_hit,
+                 (unsigned long long)warm_dropped);
+        }
+    }
+    // the text record of a pipeline (one line)
+    static std::string pipe_record_line(const std::string& vs, const std::string& ps, const uint32_t fmt[5], const PipeDesc& d)
+    {
+        char b[2048];
+        int n = snprintf(b, sizeof b, "P1 %s %s %u %u %u %u %u %u  %u %u %u %u %u %u %u %u %u %u  %u %u %u %u %u %u %u %u %u  %u %u %u %u %u %u %u %u %u  %u",
+                         vs.c_str(), ps.c_str(), d.ncolor, fmt[0], fmt[1], fmt[2], fmt[3], fmt[4],
+                         d.prim, d.cull, d.ztest, d.zwrite, d.st_on, d.bias_on, d.blend, d.afunc, d.bgra, d.drop,
+                         d.zfunc, d.cw, d.sb, d.db, d.bo, d.sep, d.sba, d.dba, d.boa,
+                         d.sfunc, d.sfail, d.szfail, d.spass, d.two, d.csfunc, d.csfail, d.cszfail, d.cspass, d.na);
+        for (uint32_t i = 0; i < d.na && n < (int)sizeof b - 64; ++i)
+            n += snprintf(b + n, sizeof b - n, " %u %u %u %u", d.va[i].location, d.va[i].binding, (uint32_t)d.va[i].format, d.va[i].offset);
+        n += snprintf(b + n, sizeof b - n, "  %u", d.nb);
+        for (uint32_t i = 0; i < d.nb && n < (int)sizeof b - 64; ++i)
+            n += snprintf(b + n, sizeof b - n, " %u %u %u", d.vb[i].binding, (uint32_t)d.vb[i].inputRate, d.vb[i].stride);
+        return std::string(b, n);
+    }
+    static bool parse_record(const std::string& line, WarmRec& w)
+    {
+        char vs[64], ps[64];
+        PipeDesc& d = w.d;
+        int used = 0;
+        if (sscanf(line.c_str(), "P1 %63s %63s %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u%n",
+                   vs, ps, &d.ncolor, &w.fmt[0], &w.fmt[1], &w.fmt[2], &w.fmt[3], &w.fmt[4],
+                   &d.prim, &d.cull, &d.ztest, &d.zwrite, &d.st_on, &d.bias_on, &d.blend, &d.afunc, &d.bgra, &d.drop,
+                   &d.zfunc, &d.cw, &d.sb, &d.db, &d.bo, &d.sep, &d.sba, &d.dba, &d.boa,
+                   &d.sfunc, &d.sfail, &d.szfail, &d.spass, &d.two, &d.csfunc, &d.csfail, &d.cszfail, &d.cspass, &d.na, &used) != 37)
+            return false;
+        if (d.na > 16 || d.ncolor > 4) return false;
+        const char* p = line.c_str() + used;
+        for (uint32_t i = 0; i < d.na; ++i)
+        {
+            unsigned a, b_, c, e; int k = 0;
+            if (sscanf(p, "%u %u %u %u%n", &a, &b_, &c, &e, &k) != 4) return false;
+            d.va[i] = {a, b_, (VkFormat)c, e}; p += k;
+        }
+        int k = 0;
+        if (sscanf(p, "%u%n", &d.nb, &k) != 1 || d.nb > 16) return false;
+        p += k;
+        for (uint32_t i = 0; i < d.nb; ++i)
+        {
+            unsigned a, b_, c; k = 0;
+            if (sscanf(p, "%u %u %u%n", &a, &b_, &c, &k) != 3) return false;
+            d.vb[i] = {a, c, (VkVertexInputRate)b_}; p += k;
+        }
+        w.vs = vs; w.ps = ps; w.line = line;
+        return true;
+    }
+    void load_pipe_lists()
+    {
+        auto read = [&](const std::string& path, bool local) {
+            FILE* f = fopen(path.c_str(), "r");
+            if (!f) return 0;
+            int n = 0;
+            char buf[2048];
+            while (fgets(buf, sizeof buf, f))
+            {
+                std::string line(buf);
+                while (!line.empty() && (line.back() == '\n' || line.back() == '\r')) line.pop_back();
+                if (line.compare(0, 3, "P1 ")) continue;
+                bool fresh = rec_seen.insert(line).second;
+                if (!fresh && !local) continue;            // a shipped record the local list already has
+                if (prewarm)
+                {
+                    WarmRec w;
+                    if (parse_record(line, w)) { warm.push_back(std::move(w)); ++n; }
+                }
+            }
+            fclose(f);
+            return n;
+        };
+        int local = read(cache_dir + "/pipelines.txt", true), extra = 0;
+        // a list shipped next to the game (vkpipelines.txt), unless FNV_VK_PIPELIST names others
+        const char* e = getenv("FNV_VK_PIPELIST");
+        if (!e) { struct stat st; if (stat("vkpipelines.txt", &st) == 0) e = "vkpipelines.txt"; }
+        if (e)
+        {
+            std::string all = e;
+            for (size_t a = 0; a <= all.size();)
+            {
+                size_t b = all.find(',', a);
+                if (b == std::string::npos) b = all.size();
+                if (b > a) extra += read(all.substr(a, b - a), false);
+                a = b + 1;
+            }
+        }
+        warm_total = warm.size();
+        vlog("[vk] pipeline list: %zu records (%d local, %d from FNV_VK_PIPELIST) to warm, mode %d\n", warm.size(), local, extra, prewarm);
+    }
+    void record_pipeline(const Shader* vsh, const Shader* psh, const PipeDesc& d)
+    {
+        if (!pipe_record || vsh->sha.empty() || psh->sha.empty()) return;
+        uint32_t fmt[5];
+        for (int i = 0; i < 5; ++i) fmt[i] = patt[i] ? (uint32_t)patt[i]->format : 0;
+        std::string line = pipe_record_line(vsh->sha, psh->sha, fmt, d);
+        if (!rec_seen.insert(line).second) return;
+        if (FILE* f = fopen((cache_dir + "/pipelines.txt").c_str(), "a")) { fputs(line.c_str(), f); fputc('\n', f); fclose(f); }
+    }
+    // renderer thread, each frame: queue a few listed pipelines whose shaders exist (the game creates its shaders at
+    // start-up, so most records resolve during the main menu)
+    void warm_step()
+    {
+        if (warm.empty()) return;
+        int looked = 0, queued = 0;
+        std::vector<uint64_t> key;
+        while (!warm.empty() && looked < 64 && queued < 8 && pj_flight.size() < 32)
+        {
+            if (warm_cur >= warm.size()) warm_cur = 0;
+            WarmRec& w = warm[warm_cur];
+            ++looked;
+            if (w.retry > serial) { ++warm_cur; continue; }
+            auto v = by_sha.find(w.vs), p = by_sha.find(w.ps);
+            Program* pr = nullptr;
+            if (v != by_sha.end() && p != by_sha.end()) pr = program_sh(v->second.get(), p->second.get());
+            if (!pr)
+            {
+                // shaders not created yet, or modules still compiling: retry later; give up after ~10 minutes of frames
+                if (serial > 36000) { ++warm_dropped; w = std::move(warm.back()); warm.pop_back(); continue; }
+                w.retry = serial + 60; ++warm_cur; continue;
+            }
+            PipeDesc d = w.d;
+            d.vs = pr->vs; d.fs = pr->fs;
+            d.rp = render_pass_fmt(w.fmt, (int)d.ncolor, 0);
+            pipe_key(key, pr, d);
+            if (pipelines.count(key) || pj_flight.count(key)) ++warm_hit;
+            else { if (!warm_t0) warm_t0 = SDL_GetTicks() / 1000.0; pj_submit(key, d, true); ++queued; }
+            w = std::move(warm.back()); warm.pop_back();
+        }
     }
     void save_pipeline_cache()
     {
@@ -3358,6 +3645,11 @@ void Vk::present()
              (unsigned long long)serial, (unsigned long long)draws, (unsigned long long)drawn, (unsigned long long)skip_ff,
              (unsigned long long)skip_prog, (unsigned long long)skip_other, (unsigned long long)pass_begins,
              (unsigned long long)pass_breaks, pipelines.size(), pipe_ms, (unsigned long long)clears, (unsigned long long)clears_partial);
+        if (warm_total || async_built || async_skips)
+            vlog("[vk] pipeline worker: warm %llu/%llu built (%.0f ms), %llu present, %zu pending; async %llu built (%.0f ms), %llu draws "
+                 "skipped; %llu duplicates\n", (unsigned long long)warm_built, (unsigned long long)warm_total, warm_ms,
+                 (unsigned long long)warm_hit, warm.size(), (unsigned long long)async_built, async_ms,
+                 (unsigned long long)async_skips, (unsigned long long)pj_dups);
         vlog("[vk] %zu textures in %.1f MB (%zu blocks, %.1f MB committed), %zu buffers in %.1f MB (%zu blocks, %.1f MB committed); uploads %llu (%.1f MB, %llu in-frame), buffer renames %llu; "
              "pack %llu hits, %llu encoded (%.0f ms), textures from mip chains %llu (%.1f MB); shaders %llu compiled (%.0f ms), %llu from cache, %llu failed; programs %llu, "
              "%llu unusable\n",
@@ -3603,6 +3895,7 @@ Vk* vk_create(SDL_Window* win, int window_w, int window_h)
         VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1024};
         VkDescriptorPoolCreateInfo pci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0, 256, 1, &ps};
         vkCreateDescriptorPool(v->dev, &pci, nullptr, &v->ubo_pool);
+        v->load_pipe_lists();
         // pipeline cache from the last run
         std::vector<uint8_t> data;
         if (FILE* f = fopen((v->cache_dir + "/pipelines.bin").c_str(), "rb"))

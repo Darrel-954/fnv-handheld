@@ -14,6 +14,7 @@
 #include "gfx_d3dbc.h"
 
 // `src`: info.glsl, or d3dbc_link_vs(vs, ps) for a vertex shader; `ps_ins`: the pixel shader's info.ins
+// `mediump`: pixel shader: mediump default precision; vertex shader: the outputs the pixel shader reads are mediump
 // `drop`: pixel shader gets the blended-fragment drop (gfx_d3dbc.h blend_drop_mode) as specialization constant 2.
 std::string vk_glsl(const D3dShaderInfo& info, const std::string& src, const std::vector<std::string>& ps_ins, bool mediump,
                     bool drop = false);

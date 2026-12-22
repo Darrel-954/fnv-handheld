@@ -259,11 +259,23 @@ Done:
    (`FNV_SMALL_DIST`, default 3500), Strip Draw Distance option, async Vulkan shader compilation, the
    NavMeshObstacleManager shape-AABB cache (`FNV_OBS_AABB_CACHE=1` in play.sh; entries dropped when Havok frees the
    shape, fingerprint-checked; +8% CPU-side where the obstacle manager is busy), working occlusion queries (sun glare),
-   half-precision shaders except the squaring ones (+3.5% on the H700 Strip).
+   half-precision shaders except the squaring ones (+3.5% on the H700 Strip), Vulkan pipeline list + warm-up (below).
 9. Public build: Steam and GOG exes (GOG is copied directly, no Steamless), bundled glibc runtime for distros
    without a new enough system glibc, `update.sh`/`update.bat` for updating a clone or zip install (choices saved in
    `.fnv-update.conf`), `build.bat`/`update.bat` pick an Ubuntu/Debian WSL distribution by name
    (`setup/wsl_distro.bat`, `FNV_WSL_DISTRO` overrides).
+
+**Vulkan pipeline list and warm-up** (after FNV-nx's shipped pipeline list; `gfx_vk.cpp`): every pipeline a session
+creates is appended to `<cache>/pipelines.txt` (`vkshaders/` by default) as a text record naming the shaders by the
+game's own bytecode hash plus the render state, so records stay valid when our shader translation changes. At start a
+low-priority worker builds the listed pipelines during the menu and loading screens and destroys them again, which
+fills the driver's pipeline cache: a first use then costs ~0.3 ms instead of a ~70 ms compile, and nothing is kept in
+memory (`FNV_VK_PREWARM`: 2 default, 1 keeps them, ~0.16 MB each, 0 off). `vkpipelines.txt` next to the game (or
+`FNV_VK_PIPELIST=a,b`) adds lists recorded elsewhere. `FNV_VK_PIPE_ASYNC=1` builds an unlisted pipeline on the worker
+and skips its draws meanwhile (no stall, the object is missing for a few frames). H700: combat save without a
+pipeline cache, 75 pipelines 5.4 s on the renderer -> 21 ms with the list (warm-up done at 13 s, in the menu); porch
+after a shader change (old cache), 114 pipelines 4.8 s -> 55 ms. `FNV_VK_VARY_MEDIUMP=1` (16-bit vertex outputs for
+half-precision pixel shaders) measured no difference on the Strip and stays off.
 
 Where the main thread's time goes (device, porch): ~31% render submission
 (`BSShaderAccumulator_FinishAccumulating*` -> `RenderBatches` / `UpdateVisibility` -> `DrawGeometryPass`), 13.2%
@@ -288,6 +300,12 @@ renderer-thread-bound (~45 us per draw in the driver).
   backend is ~25% of it (the Mali blob ~63%). Profile it (`perf` on the renderer thread) and trim per-draw work:
   pipeline-key lookups, descriptor and constant uploads. Game-thread submission is flat (no lifted function above
   ~5%): single native rewrites give ~1% each.
+- **Fewer Vulkan pipelines** with extended dynamic state (Vulkan 1.3, supported by the H700's Mali driver): cull
+  mode, depth test/write/compare and stencil set per draw instead of baked in, so fewer pipelines to compile. A
+  **shipped pipeline list** (`vkpipelines.txt`, recorded on a tour) would remove the first-session compile stalls
+  for new installs; it names game shader hashes, so whether to ship it is undecided.
+- **Compressed sound buffers** (the Xbox 360 keeps its sounds as XMA in memory): the game's DirectSound buffers are
+  PCM, 11-26 MB resident; storing them compressed (e.g. 4:1 ADPCM) and decoding in the mixer would free ~8-20 MB.
 - **PGO profile refresh** from real graphics play (exteriors, interiors, combat, menus); the current profile is
   headless-porch biased.
 - **Dynamic resolution**: scale the 3D view between e.g. 360p and 480x360 by GPU time (HUD stays native). Best
@@ -316,6 +334,12 @@ renderer-thread-bound (~45 us per draw in the driver).
   the blended-fragment drop (`FNV_BLEND_DROP`, unmeasured). Not applicable: generated distant LOD, physics
   interpolation, FSR/DLSS (no Mali G31 support), drawing terrain layers only where they paint (the original game
   draws each land quadrant in one pass with all its layers, `BSSM_LAND1O`..`LAND7O`).
+
+- [CypherNoodle/FNV-nx](https://github.com/CypherNoodle/FNV-nx): a recompilation of the Xbox 360 build (PowerPC) for
+  the Switch (GPL-3.0: ideas only, no code). Borrowed: the pipeline list warm-up. Confirmed by our own data: render
+  transitions already never break passes here (`0 broken for texture layouts`); their finding that about half the
+  game-code samples wait on memory applies even more to our in-order Cortex-A53/A35 cores (prefer changes that cut
+  loads and cache misses over instruction count).
 
 ## Rules
 
