@@ -1192,7 +1192,7 @@ struct Vk
         for (VkDescriptorPool p : f.dpools) vkResetDescriptorPool(dev, p, 0);
         f.dpool = 0;
         tex_sets.clear();
-        cur_pipe = VK_NULL_HANDLE; cur_set0 = cur_set1 = VK_NULL_HANDLE;
+        cur_pipe = VK_NULL_HANDLE; cur_set0 = cur_set1 = VK_NULL_HANDLE; dyn_reset();
         for (auto& o : cur_offs) o = ~0u;
         cur_vp[0] = -1; cur_sc[0] = -1; cur_aref = -1; cur_bias[0] = ~0u; cur_bf = ~0u; cur_fcs[0] = -1;
         for (auto& x : cur_st) x = ~0u;
@@ -2721,16 +2721,18 @@ struct Vk
             pipe = pit != pipelines.end() ? pit->second : VK_NULL_HANDLE;
             if (!pipe)
             {
-                record_pipeline(vsh, psh, d);
+                record_pipeline(vsh, psh, d);   // the full state: lists stay valid with dynamic state on or off
+                PipeDesc dn = d;
+                eds_norm(dn);
                 if (pipe_async || pj_flight.count(k))
                 {
                     // the worker builds it (or is already building it for the warm-up): skip this draw meanwhile
-                    if (!pj_flight.count(k)) pj_submit(k, d, false);
+                    if (!pj_flight.count(k)) pj_submit(k, dn, false);
                     ++async_skips; ++skip_other;
                     return;
                 }
                 double ms = 0;
-                pipe = build_pipeline(d, &ms);
+                pipe = build_pipeline(dn, &ms);
                 if (!pipe) { warn("vkCreateGraphicsPipelines failed"); ++skip_other; return; }
                 pipe_ms += ms;
                 ++new_pipelines;
@@ -2739,6 +2741,32 @@ struct Vk
             last_key = k; last_pipe = pipe;
         }
         if (pipe != cur_pipe) { vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe); cur_pipe = pipe; }
+        if (eds)
+        {
+            const uint32_t cm = cull == 3 ? VK_CULL_MODE_BACK_BIT : cull == 2 ? VK_CULL_MODE_FRONT_BIT : VK_CULL_MODE_NONE;
+            if (cm != cur_dyn[0]) { p_cull(cb, cm); cur_dyn[0] = cm; }
+            const uint32_t tp = topology(prim);
+            if (tp != cur_dyn[1]) { p_topo(cb, (VkPrimitiveTopology)tp); cur_dyn[1] = tp; }
+            if (ztest != cur_dyn[2]) { p_zt(cb, ztest); cur_dyn[2] = ztest; }
+            if (zwrite != cur_dyn[3]) { p_zw(cb, zwrite); cur_dyn[3] = zwrite; }
+            const uint32_t zop = ztest ? cmp_op(rs[RS_ZFUNC]) : VK_COMPARE_OP_ALWAYS;
+            if (zop != cur_dyn[4]) { p_zop(cb, (VkCompareOp)zop); cur_dyn[4] = zop; }
+            if (st_on != cur_dyn[5]) { p_st(cb, st_on); cur_dyn[5] = st_on; }
+            if (st_on)
+            {
+                const bool two = rs[RS_TWOSIDEDSTENCILMODE] != 0;
+                uint32_t o[8] = {stencil_op(rs[RS_STENCILFAIL]), stencil_op(rs[RS_STENCILPASS]), stencil_op(rs[RS_STENCILZFAIL]),
+                                 cmp_op(rs[RS_STENCILFUNC]), 0, 0, 0, 0};
+                if (two) { o[4] = stencil_op(rs[RS_CCW_STENCILFAIL]); o[5] = stencil_op(rs[RS_CCW_STENCILPASS]);
+                           o[6] = stencil_op(rs[RS_CCW_STENCILZFAIL]); o[7] = cmp_op(rs[RS_CCW_STENCILFUNC]); }
+                else memcpy(o + 4, o, 16);
+                if (memcmp(o, cur_sops, 16))
+                { p_sop(cb, VK_STENCIL_FACE_FRONT_BIT, (VkStencilOp)o[0], (VkStencilOp)o[1], (VkStencilOp)o[2], (VkCompareOp)o[3]); memcpy(cur_sops, o, 16); }
+                if (memcmp(o + 4, cur_sops + 4, 16))
+                { p_sop(cb, VK_STENCIL_FACE_BACK_BIT, (VkStencilOp)o[4], (VkStencilOp)o[5], (VkStencilOp)o[6], (VkCompareOp)o[7]); memcpy(cur_sops + 4, o + 4, 16); }
+            }
+            if (eds2 && bias_on != cur_dyn[6]) { p_bias(cb, bias_on); cur_dyn[6] = bias_on; }
+        }
 
         // dynamic state
         float vp[6] = {(float)viewport[0], (float)viewport[1], (float)std::max(viewport[2], 1), (float)std::max(viewport[3], 1), zmin, zmax};
@@ -2898,10 +2926,47 @@ struct Vk
         d.csfunc = rs[RS_CCW_STENCILFUNC]; d.csfail = rs[RS_CCW_STENCILFAIL]; d.cszfail = rs[RS_CCW_STENCILZFAIL]; d.cspass = rs[RS_CCW_STENCILPASS];
     }
     // the pipelines map key (the program and compatible render pass by pointer, the state by value)
-    static void pipe_key(std::vector<uint64_t>& k, const Program* pr, const PipeDesc& d)
+    // FNV_VK_EDS=1 (off by default): cull, depth test/write/compare, stencil test/ops, depth-bias enable and the
+    // topology within its class are dynamic state, set per draw. H700 Strip: 156 -> 118 pipelines, but the Mali
+    // compiler takes longer per pipeline (cold total 10.1 s vs 9.9 s), fps equal (15.06/15.01 vs 14.96/15.09): no gain
+    // while the warm-up already moves the compiles to the menu.
+    bool eds = false, eds2 = false;
+    PFN_vkCmdSetCullModeEXT p_cull = nullptr;
+    PFN_vkCmdSetPrimitiveTopologyEXT p_topo = nullptr;
+    PFN_vkCmdSetDepthTestEnableEXT p_zt = nullptr;
+    PFN_vkCmdSetDepthWriteEnableEXT p_zw = nullptr;
+    PFN_vkCmdSetDepthCompareOpEXT p_zop = nullptr;
+    PFN_vkCmdSetStencilTestEnableEXT p_st = nullptr;
+    PFN_vkCmdSetStencilOpEXT p_sop = nullptr;
+    PFN_vkCmdSetDepthBiasEnableEXT p_bias = nullptr;
+    uint32_t cur_dyn[8];                       // cull, topology, ztest, zwrite, zop, stencil on, bias on, (spare)
+    uint32_t cur_sops[8];                      // front fail/pass/zfail/func, back the same
+    void dyn_reset() { memset(cur_dyn, 0xff, sizeof cur_dyn); memset(cur_sops, 0xff, sizeof cur_sops); }
+    static uint32_t prim_class(uint32_t p) { return p >= 4 ? 4 : p; }   // triangles (list/strip/fan), lines, points
+    // the static part of a description under dynamic state (what the pipeline is built from and keyed by)
+    void eds_norm(PipeDesc& d) const
+    {
+        if (!eds) return;
+        d.prim = prim_class(d.prim);
+        d.cull = 0; d.ztest = 0; d.zwrite = 0; d.zfunc = 0; d.st_on = 0;
+        d.sfunc = d.sfail = d.szfail = d.spass = d.two = d.csfunc = d.csfail = d.cszfail = d.cspass = 0;
+        if (eds2) d.bias_on = 0;
+    }
+    void pipe_key(std::vector<uint64_t>& k, const Program* pr, const PipeDesc& d) const
     {
         k.clear();
         k.push_back((uint64_t)pr); k.push_back((uint64_t)d.rp);
+        if (eds)
+        {
+            k.push_back(prim_class(d.prim) | (eds2 ? 0u : d.bias_on << 15) | (uint64_t)(d.cw & 15) << 16 | (uint64_t)d.afunc << 20 |
+                        (uint64_t)d.bgra << 32 | (uint64_t)d.drop << 48 | 1ull << 60);
+            if (d.blend)
+                k.push_back(1 | d.sb << 1 | d.db << 6 | d.bo << 11 |
+                            (d.sep ? (uint64_t)(d.sba | d.dba << 5 | d.boa << 10 | 1u << 15) << 16 : 0));
+            for (uint32_t i = 0; i < d.na; ++i) k.push_back(d.va[i].location | d.va[i].binding << 5 | (uint64_t)d.va[i].format << 10 | (uint64_t)d.va[i].offset << 32);
+            for (uint32_t i = 0; i < d.nb; ++i) k.push_back(d.vb[i].binding | d.vb[i].inputRate << 5 | (uint64_t)d.vb[i].stride << 8 | 1ull << 63);
+            return;
+        }
         k.push_back(d.prim | d.cull << 4 | d.ztest << 8 | d.zwrite << 9 | (d.ztest ? d.zfunc : 0) << 10 | d.st_on << 14 | d.bias_on << 15 |
                     (uint64_t)(d.cw & 15) << 16 | (uint64_t)d.afunc << 20 | (uint64_t)d.bgra << 32 | (uint64_t)d.drop << 48);
         if (d.blend)
@@ -2979,10 +3044,19 @@ struct Vk
         VkPipelineColorBlendStateCreateInfo cbs{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
         cbs.attachmentCount = d.ncolor;
         cbs.pAttachments = ba;
-        VkDynamicState dyn[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR, VK_DYNAMIC_STATE_DEPTH_BIAS,
-                                VK_DYNAMIC_STATE_BLEND_CONSTANTS, VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK,
-                                VK_DYNAMIC_STATE_STENCIL_WRITE_MASK, VK_DYNAMIC_STATE_STENCIL_REFERENCE};
-        VkPipelineDynamicStateCreateInfo ds_{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO, nullptr, 0, 7, dyn};
+        VkDynamicState dyn[16] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR, VK_DYNAMIC_STATE_DEPTH_BIAS,
+                                  VK_DYNAMIC_STATE_BLEND_CONSTANTS, VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK,
+                                  VK_DYNAMIC_STATE_STENCIL_WRITE_MASK, VK_DYNAMIC_STATE_STENCIL_REFERENCE};
+        uint32_t ndyn = 7;
+        if (eds)
+        {
+            for (VkDynamicState x : {VK_DYNAMIC_STATE_CULL_MODE_EXT, VK_DYNAMIC_STATE_PRIMITIVE_TOPOLOGY_EXT, VK_DYNAMIC_STATE_DEPTH_TEST_ENABLE_EXT,
+                                     VK_DYNAMIC_STATE_DEPTH_WRITE_ENABLE_EXT, VK_DYNAMIC_STATE_DEPTH_COMPARE_OP_EXT,
+                                     VK_DYNAMIC_STATE_STENCIL_TEST_ENABLE_EXT, VK_DYNAMIC_STATE_STENCIL_OP_EXT})
+                dyn[ndyn++] = x;
+            if (eds2) dyn[ndyn++] = VK_DYNAMIC_STATE_DEPTH_BIAS_ENABLE_EXT;
+        }
+        VkPipelineDynamicStateCreateInfo ds_{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO, nullptr, 0, ndyn, dyn};
         VkGraphicsPipelineCreateInfo ci{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
         ci.stageCount = 2;
         ci.pStages = stages;
@@ -3214,6 +3288,7 @@ struct Vk
             d.vs = pr->vs; d.fs = pr->fs;
             d.rp = render_pass_fmt(w.fmt, (int)d.ncolor, 0);
             pipe_key(key, pr, d);
+            eds_norm(d);
             if (pipelines.count(key) || pj_flight.count(key)) ++warm_hit;
             else { if (!warm_t0) warm_t0 = SDL_GetTicks() / 1000.0; pj_submit(key, d, true); ++queued; }
             w = std::move(warm.back()); warm.pop_back();
@@ -3419,7 +3494,7 @@ struct Vk
         vkCmdEndRenderPass(cb);
         tstamp(cb, "FXAA upscale");
         // the game's draws rebind everything after this (as at the start of a frame)
-        cur_pipe = VK_NULL_HANDLE; cur_set0 = cur_set1 = VK_NULL_HANDLE;
+        cur_pipe = VK_NULL_HANDLE; cur_set0 = cur_set1 = VK_NULL_HANDLE; dyn_reset();
         for (auto& o : cur_offs) o = ~0u;
         cur_vp[0] = -1; cur_sc[0] = -1; cur_aref = -1; cur_bias[0] = ~0u; cur_bf = ~0u; cur_fcs[0] = -1;
         for (auto& x : cur_st) x = ~0u;
@@ -3788,14 +3863,76 @@ Vk* vk_create(SDL_Window* win, int window_w, int window_h)
     if (v->family == nq) { vlog("[vk] no graphics queue that can present\n"); return nullptr; }
     float prio = 1;
     VkDeviceQueueCreateInfo qci{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, nullptr, 0, v->family, 1, &prio};
-    const char* dext[] = {VK_KHR_SWAPCHAIN_EXTENSION_NAME};
+    const char* dext[3] = {VK_KHR_SWAPCHAIN_EXTENSION_NAME};
+    uint32_t ndext = 1;
+    // extended dynamic state (1 and, for the depth-bias enable, 2) where the driver has both extension and feature
+    VkPhysicalDeviceExtendedDynamicStateFeaturesEXT f_eds{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_FEATURES_EXT};
+    VkPhysicalDeviceExtendedDynamicState2FeaturesEXT f_eds2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_2_FEATURES_EXT};
+    void* dnext = nullptr;
+    if (getenv("FNV_VK_EDS") && atoi(getenv("FNV_VK_EDS")))
+    {
+        auto enum_ext = (PFN_vkEnumerateDeviceExtensionProperties)gipa(v->inst, "vkEnumerateDeviceExtensionProperties");
+        auto feat2 = (PFN_vkGetPhysicalDeviceFeatures2)gipa(v->inst, "vkGetPhysicalDeviceFeatures2");
+        bool has1 = false, has2 = false;
+        if (enum_ext)
+        {
+            uint32_t n = 0;
+            enum_ext(v->pd, nullptr, &n, nullptr);
+            std::vector<VkExtensionProperties> e(n);
+            enum_ext(v->pd, nullptr, &n, e.data());
+            for (auto& x : e)
+            {
+                has1 |= !strcmp(x.extensionName, VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME);
+                has2 |= !strcmp(x.extensionName, VK_EXT_EXTENDED_DYNAMIC_STATE_2_EXTENSION_NAME);
+            }
+        }
+        if (has1 && feat2)
+        {
+            f_eds.pNext = has2 ? &f_eds2 : nullptr;
+            VkPhysicalDeviceFeatures2 f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &f_eds};
+            feat2(v->pd, &f2);
+            if (f_eds.extendedDynamicState)
+            {
+                v->eds = true;
+                dext[ndext++] = VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME;
+                f_eds.pNext = nullptr;
+                dnext = &f_eds;
+                if (has2 && f_eds2.extendedDynamicState2)
+                {
+                    v->eds2 = true;
+                    dext[ndext++] = VK_EXT_EXTENDED_DYNAMIC_STATE_2_EXTENSION_NAME;
+                    f_eds2.extendedDynamicState2LogicOp = VK_FALSE; f_eds2.extendedDynamicState2PatchControlPoints = VK_FALSE;
+                    f_eds2.pNext = nullptr;
+                    f_eds.pNext = &f_eds2;
+                }
+            }
+        }
+    }
     VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
+    dci.pNext = dnext;
     dci.queueCreateInfoCount = 1;
     dci.pQueueCreateInfos = &qci;
-    dci.enabledExtensionCount = 1;
+    dci.enabledExtensionCount = ndext;
     dci.ppEnabledExtensionNames = dext;
     dci.pEnabledFeatures = &want;
     if (!ok(vkCreateDevice(v->pd, &dci, nullptr, &v->dev), "vkCreateDevice")) return nullptr;
+    if (v->eds)
+    {
+        auto gdpa = (PFN_vkGetDeviceProcAddr)gipa(v->inst, "vkGetDeviceProcAddr");
+        auto get = [&](const char* n) { return gdpa ? gdpa(v->dev, n) : nullptr; };
+        v->p_cull = (PFN_vkCmdSetCullModeEXT)get("vkCmdSetCullModeEXT");
+        v->p_topo = (PFN_vkCmdSetPrimitiveTopologyEXT)get("vkCmdSetPrimitiveTopologyEXT");
+        v->p_zt = (PFN_vkCmdSetDepthTestEnableEXT)get("vkCmdSetDepthTestEnableEXT");
+        v->p_zw = (PFN_vkCmdSetDepthWriteEnableEXT)get("vkCmdSetDepthWriteEnableEXT");
+        v->p_zop = (PFN_vkCmdSetDepthCompareOpEXT)get("vkCmdSetDepthCompareOpEXT");
+        v->p_st = (PFN_vkCmdSetStencilTestEnableEXT)get("vkCmdSetStencilTestEnableEXT");
+        v->p_sop = (PFN_vkCmdSetStencilOpEXT)get("vkCmdSetStencilOpEXT");
+        if (v->eds2) v->p_bias = (PFN_vkCmdSetDepthBiasEnableEXT)get("vkCmdSetDepthBiasEnableEXT");
+        if (!v->p_cull || !v->p_topo || !v->p_zt || !v->p_zw || !v->p_zop || !v->p_st || !v->p_sop) v->eds = v->eds2 = false;
+        if (v->eds2 && !v->p_bias) v->eds2 = false;
+    }
+    v->dyn_reset();
+    vlog("[vk] extended dynamic state: %s\n", v->eds ? (v->eds2 ? "on (with depth-bias enable)" : "on") : "off");
     vkGetDeviceQueue(v->dev, v->family, 0, &v->queue);
     {
         VkQueryPoolCreateInfo qp{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, nullptr, 0, VK_QUERY_TYPE_OCCLUSION, 64};

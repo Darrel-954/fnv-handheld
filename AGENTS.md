@@ -300,8 +300,9 @@ renderer-thread-bound (~45 us per draw in the driver).
   backend is ~25% of it (the Mali blob ~63%). Profile it (`perf` on the renderer thread) and trim per-draw work:
   pipeline-key lookups, descriptor and constant uploads. Game-thread submission is flat (no lifted function above
   ~5%): single native rewrites give ~1% each.
-- **Fewer Vulkan pipelines** with extended dynamic state (Vulkan 1.3, supported by the H700's Mali driver): cull
-  mode, depth test/write/compare and stencil set per draw instead of baked in, so fewer pipelines to compile. A
+- **Extended dynamic state tried** (`FNV_VK_EDS=1`, off): cull, depth, stencil, depth-bias enable and topology class
+  set per draw. H700 Strip: 156 -> 118 pipelines, but Mali compiles each one slower (cold total 10.1 vs 9.9 s) and
+  fps is equal, so no gain while the warm-up already moves compiles to the menu. A
   **shipped pipeline list** (`vkpipelines.txt`, recorded on a tour) would remove the first-session compile stalls
   for new installs; it names game shader hashes, so whether to ship it is undecided.
 - **Compressed sound buffers** (the Xbox 360 keeps its sounds as XMA in memory): the game's DirectSound buffers are
