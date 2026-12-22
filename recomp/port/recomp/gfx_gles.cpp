@@ -190,7 +190,7 @@ struct Buf
     uint32_t vlo = ~0u, vhi = 0;    // suballocated: bytes written so far (a rewrite moves it to its own buffer)
 };
 struct Elem { uint32_t stream, offset, type, usage, index; };
-struct Shader { uint32_t id, stage; D3dShaderInfo info; bool ok = false; uint32_t highp_logged = 0; };
+struct Shader { uint32_t id, stage; D3dShaderInfo info; bool ok = false; uint32_t highp_logged = 0; std::string sha; };
 static double gfx_now_ms()
 {
     struct timespec ts;
@@ -1196,7 +1196,7 @@ struct Gles
         auto found = by_sha.find(sha);
         if (found != by_sha.end()) { shaders[id] = found->second; return; }
         auto s = std::make_shared<Shader>();
-        s->id = id; s->stage = stage;
+        s->id = id; s->stage = stage; s->sha = sha;
         if (n + 32 > bytes) n = bytes > 32 ? bytes - 32 : 0;
         s->ok = d3dbc_translate(w + 8, n / 4, s->info);
         // FNV_WATER_OPAQUE (default on): the water surface hides what is under it (with refractions off, the low
@@ -1416,6 +1416,114 @@ struct Gles
         if (cache_on) mkdir(cache_dir.c_str(), 0755);
         gl_version = std::string((const char*)glGetString(GL_RENDERER)) + (const char*)glGetString(GL_VERSION);
     }
+    struct Job { uint64_t serial; std::string vsrc, fsrc; GLuint prog; };   // async shader thread work (serial 0: warm-up)
+    std::string cache_path(const std::string& vsrc, const std::string& fsrc)
+    {
+        cache_setup();
+        uint64_t h = fnv1a(fsrc, fnv1a(vsrc + '\1', fnv1a(gl_version + '\1')));
+        char name[64];
+        snprintf(name, sizeof name, "/%016llx.bin", (unsigned long long)h);
+        return cache_dir + name;
+    }
+    // ---- program list and warm-up (FNV_SHADER_PREWARM, default on; like the Vulkan pipeline list) ----------------------
+    // Every program a session links is appended to <cache>/programs.txt as "G1 <vs sha> <ps sha> <flags>" (the game's
+    // D3D bytecode hashes; flags: alpha test 1, occlusion count 2, blend drop << 2). At start-up the listed programs
+    // whose binaries are not cached (a new install, a driver change, a change to the shader translation) are linked on
+    // the async shader context, behind the draws' own programs, and deleted again: the binary cache keeps them, so a
+    // first use loads in milliseconds instead of compiling while its draws are skipped.
+    struct WarmRec { std::string vs, ps; uint32_t flags = 0; uint64_t retry = 0; };
+    std::vector<WarmRec> gwarm;
+    size_t gwarm_cur = 0;
+    std::unordered_set<std::string> grec_seen;
+    bool glist_loaded = false;
+    std::deque<Job> warm_jobs;                 // under job_mx; taken only when `jobs` is empty
+    int warm_active = 0;                       // under job_mx: queued or linking
+    uint64_t gwarm_queued = 0, gwarm_cached = 0, gwarm_dropped = 0, gwarm_total = 0, gwarm_frames = 0;
+    bool gwarm_logged = false;
+    const bool gprewarm = !getenv("FNV_SHADER_PREWARM") || atoi(getenv("FNV_SHADER_PREWARM"));
+    void load_program_list()
+    {
+        glist_loaded = true;
+        cache_setup();
+        if (!cache_on) return;
+        FILE* f = fopen((cache_dir + "/programs.txt").c_str(), "r");
+        if (!f) { glog("[gfx] program list: none\n"); return; }
+        char buf[256];
+        while (fgets(buf, sizeof buf, f))
+        {
+            char v[64], p_[64];
+            unsigned fl = 0;
+            if (sscanf(buf, "G1 %63s %63s %u", v, p_, &fl) != 3) continue;
+            std::string line(buf);
+            while (!line.empty() && (line.back() == '\n' || line.back() == '\r')) line.pop_back();
+            if (!grec_seen.insert(line).second) continue;
+            if (gprewarm) gwarm.push_back(WarmRec{v, p_, fl});
+        }
+        fclose(f);
+        gwarm_total = gwarm.size();
+        glog("[gfx] program list: %zu records to check\n", gwarm.size());
+    }
+    void record_program(const Shader* v, const Shader* p_, uint32_t flags)
+    {
+        if (!cache_on || v->sha.empty() || p_->sha.empty()) return;
+        if (!glist_loaded) load_program_list();
+        char b[160];
+        snprintf(b, sizeof b, "G1 %s %s %u", v->sha.c_str(), p_->sha.c_str(), flags);
+        if (!grec_seen.insert(b).second) return;
+        if (FILE* f = fopen((cache_dir + "/programs.txt").c_str(), "a")) { fputs(b, f); fputc('\n', f); fclose(f); }
+    }
+    // renderer thread, once per frame
+    void warm_programs()
+    {
+        if (!glist_loaded) { if (!by_sha.empty()) load_program_list(); return; }
+        ++gwarm_frames;
+        if (gwarm.empty())
+        {
+            if (gwarm_total && !gwarm_logged)
+            {
+                bool idle;
+                { std::lock_guard<std::mutex> lk(job_mx); idle = warm_active == 0; }
+                if (idle)
+                {
+                    gwarm_logged = true;
+                    glog("[gfx] program warm-up done at frame %llu: %llu linked, %llu already cached, %llu dropped\n",
+                         (unsigned long long)gwarm_frames, (unsigned long long)gwarm_queued, (unsigned long long)gwarm_cached,
+                         (unsigned long long)gwarm_dropped);
+                }
+            }
+            return;
+        }
+        if (async_state <= 0) { if (!async_ready()) { gwarm.clear(); return; } }
+        size_t inq;
+        { std::lock_guard<std::mutex> lk(job_mx); inq = warm_jobs.size(); }
+        int looked = 0, queued = 0;
+        while (!gwarm.empty() && looked < 32 && queued < 4 && inq + queued < 8)
+        {
+            if (gwarm_cur >= gwarm.size()) gwarm_cur = 0;
+            WarmRec& w = gwarm[gwarm_cur];
+            ++looked;
+            if (w.retry > gwarm_frames) { ++gwarm_cur; continue; }
+            auto v = by_sha.find(w.vs), p_ = by_sha.find(w.ps);
+            if (v == by_sha.end() || p_ == by_sha.end() || !v->second->ok || !p_->second->ok)
+            {
+                if (gwarm_frames > 36000) { ++gwarm_dropped; w = std::move(gwarm.back()); gwarm.pop_back(); continue; }
+                w.retry = gwarm_frames + 60; ++gwarm_cur; continue;
+            }
+            std::string vsrc, fsrc;
+            program_sources(v->second.get(), p_->second.get(), w.flags & 1, (w.flags >> 1) & 1, (int)(w.flags >> 2), vsrc, fsrc);
+            struct stat st;
+            if (stat(cache_path(vsrc, fsrc).c_str(), &st) == 0) ++gwarm_cached;
+            else
+            {
+                std::lock_guard<std::mutex> lk(job_mx);
+                warm_jobs.push_back({0, std::move(vsrc), std::move(fsrc), 0});
+                ++warm_active;
+                job_cv.notify_one();
+                ++queued; ++gwarm_queued;
+            }
+            w = std::move(gwarm.back()); gwarm.pop_back();
+        }
+    }
     GLuint cached_program(const std::string& vsrc, const std::string& fsrc)
     {
         cache_setup();
@@ -1513,18 +1621,12 @@ struct Gles
     // discard in every shader cost most of the frame.
     // `count`: the occlusion-counting variant (see query_count_init), used for draws inside an occlusion query.
     // `drop`: the blended-fragment drop rule (blend_drop_mode, FNV_BLEND_DROP), 0 for none.
-    Program* program(uint32_t vsid, uint32_t psid, bool alpha_test, bool count = false, int drop = 0)
+    // the GLSL ES sources of a program (the draw path and the warm-up must produce the same text: the binary cache is
+    // keyed by it)
+    void program_sources(const Shader* vs_, const Shader* ps_, bool alpha_test, bool count, int drop, std::string& vsrc,
+                         std::string& fsrc)
     {
-        auto key = std::make_pair(vsid, (uint64_t)psid | (uint64_t)(alpha_test | count << 1 | drop << 2) << 32);
-        auto it = programs.find(key);
-        if (it != programs.end()) return it->second.get();
-        auto p = std::make_unique<Program>();
-        Program* pr = p.get();
-        programs[key] = std::move(p);
-        auto v = shaders.find(vsid), f = shaders.find(psid);
-        if (v == shaders.end() || f == shaders.end() || !v->second->ok || !f->second->ok) return pr;
-        pr->vs = v->second; pr->ps = f->second;
-        std::string vsrc = d3dbc_link_vs(pr->vs->info, pr->ps->info);
+        vsrc = d3dbc_link_vs(vs_->info, ps_->info);
         if (debug_mode & 8)                              // positions ignored: a full-screen triangle per draw
         {
             size_t a = vsrc.rfind("    gl_Position = ");
@@ -1534,11 +1636,8 @@ struct Gles
                 vsrc.replace(a, e - a, "    gl_Position = vec4(float(gl_VertexID % 3 == 1) * 4.0 - 1.0, float(gl_VertexID % 3 == 2) * 4.0 - 1.0, 0.0, 1.0);");
             }
         }
-        std::string fsrc = pr->ps->info.glsl;
-        if (mediump_ps && pr->ps->info.highp_rule && pr->ps->highp_logged++ == 0)
-            glog("[gfx] pixel shader %u hash %08x: highp rule %d, %s\n", psid, pr->ps->info.hash, pr->ps->info.highp_rule,
-                 pr->ps->info.needs_highp ? "highp" : "mediump");
-        if (mediump_ps && !pr->ps->info.needs_highp)     // FNV_GFX_MEDIUMP: fp16 pixel arithmetic (Mali: twice the rate)
+        fsrc = ps_->info.glsl;
+        if (mediump_ps && !ps_->info.needs_highp)     // FNV_GFX_MEDIUMP: fp16 pixel arithmetic (Mali: twice the rate)
         {
             size_t a = fsrc.find("precision highp float;");
             if (a != std::string::npos) fsrc.replace(a, 22, "precision mediump float;");
@@ -1641,6 +1740,24 @@ struct Gles
             size_t d = fsrc.find("    if (!pass) discard;");
             if (d != std::string::npos) fsrc.replace(d, 23, "");
         }
+    }
+    Program* program(uint32_t vsid, uint32_t psid, bool alpha_test, bool count = false, int drop = 0)
+    {
+        auto key = std::make_pair(vsid, (uint64_t)psid | (uint64_t)(alpha_test | count << 1 | drop << 2) << 32);
+        auto it = programs.find(key);
+        if (it != programs.end()) return it->second.get();
+        auto p = std::make_unique<Program>();
+        Program* pr = p.get();
+        programs[key] = std::move(p);
+        auto v = shaders.find(vsid), f = shaders.find(psid);
+        if (v == shaders.end() || f == shaders.end() || !v->second->ok || !f->second->ok) return pr;
+        pr->vs = v->second; pr->ps = f->second;
+        if (mediump_ps && pr->ps->info.highp_rule && pr->ps->highp_logged++ == 0)
+            glog("[gfx] pixel shader %u hash %08x: highp rule %d, %s\n", psid, pr->ps->info.hash, pr->ps->info.highp_rule,
+                 pr->ps->info.needs_highp ? "highp" : "mediump");
+        std::string vsrc, fsrc;
+        program_sources(pr->vs.get(), pr->ps.get(), alpha_test, count, drop, vsrc, fsrc);
+        record_program(pr->vs.get(), pr->ps.get(), alpha_test | count << 1 | drop << 2);
         if (async_ready())
         {
             pr->pending = true;
@@ -1661,7 +1778,6 @@ struct Gles
     // current on a shader thread, compiles (or loads from the cache) and links; the draws that need a program not ready
     // yet are skipped (missing for a few frames the first time instead of a stall: the Mali compiler blocked the
     // renderer for seconds on new areas and menus). Results are matched by serial (a program can be destroyed first).
-    struct Job { uint64_t serial; std::string vsrc, fsrc; GLuint prog; };
     std::mutex job_mx;
     std::condition_variable job_cv;
     std::deque<Job> jobs, done;
@@ -1725,11 +1841,19 @@ struct Gles
             Job j;
             {
                 std::unique_lock<std::mutex> lk(job_mx);
-                job_cv.wait(lk, [this] { return !jobs.empty(); });
-                j = std::move(jobs.front());
-                jobs.pop_front();
+                job_cv.wait(lk, [this] { return !jobs.empty() || !warm_jobs.empty(); });
+                std::deque<Job>& q = !jobs.empty() ? jobs : warm_jobs;   // the draws' own programs first
+                j = std::move(q.front());
+                q.pop_front();
             }
             j.prog = cached_program(j.vsrc, j.fsrc);
+            if (!j.serial)                       // warm-up: only the binary cache was wanted
+            {
+                if (j.prog) glDeleteProgram(j.prog);
+                std::lock_guard<std::mutex> lk(job_mx);
+                --warm_active;
+                continue;
+            }
             glFinish();                          // complete before the renderer's context uses it
             j.vsrc.clear(); j.fsrc.clear();
             std::lock_guard<std::mutex> lk(job_mx);
@@ -2734,6 +2858,7 @@ struct Gles
         query_poll();
         if (g_pal_occlusion) { occ_capture(); occ_collect(); ds_draws.clear(); }
         collect_programs();
+        warm_programs();
         if (world_w && !ui_phase) upscale_world();   // no interface this frame (loading screens): the world alone
         ui_phase = false;
         auto it = tex.find(1);

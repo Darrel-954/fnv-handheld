@@ -3839,8 +3839,10 @@ Vk* vk_create(SDL_Window* win, int window_w, int window_h)
     VK_FUNCS(VK_LOAD)
     if (!SDL_Vulkan_CreateSurface(win, v->inst, &v->surface)) { vlog("[vk] SDL_Vulkan_CreateSurface: %s\n", SDL_GetError()); return nullptr; }
     uint32_t n = 1;
-    vkEnumeratePhysicalDevices(v->inst, &n, &v->pd);
-    if (!n) { vlog("[vk] no physical device\n"); return nullptr; }
+    // a driver that refuses the GPU (PanVK on Bifrost without PAN_I_WANT_A_BROKEN_VULKAN_DRIVER=1) fails here: the
+    // count is then not to be trusted, and the caller falls back to GLES
+    VkResult er = vkEnumeratePhysicalDevices(v->inst, &n, &v->pd);
+    if ((er != VK_SUCCESS && er != VK_INCOMPLETE) || !n || !v->pd) { vlog("[vk] no physical device (%d)\n", (int)er); return nullptr; }
     vkGetPhysicalDeviceProperties(v->pd, &v->props);
     vkGetPhysicalDeviceMemoryProperties(v->pd, &v->memprops);
     VkPhysicalDeviceFeatures have{}, want{};

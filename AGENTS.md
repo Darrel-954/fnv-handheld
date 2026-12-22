@@ -277,6 +277,20 @@ pipeline cache, 75 pipelines 5.4 s on the renderer -> 21 ms with the list (warm-
 after a shader change (old cache), 114 pipelines 4.8 s -> 55 ms. `FNV_VK_VARY_MEDIUMP=1` (16-bit vertex outputs for
 half-precision pixel shaders) measured no difference on the Strip and stays off.
 
+**GLES program list and warm-up** (the same idea for GL, `gfx_gles.cpp`): each linked program is appended to
+`<shadercache>/programs.txt` (`G1 <vs sha> <ps sha> <flags>`: alpha test, occlusion count, blend drop). At start the
+listed programs whose binaries are not cached are linked on the async shader context, behind the draws' own programs,
+and deleted again (only the binary cache is wanted). `FNV_SHADER_PREWARM=0` turns it off. H700, porch quick start,
+empty cache: blob 72 programs compiled around arrival (11.9 s) -> with the list 71 linked before the main menu, 71
+loaded from cache in play; Panfrost (Mesa 26.2) compiles ~5x faster (72 in 2.2 s) and the list links them within ~1 s.
+
+**Panfrost (`gpudriver panfrost` + reboot, 2026-12-22):** GLES 15.1 fps at the porch (blob 22.3). PanVK needs
+`PAN_I_WANT_A_BROKEN_VULKAN_DRIVER=1` on the G31 (Bifrost v7) and offers Vulkan 1.0; without it the game now falls
+back to GLES (it used to abort on the unchecked device list). PanVK: 13.6 fps, 104 pipelines in 2.8 s cold; Mesa's own
+disk shader cache then makes rebuilds ~1 ms each, so the pipeline list matters mostly on the blob. Dynamic state on
+PanVK: 114 -> 95 pipelines. The overlay shows no GPU % there: the 7.2 kernel's devfreq has no `load` file and the
+blob's debugfs counters do not exist; the probe runs once at start and then stops (no cost).
+
 Where the main thread's time goes (device, porch): ~31% render submission
 (`BSShaderAccumulator_FinishAccumulating*` -> `RenderBatches` / `UpdateVisibility` -> `DrawGeometryPass`), 13.2%
 culling (`BSShaderUtil_AccumulateScene` -> `BSCullingProcess_Process` -> `NiNode_OnVisible`), 6.5% actor animation
