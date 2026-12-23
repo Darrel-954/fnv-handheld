@@ -3,7 +3,7 @@
 **This port was vibecoded: it was written with AI assistance, mainly by Claude (Anthropic), with some secondary work
 by Qwen 4 A3B.**
 
-A native port of Fallout: New Vegas to ARM Linux handhelds running ROCKNIX or ArkOS. It runs as a **static
+A native port of Fallout: New Vegas to ARM Linux handhelds running ROCKNIX, ArkOS or ZyperOS. It runs as a **static
 recompilation**: your copy of `FalloutNV.exe` is translated to C++ on your PC and compiled for the handheld. Windows,
 Direct3D 9, DirectSound and the rest are replaced by a small platform layer (SDL2, OpenGL ES 3 or Vulkan, the system's
 audio). It uses no emulator and no Wine on the device.
@@ -249,6 +249,15 @@ The launcher (`fnv/play.sh` and the ports entry) reads the ArkOS profile (`fnv/t
   `FNV_GFX_API=gles` to use GLES.
 
 Quit from the game menu, or hold the guide/menu button for 2 seconds. EmulationStation restarts when the game exits.
+
+### ZyperOS on the R36S
+
+Choose **R36S clone** and **ZyperOS** (`./build.sh --device r36s --distro zyperos`); copy `output/` to the card's
+`Roms/Ports` and start **Fallout New Vegas** from the Ports shelf. ZyperOS has glibc 2.42 itself (no bundled runtime),
+runs ports as root in a session of their own with its launcher stopped (no sudo or systemd needed), and drives the GPU
+with Mesa's Panfrost, so the renderer is GLES (its SDL2 has no Vulkan). The controller mapping comes from PortMaster's
+database (`/roms/ports/PortMaster/gamecontrollerdb.txt`). This profile is new and not yet confirmed on a unit by us
+(issue #2: the game reached the world on ZyperOS 1.1.2 with the equivalent changes).
 
 ## Fallout 3
 

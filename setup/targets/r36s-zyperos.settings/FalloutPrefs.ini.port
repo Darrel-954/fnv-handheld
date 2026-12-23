@@ -1,0 +1,121 @@
+[Imagespace]
+bDoDepthOfField=0
+iRadialBlurLevel=0
+[Display]
+iMaxAnisotropy=1
+bEnableEyefinity=1
+SD3DDevice="ATI Radeon HD 5600 Series"
+iShadowFilter=0
+iShadowMapResolution=256
+iActorShadowCountInt=4
+iActorShadowCountExt=2
+fDecalLOD2=1500.0000
+fDecalLOD1=1000.0000
+fSpecularLODStartFade=200.0000
+fShadowLODStartFade=100.0000
+fLightLODStartFade=200.0000
+iTexMipMapMinimum=0
+iTexMipMapSkip=2
+bTransparencyMultisampling=0
+iWaterMultiSamples=1
+iMultiSample=0
+iShadowMode=3
+bDrawShadows=0
+bFull Screen=0
+iSize H=480
+iSize W=640
+iAdapter=0
+iMaxSkinDecalsPerFrame=3
+iMaxDecalsPerFrame=2
+iScreenShotIndex=0
+fGamma=1.0000
+[TerrainManager]
+fTreeLoadDistance=10000.0000
+fBlockLoadDistanceLow=25000.0000
+fBlockLoadDistance=125000.0000
+fSplitDistanceMult=0.7500
+[Grass]
+fGrassStartFadeDistance=0.0000
+b30GrassVS=0
+[Water]
+bUseWaterDisplacements=1
+bForceHighDetailReflections=0
+bAutoWaterSilhouetteReflections=1
+bUseWaterRefractions=0
+iWaterBlurAmount=0
+bUseWaterReflectionBlur=0
+bUseWaterReflections=0
+bUseWaterDepth=1
+iWaterReflectHeight=256
+iWaterReflectWidth=256
+[BlurShaderHDR]
+bDoHighDynamicRange=1
+[BlurShader]
+bUseBlurShader=0
+[Decals]
+uMaxDecals=100
+[LOD]
+fLODFadeOutMultObjects=2.0000
+fLODFadeOutMultItems=1.0000
+fLODFadeOutMultActors=7.2000
+[Audio]
+fDefaultRadioVolume=0.5000
+fDefaultMusicVolume=0.6000
+fDefaultEffectsVolume=1.0000
+fDefaultVoiceVolume=0.6000
+fDefaultFootVolume=0.5000
+fDefaultMasterVolume=1.0000
+[Controls]
+fXenonVertLookSpeed=1200.0000
+fXenonHorizLookSpeed=1500.0000
+bGamePadRumble=1
+bInvertYValues=0
+fMouseSensitivity=0.0020
+Forward=0011FF13
+Back=001FFF14
+Slide Left=001EFF17
+Slide Right=0020FF16
+Use=00FF0011
+Activate=0012FF0A
+Block=00380110
+Ready Item=0013FF0C
+Crouch/Sneak=001DFF08
+Run=002AFFFF
+Always Run=003AFFFF
+Auto Move=0010FFFF
+Jump=0039FF0D
+Toggle POV=0021020F
+Menu Mode=000FFF0B
+Rest=0014FF07
+Vats=002FFF0E
+Hotkey1=0002FFFF
+Ammo Swap=0003FF01
+Hotkey3=0004FFFF
+Hotkey4=0005FFFF
+Hotkey5=0006FFFF
+Hotkey6=0007FFFF
+Hotkey7=0008FFFF
+Hotkey8=0009FFFF
+QuickSave=003FFFFF
+QuickLoad=0043FFFF
+Grab=002CFF09
+[GamePlay]
+bShowQuestMarkers=1
+iDifficulty=2
+iKillCamera=2
+uiRedeemedContent=0
+bTrueIronSights=1
+bDisableDynamicCrosshair=0
+bSaveOnInteriorExteriorSwitch=1
+bSaveOnTravel=1
+bSaveOnWait=1
+bSaveOnRest=1
+bCrossHair=1
+bGeneralSubtitles=0
+bDialogueSubtitles=1
+[Interface]
+bHelpEnabled=1
+fHudOpacity=1.0000
+uPipboyColor=4290134783
+uHUDColor=4290134783
+bDisable360Controller=0
