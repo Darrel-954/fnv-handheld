@@ -211,9 +211,8 @@ def main():
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
     with ProcessPoolExecutor() as pool:
-        for name in ARCHIVES:
-            if a.only and name not in a.only.split(','):
-                continue
+        # --only names any archive (Skyrim's, the DLC's); without it the New Vegas list
+        for name in ([n.strip() for n in a.only.split(',') if n.strip()] if a.only else ARCHIVES):
             t0 = time.time()
             src, dst = Path(a.game) / 'Data' / name, out / name
             n, changed = shrink_archive(src, dst, caps, pool, streams.get(name.lower(), frozenset()), a.stream_cap)

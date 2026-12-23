@@ -90,6 +90,11 @@ std::string vk_glsl(const D3dShaderInfo& info, const std::string& src, const std
             out += "layout(location = " + std::to_string(loc_of(name)) + ") " + l + "\n";
             continue;
         }
+        if (vs && l == "uniform highp vec2 u_hpx;")   // Skyrim's half-pixel shift: Vulkan moves the viewport instead
+        {
+            out += "const highp vec2 u_hpx = vec2(0.0);\n";
+            continue;
+        }
         if (vs && starts(l, "    gl_Position = vec4("))
         {
             // gl_Position = vec4(P.x, -P.y, P.z * 2.0 - P.w, P.w);  ->  z unchanged

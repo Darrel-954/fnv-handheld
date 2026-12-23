@@ -4,6 +4,7 @@
 
 #include <string>
 #include <string.h>
+#include <stdio.h>
 
 #include <stdlib.h>
 
@@ -31,6 +32,8 @@ uint32_t g_seq;
 
 Device* dev(FnvCpu& s) { return (Device*)com_host(A(0)); }
 
+template <class... T> void ilog(const char* fmt, T... a) { char b[160]; snprintf(b, sizeof b, fmt, a...); fnv_host_log(b); }
+
 // ---- IDirectInputDevice8A ----------------------------------------------------------------------------------------
 void d_ok1(FnvCpu& s) { RET(0, 1); }     // Acquire, Unacquire, Poll (this only)
 void d_ok2(FnvCpu& s) { RET(0, 2); }     // SetDataFormat, SetEventNotification
@@ -50,6 +53,8 @@ void d_GetDeviceState(FnvCpu& s)
 {
     if (!dev(s)->mouse) pal_start_tick(s);     // the main thread's input poll: a safe point for console lines
     uint32_t cb = A(1), out = A(2);
+    static bool logged[2];
+    if (!logged[dev(s)->mouse]) { logged[dev(s)->mouse] = true; ilog("[input] first GetDeviceState: %s, %u bytes\n", dev(s)->mouse ? "mouse" : "keyboard", cb); }
     std::lock_guard<std::mutex> lk(g_mx);
     memset(gbuf(out), 0, cb);
     if (!dev(s)->mouse)
@@ -65,7 +70,12 @@ void d_GetDeviceState(FnvCpu& s)
 }
 void d_GetDeviceData(FnvCpu& s)
 {
+#ifdef FNV_GAME_TES5
+    if (!dev(s)->mouse) pal_start_tick(s);     // Skyrim polls the keyboard this way (main thread, once a frame)
+#endif
     uint32_t cbo = A(1), rg = A(2), pn = A(3), flags = A(4);
+    static bool logged[2];
+    if (!logged[dev(s)->mouse]) { logged[dev(s)->mouse] = true; ilog("[input] first GetDeviceData: %s, %u-byte records, flags %x\n", dev(s)->mouse ? "mouse" : "keyboard", cbo, flags); }
     std::lock_guard<std::mutex> lk(g_mx);
     Device* d = dev(s);
     uint32_t want = M32(pn), n = 0;
@@ -103,6 +113,7 @@ void i_CreateDevice(FnvCpu& s)
         {"SetCooperativeLevel", d_ok3}, {"GetDeviceInfo", d_GetDeviceInfo}, {"Poll", d_ok1}});
     uint32_t guid = A(1);
     bool mouse = M32(guid) == 0x6F1D2B60u;               // GUID_SysMouse (GUID_SysKeyboard is ...61)
+    ilog("[input] CreateDevice %08x: %s\n", M32(guid), mouse ? "mouse" : "keyboard");
     M32(A(2)) = com_new(cls, mouse ? &g_mouse : &g_keyboard);
     RET(0, 4);
 }
@@ -122,7 +133,7 @@ const PalEntry kInput[] = {{"DirectInput8Create", p_DirectInput8Create}, {nullpt
 
 const PalEntry* pal_input_entries() { return kInput; }
 
-// FNV_INPUT_SCRIPT="ms:dik,ms:dik,..." (hex scan codes; "ms:p<hex>" presses XInput pad buttons, e.g. p2000 = B, delays from the previous step, the first from start-up): key
+// FNV_INPUT_SCRIPT="ms:dik,ms:dik,..." (hex scan codes; "ms:M<dx>x<dy>" moves the mouse; "ms:p<hex>" presses XInput pad buttons, e.g. p2000 = B, delays from the previous step, the first from start-up): key
 // taps for unattended runs, the same in the native host and the browser
 void pal_input_script(const char* script)
 {
@@ -144,9 +155,20 @@ void pal_input_script(const char* script)
                 g_pad_script_buttons = 0;
                 continue;
             }
+            if (step[colon + 1] == 'M')                  // "ms:M<dx>x<dy>": move the mouse (camera turns in tests), e.g. M200x0
+            {
+                int dx = 0, dy = 0;
+                if (sscanf(step.c_str() + colon + 2, "%dx%d", &dx, &dy) >= 1) pal_input_mouse(dx, dy, 0, -1, false);
+                continue;
+            }
             if (step[colon + 1] == 'H')                  // "ms:H<hex>": press a key and hold it (never released) - unattended walk tests with FNV_PAD=0
             {
                 pal_input_key((int)strtol(step.c_str() + colon + 2, nullptr, 16), true);
+                continue;
+            }
+            if (step[colon + 1] == 'R')                  // "ms:R<hex>": release a key held by H
+            {
+                pal_input_key((int)strtol(step.c_str() + colon + 2, nullptr, 16), false);
                 continue;
             }
             int dik = (int)strtol(step.c_str() + colon + 1, nullptr, 16);

@@ -215,6 +215,7 @@ uint32_t fnv_guest_call(FnvCpu& s, uint32_t fn, const uint32_t* args, int nargs)
 #ifdef FNV_X87_CHECK
 // static x87 depth check (tools/x87_static.py): one line per call site (or body entry) whose depth was not the one
 // the lifter assumed
+thread_local uint32_t fnv_x87_tgt;
 extern "C" void fnv_x87_bad(uint32_t site, int got, int want)
 {
     static uint32_t seen[4096];
@@ -223,7 +224,7 @@ extern "C" void fnv_x87_bad(uint32_t site, int got, int want)
         if (seen[i] == site) return;
     if (n < 4096) seen[n] = site;
     ++n;
-    fprintf(stderr, "[x87] site %08x: depth %d, assumed %d\n", site, got, want);
+    fprintf(stderr, "[x87] site %08x: depth %d, assumed %d (last indirect target %08x)\n", site, got, want, fnv_x87_tgt);
 }
 #endif
 

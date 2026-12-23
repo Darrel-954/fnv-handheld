@@ -29,6 +29,8 @@
 #include <map>
 #include <mutex>
 #include <string>
+#include <thread>
+#include <sys/stat.h>
 #include <vector>
 
 #include "pal.h"
@@ -47,7 +49,13 @@ HostFn fnv_host_fn(uint32_t v);                 // fnv_recomp_rt.cpp
 namespace {
 struct ImportInfo { const char* dll; const char* name; const char* real; uint32_t arg_bytes; int cdecl_; };
 const ImportInfo kImports[] = {
+#ifdef FNV_GAME_FO3
+#include "../../out/recomp_fo3/import_table.inc"
+#elif defined(FNV_GAME_TES5)
+#include "../../out/recomp_tes5/import_table.inc"
+#else
 #include "../../out/recomp/import_table.inc"
+#endif
 };
 
 FILE* g_log;
@@ -189,7 +197,14 @@ HostThread* g_all_threads[64];
 // memory as host pointers, so every guest-accessed block must live below 4 GB. mmap(nullptr) would return high
 // addresses, so a low arena is reserved at start-up and bump-allocated from (map_aligned); VirtualFree releases the
 // pages (MADV_DONTNEED) rather than unmapping. 32-bit keeps the kernel-placed anonymous mappings.
-#if defined(__aarch64__)
+// 64-bit hosts (the handhelds' aarch64 userland; x86_64 = a PC graphics build for testing): guest memory in a low
+// arena below 4 GB, brk pinned (see main)
+#if defined(__aarch64__) || defined(__x86_64__)
+#define FNV_HOST64 1
+#else
+#define FNV_HOST64 0
+#endif
+#if FNV_HOST64
 uint32_t g_guest_lo, g_guest_hi, g_guest_cursor;
 std::mutex g_guest_mx;
 std::map<uint32_t, uint32_t> g_guest_free;   // released arena blocks (base -> size), coalesced, pages already dropped
@@ -224,7 +239,7 @@ void guest_release(uint32_t a, uint32_t size)
 uint32_t map_aligned(uint32_t size, uint32_t align, bool noreserve = false)
 {
     size = (size + 0xffffu) & ~0xffffu;
-#if defined(__aarch64__)
+#if FNV_HOST64
     std::lock_guard<std::mutex> lk(g_guest_mx);
     // first fit among released blocks (the game frees and re-allocates VirtualAlloc blocks across cell loads)
     for (auto it = g_guest_free.begin(); it != g_guest_free.end(); ++it)
@@ -261,7 +276,7 @@ uint32_t map_aligned(uint32_t size, uint32_t align, bool noreserve = false)
 
 uint32_t galloc(uint32_t size) { return map_aligned(size, 65536); }
 }  // namespace
-#if defined(__aarch64__)
+#if FNV_HOST64
 // pal.h's low heap draws its chunks and big blocks from the guest arena
 uint32_t fnv_host_low_map(uint32_t size) { return map_aligned(size, 65536); }
 void fnv_host_low_unmap(uint32_t addr, uint32_t size) { guest_release(addr, size); }
@@ -359,6 +374,15 @@ void w_GetModuleFileNameA(FnvCpu& s)
     strncpy(gbuf(harg(s, 1)), g_exe_path.c_str(), n);
     hret(s, (uint32_t)std::min<size_t>(g_exe_path.size(), n), 3);
 }
+#if defined(FNV_GAME_FO3) || defined(FNV_GAME_TES5)
+void w_GetModuleFileNameW(FnvCpu& s)
+{
+    uint32_t dst = harg(s, 1), n = harg(s, 2), k = 0;
+    for (; k < g_exe_path.size() && k + 1 < n; ++k) M16(dst + 2 * k) = (uint8_t)g_exe_path[k];
+    if (n) M16(dst + 2 * k) = 0;
+    hret(s, k, 3);
+}
+#endif
 void w_MessageBoxA(FnvCpu& s)
 {
     logf("[linux] MessageBoxA: %s | %s\n", gstr(harg(s, 2)), gstr(harg(s, 1)));
@@ -435,7 +459,7 @@ void w_VirtualFree(FnvCpu& s)
     auto it = g_vm.find(addr);
     if ((type & 0x8000) && it != g_vm.end())       // MEM_RELEASE of a whole block
     {
-#if defined(__aarch64__)
+#if FNV_HOST64
         if (addr >= g_guest_lo && addr < g_guest_hi) guest_release(addr, it->second);   // arena: reused by map_aligned
         else madvise((void*)(uintptr_t)addr, it->second, MADV_DONTNEED);               // fixed area: keep it reserved
 #else
@@ -477,6 +501,9 @@ struct Override { const char* name; HostFn fn; };
 const Override kOverrides[] = {
     {"SHGetFolderPathA", w_SHGetFolderPathA}, {"GetModuleHandleA", w_GetModuleHandleA},
     {"GetModuleHandleW", w_GetModuleHandleW}, {"GetModuleFileNameA", w_GetModuleFileNameA},
+#if defined(FNV_GAME_FO3) || defined(FNV_GAME_TES5)
+    {"GetModuleFileNameW", w_GetModuleFileNameW},
+#endif
     {"LoadLibraryA", w_LoadLibraryA}, {"FreeLibrary", w_FreeLibrary}, {"GetProcAddress", w_GetProcAddress},
     {"MessageBoxA", w_MessageBoxA}, {"ExitProcess", w_ExitProcess}, {"VirtualAlloc", w_VirtualAlloc},
     {"VirtualFree", w_VirtualFree}, {"VirtualQuery", w_VirtualQuery},
@@ -610,17 +637,17 @@ bool map_exe(const char* path)
 void seed_ini()
 {
     std::string dir = g_docs;
-    for (const char* sub : {"", "/My Games", "/My Games/FalloutNV", "/FalloutNV"})
+    for (const char* sub : {"", "/My Games", "/My Games/" FNV_MYGAMES, "/" FNV_MYGAMES})
         pal_fs_mkdir((dir + sub).c_str());
-    const std::string ini = g_docs + "/My Games/FalloutNV/Fallout.ini";
+    const std::string ini = g_docs + "/My Games/" FNV_MYGAMES "/" FNV_INI_BASE ".ini";
     PalStat st;
-    if (!pal_fs_stat(ini.c_str(), &st) && pal_fs_copy("Fallout_default.ini", ini.c_str(), true))
-        logf("[linux] created %s from Fallout_default.ini\n", ini.c_str());
+    if (!pal_fs_stat(ini.c_str(), &st) && pal_fs_copy(FNV_INI_BASE "_default.ini", ini.c_str(), true))
+        logf("[linux] created %s from " FNV_INI_BASE "_default.ini\n", ini.c_str());
 }
 
 void seed_prefs(int w, int h)
 {
-    const std::string path = g_docs + "/My Games/FalloutNV/FalloutPrefs.ini";
+    const std::string path = g_docs + "/My Games/" FNV_MYGAMES "/" FNV_INI_BASE "Prefs.ini";
     PalStat st;
     if (pal_fs_stat(path.c_str(), &st)) return;
     if (PalFile* file = pal_fs_open(path.c_str(), "w+b"))
@@ -646,6 +673,10 @@ void dump_guest_stack(FnvCpu& s, HostThread* ht, int max)
     }
 }
 
+}  // namespace
+// the calling guest thread's return addresses (diagnostics outside this file, e.g. pal_d3d9.cpp FNV_RT_BT)
+void fnv_host_dump_guest_stack(FnvCpu& s, int max) { dump_guest_stack(s, t_ht, max); }
+namespace {
 // ---- FNV_SUBMIT_AUDIT (diagnostic): which memory draw submission writes ----------------------------------------------
 // fnv_audit_begin() write-protects the exe's .data/.bss (and with FNV_SUBMIT_AUDIT_HEAP=1 the fixed-address heap area;
 // never the guest arena: port buffers there are written by threads with SIGSEGV blocked, which kills the process); every
@@ -700,6 +731,8 @@ void on_crash(int sig, siginfo_t* si, void* uc)
             uint64_t pc = 0, lr = 0;
 #if defined(__aarch64__)
             pc = ((ucontext_t*)uc)->uc_mcontext.pc; lr = ((ucontext_t*)uc)->uc_mcontext.regs[30];
+#elif defined(__x86_64__)
+            pc = ((ucontext_t*)uc)->uc_mcontext.gregs[REG_RIP];
 #elif defined(__i386__)
             pc = ((ucontext_t*)uc)->uc_mcontext.gregs[REG_EIP];
 #endif
@@ -726,6 +759,9 @@ void on_crash(int sig, siginfo_t* si, void* uc)
 #elif defined(__aarch64__)
     pc = ((ucontext_t*)uc)->uc_mcontext.pc;
     ra = ((ucontext_t*)uc)->uc_mcontext.regs[30];
+#elif defined(__x86_64__)
+    pc = ((ucontext_t*)uc)->uc_mcontext.gregs[REG_RIP];
+    ra = *(uint64_t*)((ucontext_t*)uc)->uc_mcontext.gregs[REG_RSP];
 #elif defined(__i386__)
     pc = ((ucontext_t*)uc)->uc_mcontext.gregs[REG_EIP];
     ra = *(uint32_t*)((ucontext_t*)uc)->uc_mcontext.gregs[REG_ESP];
@@ -1020,7 +1056,7 @@ static void on_bus(int sig, siginfo_t* si, void* ctx)
 
 int main(int argc, char** argv)
 {
-#if defined(__aarch64__)
+#if FNV_HOST64
     // 64-bit: brk ASLR (randomize_va_space=2) floats the heap to ~1.1-1.5 GB, which collides with the fixed guest
     // arena. Re-exec once with ADDR_NO_RANDOMIZE so the brk is pinned right after bss (deterministic, low) and the
     // arena [0x40000000, 0xa7000000) stays free. Env-guarded against a loop; if execv fails we carry on (rare).
@@ -1088,7 +1124,7 @@ int main(int argc, char** argv)
     logf("[linux] parallel task workers: %u\n", fnv_ptm_workers);
     if (!map_exe(g_exe_path.c_str())) return 1;
     if (const char* fa = getenv("FNV_FIXED_AREA_MB")) g_fixed_area = (uint32_t)atoi(fa) << 20;
-#if defined(__aarch64__)
+#if FNV_HOST64
     // 64-bit layout (everything guest-accessed below 4 GB; see map_aligned):
     //   exe 0x00400000.. | binary linked low at 0x20000000 | brk pinned right after its bss by the ADDR_NO_RANDOMIZE
     //   re-exec above (ASLR would otherwise float it to ~1.1-1.5 GB) | guest dynamic arena [0x40000000, 0xa7000000)
@@ -1124,7 +1160,7 @@ int main(int argc, char** argv)
     g_fixed_hi = g_fixed_lo + g_fixed_area;
     if (g_thp && g_fixed_lo) madvise((void*)(uintptr_t)g_fixed_lo, g_fixed_area, MADV_HUGEPAGE);
     logf("[linux] fixed-address reservation area %08x-%08x\n", g_fixed_lo, g_fixed_hi);
-#if defined(__aarch64__)
+#if FNV_HOST64
     logf("[linux] guest low arena %08x-%08x (%u MB)\n", g_guest_lo, g_guest_hi, (g_guest_hi - g_guest_lo) >> 20);
 #endif
     std::string dir = g_exe_path.substr(0, g_exe_path.find_last_of('/'));
@@ -1141,8 +1177,12 @@ int main(int argc, char** argv)
         const double bench = getenv("FNV_BENCH") ? atof(getenv("FNV_BENCH")) : 0;
         double porch_at = 0, last_t = 0, bench_t0 = 0;
         uint64_t last_frames = 0, bench_f0 = 0;
+        // instrumented PGO builds: SIGTERM (a test script stopping the game) writes the profile first, here, then exits
+        static volatile sig_atomic_t g_term = 0;
+        if (__llvm_profile_write_file) signal(SIGTERM, [](int) { g_term = 1; });
         for (int tick = 0;; ++tick)
         {
+            if (g_term) { logf("[pgo] SIGTERM: writing the profile\n"); fflush(nullptr); __llvm_profile_write_file(); _exit(0); }
             if (tick % 8 == 0) pin_sweep();             // FNV_PIN_MAIN: keep new threads off the main thread's core
             usleep(250000);
             uint32_t stage = g_pal_boot.stage;
@@ -1176,13 +1216,14 @@ int main(int argc, char** argv)
                 static uint32_t last_draws, last_prims;
                 uint32_t draws = g_draw_stats[0], prims = g_draw_stats[1];
                 double nf = (double)(frames - last_frames);
-#if defined(__aarch64__)
+#if FNV_HOST64
                 uint64_t brk_mb = (uint64_t)(uintptr_t)sbrk(0) >> 20;
                 uint64_t arena_mb = (uint64_t)(g_guest_cursor - g_guest_lo - g_guest_free_bytes) >> 20;
                 logf("[boot] stage: %s, rss %ld MB, swap %ld MB, %.2f fps, %.0f draws %.0f prims per frame, brk %llu MB, arena %llu/%llu MB\n",
                      stage < 5 ? names[stage] : "?", rss >> 10, swap >> 10, last_t ? nf / (now - last_t) : 0.0,
                      nf ? (draws - last_draws) / nf : 0.0, nf ? (prims - last_prims) / nf : 0.0, brk_mb, arena_mb,
                      (uint64_t)(g_guest_hi - g_guest_lo) >> 20);
+                { void fnv_heapprof_dump(double); static double hp_last; if (now - hp_last >= 60.0) { hp_last = now; fnv_heapprof_dump(now); } }
                 // the platform layer's pools (pal.h PAL_MEM_*): CPU copies of textures and vertex/index buffers, sound
                 logf("[mem] pal heap %lld MB, textures %lld MB, buffers %lld MB, vorbis %lld MB (%lld streams), sound %lld MB\n",
                      (long long)(g_pal_mem[PAL_MEM_HEAP] >> 20), (long long)(g_pal_mem[PAL_MEM_TEX] >> 20),
@@ -1235,6 +1276,30 @@ int main(int argc, char** argv)
     else if (getenv("FNV_DRAIN_RING")) fnv_linux_drain_ring();   // headless: no ring at all is cheapest (draws dropped)
     if (const char* sp = getenv("FNV_STACK_PROFILE")) fnv_linux_stack_profile(sp);
     if (const char* sc = getenv("FNV_INPUT_SCRIPT")) pal_input_script(sc);
+    // FNV_INPUT_FIFO=<path>: a named pipe (made here); each line written to it runs as an FNV_INPUT_SCRIPT (remote key
+    // presses for tests, e.g. `echo 0:3f > /tmp/fnv_input` = F5, Skyrim's quicksave)
+    if (const char* fp = getenv("FNV_INPUT_FIFO"))
+    {
+        std::string path(fp);
+        mkfifo(path.c_str(), 0600);
+        std::thread([path]() {
+            for (;;)
+            {
+                FILE* f = fopen(path.c_str(), "r");
+                if (!f) return;
+                char line[4096];
+                while (fgets(line, sizeof line, f))
+                {
+                    size_t n = strlen(line);
+                    while (n && (line[n - 1] == '\n' || line[n - 1] == '\r')) line[--n] = 0;
+                    extern void fnv_teleport_request(const char*) __attribute__((weak));
+                    if (n > 4 && !strncmp(line, "coc ", 4) && fnv_teleport_request) fnv_teleport_request(line + 4);   // Skyrim: teleport
+                    else if (n) pal_input_script(line);
+                }
+                fclose(f);
+            }
+        }).detach();
+    }
     if (const char* st = getenv("FNV_START")) if (*st)   // empty: no scripted start (plain main menu)
     {
         if (!strcmp(st, "quick")) pal_start_quick();
@@ -1253,3 +1318,166 @@ int main(int argc, char** argv)
 }
 
 const char* fnv_host_docs() { return g_docs.c_str(); }
+
+// ---- heap profiler (diagnosis builds only: FNV_CFLAGS=-DFNV_HEAPPROF=1, a separate FNV_VARIANT) -------------------------
+// Replaces malloc & co. (the executable's definitions win over libc's for every library, libmali's GL driver included;
+// the link exports them: FNV_LDFLAGS=-Wl,--export-dynamic) and keeps, for every live block, its size and a call site
+// (4 return addresses through the frame records). fnv_heapprof_dump writes the sites holding the most bytes to
+// /tmp/heapprof.txt with each address as module+offset (symbolize ours on the PC with llvm-symbolizer).
+#if FNV_HEAPPROF
+#include <dlfcn.h>
+extern "C" void* __libc_malloc(size_t);
+extern "C" void __libc_free(void*);
+extern "C" void* __libc_calloc(size_t, size_t);
+extern "C" void* __libc_realloc(void*, size_t);
+extern "C" void* __libc_memalign(size_t, size_t);
+namespace heapprof
+{
+const int kSites = 1 << 16, kSlots = 1 << 22, kDepth = 4;
+struct Site { uintptr_t pc[kDepth]; int64_t bytes, blocks; };
+struct Slot { uintptr_t p; uint32_t size, site; };
+static Site* sites; static Slot* slots;        // mmap'd, never freed
+static std::atomic_flag lk = ATOMIC_FLAG_INIT;
+static thread_local bool busy;
+static thread_local uintptr_t stk_lo, stk_hi;
+static std::atomic<long> dropped;
+static void lock() { while (lk.test_and_set(std::memory_order_acquire)) {} }
+static void unlock() { lk.clear(std::memory_order_release); }
+static bool init()
+{
+    if (slots) return true;
+    void* a = mmap(nullptr, sizeof(Site) * kSites, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    void* b = mmap(nullptr, sizeof(Slot) * (size_t)kSlots, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (a == MAP_FAILED || b == MAP_FAILED) return false;
+    sites = (Site*)a; slots = (Slot*)b;
+    return true;
+}
+static uint32_t site_of(const uintptr_t* pc)
+{
+    uint64_t h = 1469598103934665603ull;
+    for (int i = 0; i < kDepth; ++i) h = (h ^ pc[i]) * 1099511628211ull;
+    for (uint32_t i = (uint32_t)(h >> 20) & (kSites - 1), n = 0; n < 64; ++n, i = (i + 1) & (kSites - 1))
+    {
+        Site& s = sites[i];
+        if (!s.pc[0]) { memcpy(s.pc, pc, sizeof s.pc); return i; }
+        if (!memcmp(s.pc, pc, sizeof s.pc)) return i;
+    }
+    return 0;
+}
+static uint32_t slot_hash(uintptr_t p) { return (uint32_t)((p >> 4) * 2654435761u) & (kSlots - 1); }
+__attribute__((noinline)) static void stack(uintptr_t* pc)
+{
+    if (!stk_hi)
+    {
+        pthread_attr_t at;
+        void* lo = nullptr; size_t sz = 0;
+        if (pthread_getattr_np(pthread_self(), &at) == 0) { pthread_attr_getstack(&at, &lo, &sz); pthread_attr_destroy(&at); }
+        stk_lo = (uintptr_t)lo; stk_hi = (uintptr_t)lo + sz;
+        if (!stk_hi) stk_hi = 1;
+    }
+    uintptr_t* fp = (uintptr_t*)__builtin_frame_address(0);
+    fp = (uintptr_t*)fp[0];                       // add()'s frame
+    fp = (uintptr_t*)fp[0];                       // the malloc wrapper's frame: its record holds the caller's address
+    for (int i = 0; i < kDepth; ++i)
+    {
+        if (!fp || ((uintptr_t)fp & 7) || (uintptr_t)fp < stk_lo || (uintptr_t)fp + 16 > stk_hi) { pc[i] = 0; continue; }
+        pc[i] = fp[1];
+        uintptr_t* nfp = (uintptr_t*)fp[0];
+        fp = nfp > fp ? nfp : nullptr;
+    }
+}
+__attribute__((noinline)) static void add(void* p, size_t n)
+{
+    if (!p || busy) return;
+    busy = true;
+    uintptr_t pc[kDepth];
+    stack(pc);
+    lock();
+    if (init())
+    {
+        const uint32_t si = site_of(pc);
+        uint32_t i = slot_hash((uintptr_t)p), k = 0;
+        for (; k < 256 && slots[i].p && slots[i].p != 1; ++k) i = (i + 1) & (kSlots - 1);
+        if (k < 256) { slots[i] = {(uintptr_t)p, (uint32_t)n, si}; sites[si].bytes += n; ++sites[si].blocks; }
+        else dropped.fetch_add(1);
+    }
+    unlock();
+    busy = false;
+}
+static void del(void* p)
+{
+    if (!p || !slots) return;
+    lock();
+    uint32_t i = slot_hash((uintptr_t)p);
+    for (int k = 0; k < 256 && slots[i].p; ++k, i = (i + 1) & (kSlots - 1))
+        if (slots[i].p == (uintptr_t)p)
+        {
+            sites[slots[i].site].bytes -= slots[i].size; --sites[slots[i].site].blocks;
+            slots[i].p = 1;                       // tombstone
+            break;
+        }
+    unlock();
+}
+}
+extern "C" void* malloc(size_t n) { void* p = __libc_malloc(n); heapprof::add(p, n); return p; }
+extern "C" void free(void* p) { heapprof::del(p); __libc_free(p); }
+extern "C" void* calloc(size_t a, size_t b) { void* p = __libc_calloc(a, b); heapprof::add(p, a * b); return p; }
+extern "C" void* realloc(void* o, size_t n)
+{
+    heapprof::del(o);
+    void* p = __libc_realloc(o, n);
+    if (p) heapprof::add(p, n);
+    else if (o && n) heapprof::add(o, malloc_usable_size(o));   // failed: the old block lives on
+    return p;
+}
+extern "C" void* memalign(size_t al, size_t n) { void* p = __libc_memalign(al, n); heapprof::add(p, n); return p; }
+extern "C" void* aligned_alloc(size_t al, size_t n) { return memalign(al, n); }
+extern "C" int posix_memalign(void** out, size_t al, size_t n)
+{
+    void* p = __libc_memalign(al, n);
+    if (!p) return ENOMEM;
+    heapprof::add(p, n); *out = p; return 0;
+}
+extern "C" void* valloc(size_t n) { return memalign(4096, n); }
+extern "C" void* pvalloc(size_t n) { return memalign(4096, (n + 4095) & ~(size_t)4095); }
+void fnv_heapprof_dump(double now)
+{
+    using namespace heapprof;
+    if (!sites) return;
+    busy = true;
+    static std::vector<std::pair<int64_t, uint32_t>> top;
+    std::vector<Site> snap;
+    top.clear(); top.reserve(kSites); snap.reserve(40);   // no allocation (or free: del() locks) while the lock is held
+    lock();
+    int64_t total = 0, nblocks = 0;
+    for (uint32_t i = 0; i < (uint32_t)kSites; ++i)
+        if (sites[i].pc[0] || sites[i].bytes) { total += sites[i].bytes; nblocks += sites[i].blocks; if (sites[i].bytes > 65536) top.push_back({sites[i].bytes, i}); }
+    std::sort(top.begin(), top.end(), [](auto& a, auto& b) { return a.first > b.first; });
+    if (top.size() > 40) top.erase(top.begin() + 40, top.end());
+    for (auto& t : top) snap.push_back(sites[t.second]);
+    unlock();
+    if (FILE* f = fopen("/tmp/heapprof.txt", "a"))
+    {
+        fprintf(f, "=== t=%.0f live %.1f MB in %lld blocks (dropped %ld) ===\n", now, total / 1048576.0, (long long)nblocks, dropped.load());
+        for (auto& s : snap)
+        {
+            fprintf(f, "%8.2f MB %7lld", s.bytes / 1048576.0, (long long)s.blocks);
+            for (int k = 0; k < kDepth; ++k)
+            {
+                Dl_info di{};
+                if (s.pc[k] && dladdr((void*)s.pc[k], &di) && di.dli_fname)
+                {
+                    const char* b = strrchr(di.dli_fname, '/');
+                    fprintf(f, "  %s+%lx", b ? b + 1 : di.dli_fname, (unsigned long)(s.pc[k] - (uintptr_t)di.dli_fbase));
+                }
+                else fprintf(f, "  %lx", (unsigned long)s.pc[k]);
+            }
+            fputc('\n', f);
+        }
+        fclose(f);
+    }
+    busy = false;
+}
+#else
+void fnv_heapprof_dump(double) {}
+#endif

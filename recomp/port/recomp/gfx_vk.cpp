@@ -87,7 +87,7 @@ void vlog(const char* fmt, ...)
     X(vkCreateCommandPool) X(vkAllocateCommandBuffers) X(vkBeginCommandBuffer) X(vkEndCommandBuffer)                 \
     X(vkResetCommandBuffer) X(vkCreateFence) X(vkWaitForFences) X(vkResetFences) X(vkGetFenceStatus)                 \
     X(vkCreateSemaphore) X(vkQueueSubmit) X(vkCmdPipelineBarrier) X(vkCmdClearColorImage)                           \
-    X(vkCmdClearDepthStencilImage) X(vkCmdBlitImage) X(vkCmdCopyBufferToImage) X(vkDestroyImage) X(vkFreeMemory)    \
+    X(vkCmdClearDepthStencilImage) X(vkCmdBlitImage) X(vkCmdCopyBufferToImage) X(vkCmdCopyImageToBuffer) X(vkDestroyImage) X(vkFreeMemory)    \
     X(vkMapMemory) X(vkDeviceWaitIdle) X(vkDestroySwapchainKHR) X(vkCreateBuffer) X(vkDestroyBuffer)                \
     X(vkGetBufferMemoryRequirements) X(vkBindBufferMemory) X(vkCreateImageView) X(vkDestroyImageView)                \
     X(vkCreateSampler) X(vkCreateShaderModule) X(vkCreateRenderPass) X(vkCreateFramebuffer) X(vkDestroyFramebuffer)    \
@@ -1737,7 +1737,7 @@ struct Vk
     }
     void upload_buffer(const uint32_t* w, uint32_t bytes)
     {
-        auto it = bufs.find(w[0]);
+        auto it = bufs.find(w[0] & kUpIdMask);
         if (it == bufs.end() || it->second->r.block < 0) return;
         Buf& b = *it->second;
         uint32_t off = w[1], size = w[2];
@@ -2200,9 +2200,13 @@ struct Vk
         }
         if (fmt[4])
         {
+            // FNV_VK_DEPTH_DISCARD=1 (measurement only: later passes that load depth see garbage): what the depth and
+            // stencil write-back at the end of every pass costs
+            static const bool ddis = getenv("FNV_VK_DEPTH_DISCARD") && atoi(getenv("FNV_VK_DEPTH_DISCARD"));
+            const VkAttachmentStoreOp dst = ddis ? VK_ATTACHMENT_STORE_OP_DONT_CARE : VK_ATTACHMENT_STORE_OP_STORE;
             ad[n] = {0, (VkFormat)fmt[4], VK_SAMPLE_COUNT_1_BIT, clear & 16 ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD,
-                     VK_ATTACHMENT_STORE_OP_STORE, clear & 32 ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD,
-                     VK_ATTACHMENT_STORE_OP_STORE, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                     dst, clear & 32 ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD,
+                     dst, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
                      VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL};
             dref = {n++, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL};
         }
@@ -2771,6 +2775,11 @@ struct Vk
         // dynamic state
         float vp[6] = {(float)viewport[0], (float)viewport[1], (float)std::max(viewport[2], 1), (float)std::max(viewport[3], 1), zmin, zmax};
         if (cur_sx != 1.f || cur_sy != 1.f) { vp[0] *= cur_sx; vp[1] *= cur_sy; vp[2] *= cur_sx; vp[3] *= cur_sy; }
+#ifdef FNV_GAME_TES5
+        // D3D9 pixel centres are at integers, Vulkan's at half-integers: the viewport moves half a pixel right and down
+        // (the GLES backend shifts gl_Position instead: gfx_d3dbc.cpp u_hpx). Skyrim only for now.
+        vp[0] += 0.5f; vp[1] += 0.5f;
+#endif
         if (memcmp(vp, cur_vp, sizeof vp))
         {
             VkViewport v{vp[0], vp[1], vp[2], vp[3], vp[4], vp[5]};
@@ -3500,6 +3509,172 @@ struct Vk
         for (auto& x : cur_st) x = ~0u;
         return true;
     }
+    // OP_DEPTH_COPY (pal_d3d9.h): dst.r = src depth (Skyrim's R32F depth pass, replaced by this copy)
+    int dc_state = 0;                                   // 0 not tried, 1 ready, -1 unavailable
+    VkDescriptorSetLayout dc_layout = VK_NULL_HANDLE;
+    VkPipelineLayout dc_playout = VK_NULL_HANDLE;
+    VkPipeline dc_pipe = VK_NULL_HANDLE;
+    VkRenderPass dc_rp = VK_NULL_HANDLE;
+    VkFormat dc_fmt = VK_FORMAT_UNDEFINED;
+    VkSampler dc_smp = VK_NULL_HANDLE;
+    static const int kDcSets = 4 * kFrames;             // a few copies a frame
+    VkDescriptorSet dc_set[kDcSets] = {};
+    uint32_t dc_next = 0;
+    bool dc_init(Tex* d)
+    {
+        static const char* vsrc = "#version 450\nvoid main() { gl_Position = vec4(float(gl_VertexIndex == 1) * 4.0 - 1.0, "
+                                  "float(gl_VertexIndex == 2) * 4.0 - 1.0, 0.0, 1.0); }\n";
+        static const char* fsrc =
+            "#version 450\nlayout(set = 0, binding = 0) uniform highp sampler2D t;\n"
+            "layout(push_constant) uniform P { highp vec2 sc; } pc;\n"
+            "layout(location = 0) out highp vec4 o;\n"
+            "void main() { o = vec4(texelFetch(t, ivec2(gl_FragCoord.xy * pc.sc), 0).r, 0.0, 0.0, 1.0); }\n";
+        VkShaderModule vm = module(0, vsrc), fm = module(1, fsrc);
+        if (!vm || !fm) return false;
+        VkDescriptorSetLayoutBinding bd{0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
+        VkDescriptorSetLayoutCreateInfo li{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 1, &bd};
+        if (!ok(vkCreateDescriptorSetLayout(dev, &li, nullptr, &dc_layout), "depth copy set layout")) return false;
+        VkPushConstantRange pr{VK_SHADER_STAGE_FRAGMENT_BIT, 0, 8};
+        VkPipelineLayoutCreateInfo pl{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 1, &dc_layout, 1, &pr};
+        if (!ok(vkCreatePipelineLayout(dev, &pl, nullptr, &dc_playout), "depth copy pipeline layout")) return false;
+        Tex* att[5] = {d, nullptr, nullptr, nullptr, nullptr};
+        dc_rp = render_pass(att, 1, 0);
+        dc_fmt = d->format;
+        VkPipelineShaderStageCreateInfo st[2] = {
+            {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_VERTEX_BIT, vm, "main", nullptr},
+            {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_FRAGMENT_BIT, fm, "main", nullptr}};
+        VkPipelineVertexInputStateCreateInfo vi{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+        VkPipelineInputAssemblyStateCreateInfo ia{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO, nullptr, 0,
+                                                  VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, VK_FALSE};
+        VkPipelineViewportStateCreateInfo vps{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO, nullptr, 0, 1, nullptr, 1, nullptr};
+        VkPipelineRasterizationStateCreateInfo rz{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
+        rz.polygonMode = VK_POLYGON_MODE_FILL; rz.cullMode = VK_CULL_MODE_NONE; rz.lineWidth = 1;
+        VkPipelineMultisampleStateCreateInfo ms{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
+        ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+        VkPipelineDepthStencilStateCreateInfo dss{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
+        VkPipelineColorBlendAttachmentState ba{};
+        ba.colorWriteMask = 15;
+        VkPipelineColorBlendStateCreateInfo cbs{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
+        cbs.attachmentCount = 1; cbs.pAttachments = &ba;
+        VkDynamicState dyn[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
+        VkPipelineDynamicStateCreateInfo ds_{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO, nullptr, 0, 2, dyn};
+        VkGraphicsPipelineCreateInfo ci{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
+        ci.stageCount = 2; ci.pStages = st; ci.pVertexInputState = &vi; ci.pInputAssemblyState = &ia;
+        ci.pViewportState = &vps; ci.pRasterizationState = &rz; ci.pMultisampleState = &ms; ci.pDepthStencilState = &dss;
+        ci.pColorBlendState = &cbs; ci.pDynamicState = &ds_; ci.layout = dc_playout; ci.renderPass = dc_rp;
+        if (!ok(vkCreateGraphicsPipelines(dev, pcache, 1, &ci, nullptr, &dc_pipe), "depth copy pipeline")) return false;
+        VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, (uint32_t)kDcSets};
+        VkDescriptorPoolCreateInfo pci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0, (uint32_t)kDcSets, 1, &ps};
+        VkDescriptorPool pool;
+        if (!ok(vkCreateDescriptorPool(dev, &pci, nullptr, &pool), "depth copy pool")) return false;
+        for (int i = 0; i < kDcSets; ++i)
+        {
+            VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, pool, 1, &dc_layout};
+            if (vkAllocateDescriptorSets(dev, &ai, &dc_set[i]) != VK_SUCCESS) return false;
+        }
+        VkSamplerCreateInfo si{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+        si.magFilter = si.minFilter = VK_FILTER_NEAREST;
+        si.addressModeU = si.addressModeV = si.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        if (!ok(vkCreateSampler(dev, &si, nullptr, &dc_smp), "depth copy sampler")) return false;
+        vlog("[vk] depth copy: Skyrim's R32F depth pass replaced by a copy of the main depth\n");
+        return true;
+    }
+    void depth_copy(const uint32_t* w)
+    {
+        Tex* d = find_tex(w[0]);
+        Tex* s = find_tex(w[1]);
+        static int why = 0;
+        if (!d || !s || !s->f.depth || d->f.depth)
+        {
+            if (why++ < 3) vlog("[vk] depth copy %u -> %u skipped: dst %p src %p (src depth %d, dst depth %d)\n", w[1], w[0], (void*)d, (void*)s,
+                                s ? (int)s->f.depth : -1, d ? (int)d->f.depth : -1);
+            return;
+        }
+        close_pass();
+        if (!dc_state) dc_state = dc_init(d) ? 1 : -1;
+        if (dc_state < 0 || d->format != dc_fmt) { if (why++ < 3) vlog("[vk] depth copy unavailable (state %d)\n", dc_state); return; }
+        VkCommandBuffer cb = touch(s);
+        touch(d);
+        barrier(cb, s, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+        barrier(cb, d, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
+        VkDescriptorSet set = dc_set[dc_next++ % kDcSets];
+        VkDescriptorImageInfo ii{dc_smp, s->view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+        VkWriteDescriptorSet wr{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set, 0, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &ii, nullptr, nullptr};
+        vkUpdateDescriptorSets(dev, 1, &wr, 0, nullptr);
+        VkImageView view = att_view(d, 0, 0);
+        std::vector<uint64_t> fk = {(uint64_t)dc_rp, (uint64_t)view, d->gw, d->gh};
+        VkFramebuffer& fb = framebuffers[fk];
+        if (!fb)
+        {
+            VkFramebufferCreateInfo fi{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO, nullptr, 0, dc_rp, 1, &view, d->gw, d->gh, 1};
+            if (!ok(vkCreateFramebuffer(dev, &fi, nullptr, &fb), "vkCreateFramebuffer(depth copy)")) return;
+        }
+        // the target's clear (a pass just closed) must land before this pass writes it: same layout, so barrier() above
+        // adds nothing (as begin_pass's barrier for attachments written by an earlier pass)
+        VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
+                           VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+                           VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT};
+        vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
+        VkRenderPassBeginInfo bi{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, nullptr, dc_rp, fb, {{0, 0}, {d->gw, d->gh}}, 0, nullptr};
+        vkCmdBeginRenderPass(cb, &bi, VK_SUBPASS_CONTENTS_INLINE);
+        vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, dc_pipe);
+        VkViewport vp{0, 0, (float)d->gw, (float)d->gh, 0, 1};
+        VkRect2D sc{{0, 0}, {d->gw, d->gh}};
+        vkCmdSetViewport(cb, 0, 1, &vp);
+        vkCmdSetScissor(cb, 0, 1, &sc);
+        vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, dc_playout, 0, 1, &set, 0, nullptr);
+        float r[2] = {(float)s->gw / d->gw, (float)s->gh / d->gh};
+        vkCmdPushConstants(cb, dc_playout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, 8, r);
+        vkCmdDraw(cb, 3, 1, 0, 0);
+        vkCmdEndRenderPass(cb);
+        tstamp(cb, "depth copy");
+        static const bool dclog = getenv("FNV_DC_LOG") != nullptr;   // a row of the copy and of the depth, read back frames later
+        if (dclog)
+        {
+            static Range rb;
+            static uint64_t rb_serial = 0;
+            static uint32_t rb_w = 0, n = 0;
+            static VkFormat rb_dfmt = VK_FORMAT_UNDEFINED;
+            if (rb.block < 0 || !rb_w) { rb = alloc(1, 2 * 4096 * 4, 256, 0); }
+            if (rb_serial && serial >= rb_serial + 4)
+            {
+                const float* c = (const float*)ptr(rb);
+                const uint32_t* z = (const uint32_t*)(ptr(rb) + 4096 * 4);
+                char b[400]; int k = snprintf(b, sizeof b, "[vk] depth copy row (dfmt %d):", (int)rb_dfmt);
+                for (uint32_t x = 0; x < rb_w; x += rb_w / 6)
+                {
+                    float zf; memcpy(&zf, &z[x], 4);
+                    float zd = rb_dfmt == VK_FORMAT_D32_SFLOAT || rb_dfmt == VK_FORMAT_D32_SFLOAT_S8_UINT ? zf : (z[x] & 0xffffff) / 16777215.f;
+                    k += snprintf(b + k, sizeof b - k, " %.5f/%.5f", c[x], zd);
+                }
+                snprintf(b + k, sizeof b - k, "\n");
+                vlog("%s", b);
+                rb_serial = 0;
+            }
+            if (!rb_serial && n++ % 300 == 0 && d->gw <= 4096 && s->gw <= 4096)
+            {
+                rb_w = d->gw; rb_dfmt = s->format; rb_serial = serial;
+                barrier(cb, d, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+                VkBufferImageCopy r{};
+                r.bufferOffset = rb.off;
+                r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                r.imageOffset = {0, (int32_t)(d->gh / 2), 0};
+                r.imageExtent = {d->gw, 1, 1};
+                vkCmdCopyImageToBuffer(cb, d->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, vkbuf(rb), 1, &r);
+                barrier(cb, s, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+                r.bufferOffset = rb.off + 4096 * 4;
+                r.imageSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1};
+                r.imageOffset = {0, (int32_t)(s->gh / 2), 0};
+                r.imageExtent = {s->gw, 1, 1};
+                vkCmdCopyImageToBuffer(cb, s->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, vkbuf(rb), 1, &r);
+            }
+        }
+        cur_pipe = VK_NULL_HANDLE; cur_set0 = cur_set1 = VK_NULL_HANDLE; dyn_reset();
+        for (auto& o : cur_offs) o = ~0u;
+        cur_vp[0] = -1; cur_sc[0] = -1; cur_aref = -1; cur_bias[0] = ~0u; cur_bf = ~0u; cur_fcs[0] = -1;
+        for (auto& x : cur_st) x = ~0u;
+    }
     void upscale_world()
     {
         Tex* s = find_tex(kWorldBB);
@@ -4158,6 +4333,7 @@ void vk_packet(Vk* v, uint32_t op, const uint32_t* w, uint32_t bytes)
     case OP_QUERY_BEGIN: v->query_begin(w[0]); break;
     case OP_QUERY_END: v->query_end(w[0]); break;
     case OP_STRETCH: v->stretch(w); break;
+    case OP_DEPTH_COPY: v->depth_copy(w); break;
     case OP_RESIZE: if (w[0] && w[1]) v->resize(w[0], w[1], bytes >= 16 ? w[2] : 0, bytes >= 16 ? w[3] : 0); break;
     case OP_TEX_NEED: v->tex_need = w[0]; break;
     case OP_UI_BEGIN: v->ui_begin(); break;

@@ -14,7 +14,7 @@ enum D3dOp : uint32_t
     OP_DESTROY = 2,             // id
     OP_UPLOAD_TEXTURE = 3,      // id, face, level, x, y, w, h (pixels), bytes per row, row count, data
     OP_CREATE_BUFFER = 4,       // id, size, kind (0 vertex, 1 index16, 2 index32), usage (D3DUSAGE_*)
-    OP_UPLOAD_BUFFER = 5,       // id, offset, size, data
+    OP_UPLOAD_BUFFER = 5,       // id (| kUpDiscard / kUpNoOverwrite: the D3D lock flags), offset, size, data
     OP_CREATE_SHADER = 6,       // id, stage (0 vs, 1 ps; | 0x100 water surface pixel shader), sha1[5], token bytes, tokens
     OP_CREATE_DECL = 7,         // id, count, D3DVERTEXELEMENT9[count]
     OP_RENDER_STATE = 8,        // state, value
@@ -55,7 +55,11 @@ enum D3dOp : uint32_t
                                 // diameter, times FNV_TEX_NEED_BIAS); 0 = unknown (full size); sent when it changes
     OP_QUERY_BEGIN = 40,        // occlusion query id (D3DPQ_OCCLUSION Issue(1)): count samples passing depth from here
     OP_QUERY_END = 41,          // occlusion query id (Issue(2)): stop counting; the renderer publishes the result
+    OP_DEPTH_COPY = 42,         // dst colour texture id, src depth texture id: dst.r = the depth (D3D z/w) at each pixel
+                                // (Skyrim's R32F depth pass replaced by a copy of the main depth, pal_d3d9.cpp)
 };
+// OP_UPLOAD_BUFFER id word: the buffer's D3D lock flags in the top bits (ids are a counter far below them)
+static const uint32_t kUpDiscard = 1u << 31, kUpNoOverwrite = 1u << 30, kUpIdMask = (1u << 30) - 1;
 // Occlusion query results, written by renderers when a query completes (OP_QUERY_END): samples passed,
 // and a sequence number incremented per completed query. Indexed by the PAL-assigned query id (< 64).
 extern std::atomic<uint32_t> g_pal_query_result[64];

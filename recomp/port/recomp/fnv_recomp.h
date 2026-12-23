@@ -22,6 +22,13 @@ struct FnvCpu
 };
 
 typedef void (*FnvFn)(FnvCpu&);
+#ifdef FNV_GAME_TES5
+extern "C" void tes5_dbg(uint32_t tag, uint32_t a, uint32_t b);  // bring-up probe (tools/recomp.py TES5_AFTER)
+#endif
+#ifdef FNV_GAME_FO3
+extern "C" void fo3_dbg(uint32_t tag, uint32_t a, uint32_t b);   // bring-up probe (tools/recomp.py FO3_AFTER)
+extern "C" void fo3_fast_exit();                                  // quit: tools/recomp.py FO3_AFTER 0x9b3ff8
+#endif
 
 extern "C" {
 void fnv_dispatch(FnvCpu& s, uint32_t addr);                  // indirect call/jump to a guest address
@@ -207,8 +214,9 @@ inline void fnv_store_release0(uint32_t a)
 #if defined(_M_IX86) || (defined(__i386__) && defined(_WIN32))
 #include <intrin.h>
 #include <xmmintrin.h>
-#elif defined(__i386__)
-// 32-bit x86 Linux (a debugging host for the armhf build): real rdtsc and MXCSR, cpuid answered by the host
+#elif defined(__i386__) || defined(__x86_64__)
+// x86 Linux (32-bit: a debugging host; 64-bit: a PC graphics build for on-screen tests): real rdtsc and MXCSR, cpuid
+// answered by the host
 #include <x86intrin.h>
 void fnv_host_cpuid(int out[4], int leaf, int sub);
 inline void __cpuidex(int out[4], int leaf, int sub) { fnv_host_cpuid(out, leaf, sub); }
@@ -306,11 +314,17 @@ template <unsigned M> using FnvX87 = typename std::conditional<(M & 2048u) != 0,
 // FNV_X87_CHECK builds: every call site's depth after the call, and every body's stack inputs, checked at run time
 #ifdef FNV_X87_CHECK
 extern "C" void fnv_x87_bad(uint32_t site, int got, int want);
+extern thread_local uint32_t fnv_x87_tgt;     // the last indirect call's target, set when it returns
 #define X87CHK(want, ret) do { if (s.c.depth != (want)) fnv_x87_bad((ret), s.c.depth, (want)); } while (0)
 #define X87CHK_IN(base, n, fn) do { if ((base) < (n)) fnv_x87_bad((fn), (base), (n)); } while (0)
 #else
 #define X87CHK(want, ret) ((void)0)
 #define X87CHK_IN(base, n, fn) ((void)0)
+#endif
+#ifdef FNV_X87_CHECK
+#define FNV_X87_TGT(t) (fnv_x87_tgt = (t))
+#else
+#define FNV_X87_TGT(t) ((void)0)
 #endif
 
 template <unsigned M>
@@ -461,7 +475,7 @@ extern "C" void fnv_saved_changed(uint32_t ret, uint32_t mask);
 #endif
 #define RCALL(fn, ret) do { PUSH(ret); fnv_out_call(s); FNV_SAVED_PRE fn(fnv_c(s)); FNV_SAVED_POST(ret); fnv_in_call(s); } while (0)
 #define RCALLI(target, ret) do { uint32_t t__ = (uint32_t)(target); PUSH(ret); fnv_out_call(s); FNV_SAVED_PRE \
-    fnv_dispatch_fast(fnv_c(s), t__); FNV_SAVED_POST(ret); fnv_in_call(s); } while (0)
+    fnv_dispatch_fast(fnv_c(s), t__); FNV_X87_TGT(t__); FNV_SAVED_POST(ret); fnv_in_call(s); } while (0)
 // the same, trusting the callee to keep ebx/esi/edi/ebp (FNV_NO_KEEP=1 makes them full calls again)
 #ifdef FNV_NO_KEEP
 #define RCALLK RCALL
@@ -492,7 +506,7 @@ template <unsigned M> inline void fnv_poison(FnvLocal<M>& s, uint32_t ret)
 #define RCALLKS(fn, ret) do { PUSH(ret); fnv_out_call(s); FNV_SAVED_PRE fn(fnv_c(s)); FNV_SAVED_POST(ret); fnv_in_call_k(s); } while (0)
 #define RCALLK(fn, ret) do { PUSH(ret); fnv_out_call_k(s); FNV_POISON(ret); FNV_SAVED_PRE fn(fnv_c(s)); FNV_SAVED_POST(ret); fnv_in_call_k(s); } while (0)
 #define RCALLIK(target, ret) do { uint32_t t__ = (uint32_t)(target); PUSH(ret); fnv_out_call_k(s); FNV_POISON(ret); FNV_SAVED_PRE \
-    fnv_dispatch_fast(fnv_c(s), t__); FNV_SAVED_POST(ret); fnv_in_call_k(s); } while (0)
+    fnv_dispatch_fast(fnv_c(s), t__); FNV_X87_TGT(t__); FNV_SAVED_POST(ret); fnv_in_call_k(s); } while (0)
 #endif
 // calls through the import address table: the loader fills fnv_iat[(slot - IAT start) / 4] with the host function it
 // put in the slot, so the call skips dispatch (a slot it did not fill falls back to dispatching the slot's value)

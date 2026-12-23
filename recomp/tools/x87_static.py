@@ -18,6 +18,9 @@ assigned, an unknown call with live slots) keep the run-time stack.
 """
 import re
 
+import game as _game
+FNV_GAME = _game.FNV
+
 TOK = re.compile(r'ST\((\d)\)|FPUSH\(|FPOP\(\)|s\.depth\b(\s*=(?!=))?|FSW\(\)|'
                  r'\b(RCALL[A-Z]*|RJMP|TAILCALL|RETURN|fnv_trap)\(|\bgoto (L_\w+)|\breturn;')
 LINE = re.compile(r'^    (.*?)  // ([0-9a-f]{8}) ')
@@ -73,7 +76,57 @@ def parse(src):
     return stmts, labels
 
 
+def reaches_below(t, r):
+    """Skyrim lookahead step: follow the depth r (relative to just after the call) through one statement. Returns
+    (True, r) as soon as a slot below 0 is read or popped, else (False, r); a push's operand is read before it."""
+    i = 0
+    while True:
+        m = X87_ANY.search(t, i)
+        if not m:
+            return False, r
+        g = m.group(0)
+        if g.startswith('ST('):
+            if r - 1 - int(g[3]) < 0:
+                return True, r
+            i = m.end()
+        elif g.startswith('FPUSH('):
+            j = close_paren(t, m.end())
+            below, r2 = reaches_below(t[m.end():j], r)
+            if below:
+                return True, r
+            r = r2 + 1
+            i = j + 1
+        else:
+            r -= 1
+            if r < 0:
+                return True, r
+            i = m.end()
+
+
+def lookahead_result_tes5(stmts, i, rest):
+    """Skyrim: after an unknown call, 1 if the straight-line code up to the next call or exit reads or pops a slot
+    below the call's depth. The MSVC convention has an empty x87 stack at every call, so such a slot can only be the
+    callee's float result. 0x006abbf0 (`call [edx+4]; fld [const]; fcompp`) pushes before it reads the result: the
+    first-token rule below took it for an input of the function, every call left the stack one slot lower, and the
+    slots below the array overwrote the host stack (crash after New Game, 2026-12-23)."""
+    r = 0
+    for t in [rest] + stmts[i + 1:i + 40]:
+        cut = re.search(r'\bRCALL[A-Z]*\(', t)
+        below, r = reaches_below(t[:cut.start()] if cut else t, r)
+        if below:
+            return 1
+        if cut or TERMINAL.search(t):
+            break
+    return lookahead_result_first(stmts, i, rest)
+
+
 def lookahead_result(stmts, i, rest):
+    if _game.TES5:
+        return lookahead_result_tes5(stmts, i, rest)
+    return lookahead_result_first(stmts, i, rest)
+
+
+def lookahead_result_first(stmts, i, rest):
     """After an unknown call: 1 if the code that follows reads ST or pops before pushing (a float result), else 0."""
     texts = [rest] + stmts[i + 1:i + 40]
     for t in texts:
@@ -82,6 +135,12 @@ def lookahead_result(stmts, i, rest):
             g = m.group(0)
             return 1 if g.startswith('ST(') or g.startswith('FPOP') else 0
         if TERMINAL.search(t):
+            # Fallout 3: the code leaves (return, tail jump, goto) before touching the stack, so a float result may
+            # pass through to the caller (0x7d9d80: `call [edx+0x398]; pop esi; pop ebp; ret` hands back the
+            # virtual call's ST(0)); assuming none dropped it and the callers popped an empty stack (depth -1 wrote
+            # below the slot array: host stack corruption, 2026-12-22). Undecided: the body keeps the run-time stack.
+            if not FNV_GAME:
+                raise Fail('unknown call result undecided')
             return 0
     return 0
 

@@ -266,6 +266,126 @@ void run_extra(FnvCpu& s)
     }
 }
 
+#ifdef FNV_GAME_TES5
+// ---- Skyrim (feasibility test, 2026-12-22): no scripted start yet; the other games' ticks read their own addresses
+void tes5_mem_tick(FnvCpu& s);   // tes5_hooks.cpp: buffered-cell purge on memory pressure
+void pal_start_tick(FnvCpu& s) { tes5_mem_tick(s); }
+#elif defined(FNV_GAME_FO3)
+// ---- Fallout 3 (2026-12-22): FNV_START=load:<name> and FNV_SAVE=<name>[,seconds] ----------------------------------------
+// No console path yet (Script ctor/SetText/Compile and ConsoleManager are not mapped), so the console's own `load` and
+// `save` commands are called below them: their handlers (CommandInfo "LoadGame"/"SaveGame" at 0x011118c8/0x011118a0,
+// execute 0x007989f0/0x007a1700) extract the name and call, on the save-load manager [0x0123cad0] (thiscall),
+// LoadGame 0x009c3fe0(name, -1, bool second argument, 1) and SaveGame 0x009c4620(name, -1, bool). The main menu is
+// "open" when the menu table (f_00b488f0: [0x011ff548] indexed by id - 1001, count at [0x011ff54e]) has StartMenu
+// (1013); the player [0x0123c674] (recomp/tools/fo3map globmap: 16 mapped functions) is in no cell (+0x40).
+// The other start modes and FNV_CONSOLE/FNV_ROUTE need the console: logged and ignored.
+namespace {
+const uint32_t kFo3Player = 0x0123c674, kFo3SaveLoad = 0x0123cad0, kFo3Load = 0x009c3fe0, kFo3Save = 0x009c4620;
+const uint32_t kFo3Menus = 0x011ff548, kFo3MenuCount = 0x011ff54e, kFo3StartMenu = 1013;
+bool fo3_menu_open(uint32_t id) { return id - 1001 < 90 && M8(0x1319c5fu + id) != 0; }   // Menu visibility bytes (as New Vegas's 0x011f308f + id)
+// the console command's call: true if the game accepted it
+bool fo3_save_load(FnvCpu& s, bool load, const std::string& name)
+{
+    uint32_t mgr = M32(kFo3SaveLoad);
+    if (!mgr) { fnv_host_log("[start] no save-load manager\n"); return false; }
+    char* text = (char*)low_calloc(1, name.size() + 1);
+    strcpy(text, name.c_str());
+    uint32_t eax = s.eax, ecx = s.ecx, edx = s.edx;
+    uint32_t a[4] = {low_u32(text), 0xffffffffu, 0, 1};
+    uint32_t r = this_call(s, load ? kFo3Load : kFo3Save, mgr, a, load ? 4 : 3);
+    s.eax = eax; s.ecx = ecx; s.edx = edx;
+    low_free(text);
+    char m[300];
+    snprintf(m, sizeof m, "[start] %s %s: %s\n", load ? "load" : "save", name.c_str(), (r & 0xff) ? "ok" : "refused");
+    fnv_host_log(m);
+    return (r & 0xff) != 0;
+}
+}  // namespace
+void fo3_mem_tick(FnvCpu& s);   // fo3_hooks.cpp: the game's memory reclaim on pressure
+void pal_start_tick(FnvCpu& s)
+{
+    fo3_mem_tick(s);
+    // FNV_MENU_LOG=1: menus opening and closing (visibility bytes 0x01319c5f + id, ids 1001-1090; 1009 = dialogue)
+    static const bool menu_log = getenv("FNV_MENU_LOG") != nullptr;
+    if (menu_log)
+    {
+        static uint8_t prev[90];
+        for (uint32_t i = 0; i < 90; ++i)
+        {
+            uint8_t v = M8(0x01319c5fu + 1001 + i);
+            if (v != prev[i])
+            {
+                char b[64];
+                snprintf(b, sizeof b, "[menu] %u %s\n", 1001 + i, v ? "shown" : "hidden");
+                fnv_host_log(b);
+                prev[i] = v;
+            }
+        }
+    }
+    // Image space (fnv_imagespace_mode, fo3_hooks.cpp: FNV_IMAGESPACE, else Settings > Display "Image Space" in port.ini,
+    // else the preset's menus): the draw functions (0x009a9ada.. 0x009b27c9) test the byte at 0x0131a3b7, which the
+    // renderer fills from bImageSpaceEffects:Display (0x00b68851). "menus" keeps it on only while a menu other than
+    // the HUD (1004) and the loading screen (1007) is visible (the Pip-Boy screen and menu backdrops need it).
+    if (const int ism = fnv_imagespace_mode())
+    {
+        bool want = ism == kImageSpaceOn || ism == kImageSpaceOffUi;
+        if (ism == kImageSpaceMenus)
+            for (uint32_t i = 1001; i <= 1084 && !want; ++i)
+                if (i != 1004 && i != 1007 && fo3_menu_open(i)) want = true;
+        M8(0x0131a3b7u) = want ? 1 : 0;
+    }
+    {
+        std::lock_guard<std::mutex> lk(g_queue_mx);
+        if (!g_queue.empty()) { fnv_host_log("[start] console lines are not supported in Fallout 3 yet: dropped\n"); g_queue.clear(); }
+    }
+    uint32_t player = M32(kFo3Player);
+    uint32_t cell = player ? M32(player + 0x3c) : 0;      // TESObjectREFR::parentCell (+0x40: the extra data list)
+    const bool menu = fo3_menu_open(kFo3StartMenu);
+    static const bool slog = getenv("FNV_START_LOG") != nullptr;
+    static int nlog;
+    if (slog && ++nlog % 200 == 0)
+    {
+        char m[400];
+        int k = snprintf(m, sizeof m, "[start] state %d player %08x cell %08x menus %08x count %u open:", (int)g_state, player, cell, M32(kFo3Menus), M16(kFo3MenuCount));
+        for (uint32_t id = 1001; id < 1091 && k < 300; ++id) if (M8(0x1319c5fu + id)) k += snprintf(m + k, sizeof m - k, " %u", id);
+        snprintf(m + k, sizeof m - k, "\n");
+        fnv_host_log(m);
+    }
+    if (menu && player && !cell) pal_boot_stage(kBootMenu);
+    else if (cell && g_pal_boot.stage >= kBootMenu) pal_boot_stage(kBootWorld);
+    if (g_state == kDone && !g_saved && !g_save_name.empty() && cell)
+    {
+        if (std::chrono::steady_clock::now() - g_arrived >= std::chrono::seconds(g_save_after))
+        {
+            g_saved = true;
+            fo3_save_load(s, false, g_save_name);
+        }
+    }
+    if (g_state == kOff || g_state == kDone) return;
+    if (g_load_name.empty())
+    {
+        fnv_host_log("[start] Fallout 3 supports FNV_START=load:<name> only (the other modes need the console)\n");
+        g_state = kOff;
+        return;
+    }
+    if (g_state == kWaitMenu)
+    {
+        if (held(menu && player && !cell, 2500))
+        {
+            g_state = fo3_save_load(s, true, g_load_name) ? kWaitLoaded : kOff;
+            g_timing = false;
+        }
+    }
+    else if (g_state == kWaitLoaded)
+    {
+        if (held(cell != 0, 3000))
+        {
+            if (getenv("FNV_CONSOLE") || getenv("FNV_ROUTE")) fnv_host_log("[start] FNV_CONSOLE/FNV_ROUTE need the console: ignored in Fallout 3\n");
+            arrive();
+        }
+    }
+}
+#else
 // called from the keyboard's GetDeviceState: the main thread, once per input poll
 void pal_start_tick(FnvCpu& s)
 {
@@ -425,3 +545,4 @@ void pal_start_tick(FnvCpu& s)
         }
     }
 }
+#endif  // FNV_GAME_TES5 / FNV_GAME_FO3

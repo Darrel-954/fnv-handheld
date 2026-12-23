@@ -46,7 +46,7 @@ with rumble. No video playback (Bink is skipped).
 | `fnv_decomp/` | Clone of the decompilation (names, `build/units.json`, `build/image_check.json`), not tracked. |
 | `toolchains/`, `sysroot-aarch64*/`, `dl/`, `venv/`, `wineprefix/` | Downloaded tools / sysroots / caches, not tracked. `build.sh` fetches what it needs. |
 | `setup/targets/<device>-<distro>.sh` | One profile per device/distribution pair (`T_*` variables; see `setup/targets/README.md`). The profile is copied to `fnv/target.conf` and read by the launcher on the device. |
-| `scripts/` | `build_deploy.sh`, `remote_bench.sh`, `symprof.py`, `stack_profile.py`, `make_order.py`. `device/`: `play.sh` + `Fallout New Vegas.sh` (ports-menu launcher) and test scripts (`devgfx.sh`, `gfxrun.sh`, `devbench.sh`, `devprof.sh`, `route.sh`, `sky.sh`, `census.sh`, ...). |
+| `scripts/` | `build_deploy.sh`, `remote_bench.sh`, `symprof.py`, `stack_profile.py`, `make_order.py`. `device/`: `play.sh` + `Fallout New Vegas.sh` (ports-menu launcher; Fallout 3's in `device/fo3/`) and test scripts (`devgfx.sh`, `gfxrun.sh`, `devbench.sh`, `devprof.sh`, `route.sh`, `sky.sh`, `census.sh`, ...). |
 | `profiles/` | Link order files. PGO profiles live in `recomp/out/recomp/merged_*.profdata` (not tracked); the public build uses `profiles/a64gfx.proftext`. |
 
 The device folder (`fnv/`) holds `fnv_a64gfx` (the play build, stripped), `FalloutNV.exe`, the INIs, `play.sh`,
@@ -54,6 +54,25 @@ The device folder (`fnv/`) holds `fnv_a64gfx` (the play build, stripped), `Fallo
 port's own options, `plugins.txt`), a bundled glibc runtime (`glibc/`, on distros without a new enough system glibc),
 and `Data/` (esm/bsa archives, shrunk Textures/Textures2/Sound, `Shaders/`, `Sound/`, `Music/`, DLC). Not copied:
 `Video/` (Bink is not supported).
+
+## Fallout 3
+
+The same recompiler and runtime build Fallout 3 (Steam GOTY, `Fallout3.exe` of 2021, Visual Studio 2019; no DRM
+wrapper, sha256 c3f97c22... pinned in `build.sh`). Everything game-specific is selected by `FNV_GAME=fo3`
+(`recomp/tools/game.py`): the hooks `recomp/port/recomp/fo3_hooks.cpp` + `fo3_hooks.txt`, the lifted output and caches
+`recomp/out/recomp_fo3/` and `out/cache_fo3/`, and `-DFNV_GAME_FO3` for game-specific runtime code. New Vegas's lifted
+output does not change with it. `build.sh` asks for the game first (`--game fnv|fo3`, env `FNV_BUILD_GAME`, or the
+game folder passed tells it) and keeps the two apart: `game/fo3/`, `work/fo3/` (texture pack, streamed
+`Fallout - Textures.bsa`; the sound archive is copied unchanged), `output/fo3/` + `output/Fallout 3.sh`, the device
+binary `fo3_a64gfx`, launchers `scripts/device/fo3/`, starting settings `setup/targets/<target>.fo3.settings/`.
+Fallout 3 builds at -O2 without PGO (the profile is New Vegas's). Plugins: Fallout3 + the five DLC in the official
+order. Fallout 3 notes: the exe is SSE2 (New Vegas is x87), ~13,400 lock-prefixed instructions, no decompilation
+(functions come from relocations and calls).
+
+**Skyrim is disabled in this repository.** The sources carry Skyrim-only code paths (`FNV_GAME_TES5`, `game.TES5`)
+from a feasibility test, but not its hooks; `game.py` refuses `FNV_GAME=tes5` and `build.sh` does not offer it.
+
+By hand: as below with `FNV_GAME=fo3` exported and `--exe $P/game/fo3/Fallout3.exe`; outputs under `out/recomp_fo3/`.
 
 ## Device profiles
 

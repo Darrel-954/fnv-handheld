@@ -10,6 +10,7 @@
 #include <atomic>
 #include <vector>
 
+void pal_d3dx_load_surface_from_memory(FnvCpu& s);   // pal_d3d9.cpp (needs the surface internals)
 namespace {
 #define A(i) harg(s, (i))
 #define RET(v, n) return hret(s, (uint32_t)(v), (n))
@@ -271,7 +272,7 @@ const PalEntry kD3dx[] = {
     {"D3DXCreateTextureFromFileInMemory", x_CreateTextureFromFileInMemory},
     {"D3DXCreateCubeTextureFromFileInMemory", x_CreateCubeTextureFromFileInMemory},
     {"D3DXCreateVolumeTextureFromFileInMemory", x_CreateVolumeTextureFromFileInMemory},
-    {"D3DXLoadSurfaceFromSurface", x_LoadSurfaceFromSurface}, {"D3DXSaveTextureToFileA", x_SaveTextureToFileA},
+    {"D3DXLoadSurfaceFromSurface", x_LoadSurfaceFromSurface}, {"D3DXLoadSurfaceFromMemory", pal_d3dx_load_surface_from_memory}, {"D3DXSaveTextureToFileA", x_SaveTextureToFileA},
     {"D3DXGetVertexShaderProfile", x_GetVertexShaderProfile}, {"D3DXGetPixelShaderProfile", x_GetPixelShaderProfile},
     {"D3DXAssembleShader", x_AssembleShader}, {"D3DXAssembleShaderFromFileA", x_AssembleShaderFromFileA},
     {"D3DXCompileShader", x_CompileShader}, {"D3DXCompileShaderFromFileA", x_CompileShaderFromFileA},

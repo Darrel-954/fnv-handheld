@@ -731,7 +731,17 @@ struct Tr
                 }
                 if (rast_written.count(2)) post += "    gl_PointSize = oPts.x;\n";
             }
+#ifdef FNV_GAME_TES5
+            // D3D9 samples pixels at integer coordinates, GL/Vulkan at half-integers: shift by half a pixel of the
+            // viewport (u_hpx = 1/width, 1/height; Wine's posFixup). Without it Skyrim's full-screen passes missed their
+            // last row and column, and the 2x2 -> 1x1 luminance step wrote nothing: the tone map exposed to black.
+            // Skyrim only for now (New Vegas and Fallout 3 are tuned without it).
+            h += "uniform highp vec2 u_hpx;\n";
+            post += "    gl_Position = vec4(" + pos + ".x + " + pos + ".w * u_hpx.x, -" + pos + ".y + " + pos + ".w * u_hpx.y, " + pos +
+                    ".z * 2.0 - " + pos + ".w, " + pos + ".w);\n";
+#else
             post += "    gl_Position = vec4(" + pos + ".x, -" + pos + ".y, " + pos + ".z * 2.0 - " + pos + ".w, " + pos + ".w);\n";
+#endif
             h += "//@LINK_OUTS\n";
             post += "//@LINK_ASSIGN\n";
         }

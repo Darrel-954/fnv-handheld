@@ -132,6 +132,17 @@ bool open_window()
     open_audio();
     return open_gfx_window();
 }
+// fullscreen on the handhelds; FNV_WINDOWED=1 (the default on the x86_64 PC build) opens a plain window
+static Uint32 win_mode()
+{
+#if defined(__x86_64__)
+    const bool def = true;
+#else
+    const bool def = false;
+#endif
+    const char* e = getenv("FNV_WINDOWED");
+    return (e ? atoi(e) != 0 : def) ? 0u : (Uint32)SDL_WINDOW_FULLSCREEN_DESKTOP;
+}
 
 bool open_gfx_window()
 {
@@ -143,7 +154,7 @@ bool open_gfx_window()
         if (const char* w = getenv("FNV_WIDTH")) g_win_w = atoi(w);
         if (const char* h = getenv("FNV_HEIGHT")) g_win_h = atoi(h);
         g_win = SDL_CreateWindow("Fallout: New Vegas", SDL_WINDOWPOS_UNDEFINED, SDL_WINDOWPOS_UNDEFINED, g_win_w, g_win_h,
-                                 SDL_WINDOW_VULKAN | SDL_WINDOW_FULLSCREEN_DESKTOP);
+                                 SDL_WINDOW_VULKAN | win_mode());
         if (!g_win)
         {
             glog("[gfx] SDL_CreateWindow (Vulkan) failed: %s; falling back to GLES\n", SDL_GetError());
@@ -164,7 +175,7 @@ bool open_gfx_window()
     if (const char* w = getenv("FNV_WIDTH")) g_win_w = atoi(w);
     if (const char* h = getenv("FNV_HEIGHT")) g_win_h = atoi(h);
     g_win = SDL_CreateWindow("Fallout: New Vegas", SDL_WINDOWPOS_UNDEFINED, SDL_WINDOWPOS_UNDEFINED, g_win_w, g_win_h,
-                             SDL_WINDOW_OPENGL | SDL_WINDOW_FULLSCREEN_DESKTOP);
+                             SDL_WINDOW_OPENGL | win_mode());
     if (!g_win)
     {
         glog("[gfx] SDL_CreateWindow failed: %s\n", SDL_GetError());
@@ -279,8 +290,22 @@ void poll_pad()
         if (!cal) { rx = lx; ry = ly; cal = true; }   // the stick is idle at start-up: that reading is its rest point
         int v = atoi(fw); if (v <= 0 || v > 32767) v = 32767;
         int dx = lx - rx, dy = ly - ry; if (dx < 0) dx = -dx; if (dy < 0) dy = -dy;
-        bool ovr = dx < 8000 && dy < 8000;
+        static const double wd = getenv("FNV_WALK_DELAY") ? atof(getenv("FNV_WALK_DELAY")) : 0.0;   // seconds after start-up (menus first)
+        static const double w0 = now_s();
+        bool ovr = dx < 8000 && dy < 8000 && now_s() - w0 >= wd;
         if (ovr) left = (uint32_t)(uint16_t)v << 16;
+        // FNV_WALK_TURN=<speed>,<period ms>,<turn ms> (unattended walk tests): the right stick at <speed> (x) for the first
+        // <turn ms> of every <period ms>, so the walk changes direction instead of stopping at the first slope
+        if (const char* wt = getenv("FNV_WALK_TURN"))
+        {
+            int sp = 0, per = 0, dur = 0;
+            if (ovr && sscanf(wt, "%d,%d,%d", &sp, &per, &dur) == 3 && per > 0 && (right & 0xffff) == 0)
+            {
+                static const double t0 = now_s();
+                const long ms = (long)((now_s() - t0) * 1000.0);
+                if (ms % per < dur) right = (right & 0xffff0000u) | (uint16_t)(int16_t)sp;
+            }
+        }
         static uint32_t wn = 0;
         if ((wn++ % 120) == 0)
             glog("[walk] pad=%d lx=%d ly=%d rest=%d,%d ovr=%d left=%08x\n", (int)(g_pad != 0), (int)lx, (int)ly, (int)rx, (int)ry, (int)ovr, left);
@@ -594,6 +619,27 @@ bool fnv_linux_frontend_enabled() { return !getenv("FNV_HEADLESS"); }
 // (no FalloutPrefs.ini; user report 2026-12-17): now the stock Low profile's values (low.ini) for specular/light/
 // shadow fade, decals, depth of field, radial blur, anisotropy, transparency/water multisampling and water blur;
 // grass fade 3000 (Medium: Low's 0 removes the grass the preset keeps sparse). Menu keys, so a player's choice wins.
+#ifdef FNV_GAME_TES5
+// Skyrim (2026-12-23): the lowest settings the H700 numbers were measured with (docs/skyrim.md: 17 fps at a forest
+// save, ~280 draws): 320x240 world, 3x3 loaded cells, no shadows, decals, grass, water reflections, anti-aliasing or
+// depth of field, shorter terrain/LOD distances (the gamepad: tes5_hooks.cpp). Same rules as New Vegas's preset below (a saved choice wins).
+const char kLowPreset[] =
+    "iSize W:Display=320;iSize H:Display=240;uGridsToLoad:General=3;fShadowDistance:Display=0;"
+    "iShadowMapResolution:Display=256;iShadowMapResolutionPrimary:Display=256;bTreesReceiveShadows:Display=0;"
+    "bDrawLandShadows:Display=0;bShadowsOnGrass:Display=0;iActorShadowCountInt:Display=0;"
+    "iActorShadowCountExt:Display=0;iMaxDecalsPerFrame:Display=0;iMaxSkinDecalsPerFrame:Display=0;"
+    "uMaxDecals:Decals=0;bDecals:Decals=0;bSkinnedDecals:Decals=0;iMultiSample:Display=0;bFXAAEnabled:Display=0;"
+    "iMaxAnisotropy:Display=0;iTexMipMapSkip:Display=2;bAllowCreateGrass:Grass=0;bAllowLoadGrass:Grass=0;"
+    "fGrassStartFadeDistance:Grass=0;bUseWaterReflections:Water=0;bReflectLODObjects:Water=0;"
+    "bReflectLODLand:Water=0;bReflectSky:Water=0;bReflectLODTrees:Water=0;bUseWaterDisplacements:Water=0;"
+    "iWaterReflectWidth:Water=128;iWaterReflectHeight:Water=128;bDoDepthOfField:Imagespace=0;"
+    "bDoRadialBlur:Imagespace=0;iRadialBlurLevel:Imagespace=0;fTreeLoadDistance:TerrainManager=0;"
+    "fSplitDistanceMult:TerrainManager=0.4;fBlockMaximumDistance:TerrainManager=60000;"
+    "fBlockLevel1Distance:TerrainManager=25000;fBlockLevel0Distance:TerrainManager=15000;"
+    "bRenderSkinnedTrees:Trees=0;uiMaxSkinnedTreesToRender:Trees=0;fLODFadeOutMultObjects:LOD=1;"
+    "fLODFadeOutMultItems:LOD=1;fLODFadeOutMultActors:LOD=2;iMaxDesired:Particles=150;"
+    "fLightLODStartFade:Display=200;fSpecularLODStartFade:Display=200;fShadowLODStartFade:Display=0";
+#else
 const char kLowPreset[] =
     "bImageSpaceEffects:Display=1;bUseRefractionShader:Display=0;bUseWaterRefractions:Water=0;bUseBlurShader:BlurShader=0;"
     "uGridsToLoad:General=3;bUseWaterReflections:Water=1;bDoActorShadows:Display=0;bDoCanopyShadowPass:Display=0;"
@@ -604,6 +650,7 @@ const char kLowPreset[] =
     "fGrassStartFadeDistance:Grass=3000;iMaxDecalsPerFrame:Display=2;bDoDepthOfField:Imagespace=0;"
     "iRadialBlurLevel:Imagespace=0;iMaxAnisotropy:Display=1;bTransparencyMultisampling:Display=0;"
     "iWaterMultisamples:Display=1;bUseWaterReflectionBlur:Water=0;iWaterBlurAmount:Water=0;b30GrassVS:Grass=0";
+#endif
 
 void fnv_linux_frontend_start()
 {

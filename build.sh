@@ -1,16 +1,18 @@
 #!/usr/bin/env bash
-# Turns YOUR Steam copy of Fallout: New Vegas into the files for the handheld, on an x86-64 Linux PC
+# Turns YOUR Steam copy of Fallout: New Vegas or Fallout 3 into the files for the handheld, on an x86-64 Linux PC
 # (on Windows, build.bat runs this script in WSL). Steps:
-#   0. asks which device and distribution the files are for (setup/targets/<device>-<distro>.sh)
+#   0. asks which game, then which device and distribution the files are for (setup/targets/<device>-<distro>.sh)
 #   1. downloads the tools (Arm GNU toolchain, Steamless, fnv_decomp, etcpak, capstone, Debian arm64 SDL2/GLES libraries)
-#   2. removes the Steam DRM wrapper from a copy of FalloutNV.exe (Steamless, under Wine; natively on Windows/WSL)
+#   2. New Vegas: removes the Steam DRM wrapper from a copy of FalloutNV.exe (Steamless, under Wine; natively on
+#      Windows/WSL). Fallout 3 (Steam GOTY) has no wrapper: its exe is copied.
 #   3. recompiles the exe to C++ and builds the aarch64 binary for that device and distribution
 #   4. makes the ETC2 texture pack and the shrunk texture/sound archives
-#   5. writes output/: "Fallout New Vegas.sh" and fnv/, which you copy to the ports folder on the SD card yourself
-#      (or --deploy copies them over ssh)
+#   5. writes output/: "Fallout New Vegas.sh" and fnv/ (or "Fallout 3.sh" and fo3/), which you copy to the ports
+#      folder on the SD card yourself (or --deploy copies them over ssh)
 #
-# usage: ./build.sh [options] ["<Fallout New Vegas folder>"] [<out folder, default ./output>]
+# usage: ./build.sh [options] ["<game folder>"] [<out folder, default ./output>]
 #        Without a folder it looks in your Steam libraries, then asks.
+#   --game NAME          fnv (Fallout: New Vegas) or fo3 (Fallout 3)   (default: ask; env FNV_BUILD_GAME)
 #   --device NAME        device, e.g. rg35xxpro or r36s     (default: ask; env FNV_DEVICE)
 #   --distro NAME        distribution, e.g. rocknix or arkos (default: ask; env FNV_DISTRO)
 #   --list               list the supported devices and distributions, then exit
@@ -18,7 +20,7 @@
 #                        exists; --deploy-path DIR overrides it) instead of by hand
 # env:   FNV_JOBS (compile jobs; default: cores, limited to one per ~1.5 GB of RAM), FNV_SKIP_DATA=1 (binary only), FNV_NO_PGO=1 (ignore profiles/a64gfx.proftext)
 # The game data is the same for every device: building for another device or distribution later only rebuilds the
-# binary and rewrites the launcher in the same output folder.
+# binary and rewrites the launcher in the same output folder. Both games can share one output folder.
 # Nothing from the game ever leaves your machine (except to your own device with --deploy); everything generated stays
 # in git-ignored folders.
 set -euo pipefail
@@ -26,21 +28,69 @@ set -euo pipefail
 R=$(cd "$(dirname "$0")" && pwd)
 
 # ---- options --------------------------------------------------------------------------------------------------------
-DEV=${FNV_DEVICE:-}; DISTRO=${FNV_DISTRO:-}; DEPLOY=; DEPLOY_PATH=; LIST=0; POS=()
+GID=${FNV_BUILD_GAME:-}; DEV=${FNV_DEVICE:-}; DISTRO=${FNV_DISTRO:-}; DEPLOY=; DEPLOY_PATH=; LIST=0; POS=()
 while [ $# -gt 0 ]; do
   case "$1" in
+    --game)        GID=${2:?--game needs fnv or fo3}; shift 2 ;;
     --device)      DEV=${2:?--device needs a name}; shift 2 ;;
     --distro)      DISTRO=${2:?--distro needs a name}; shift 2 ;;
     --deploy)      DEPLOY=${2:?--deploy needs USER@HOST}; shift 2 ;;
     --deploy-path) DEPLOY_PATH=${2:?--deploy-path needs a folder}; shift 2 ;;
     --list)        LIST=1; shift ;;
-    -h|--help)     sed -n '2,28p' "$0"; exit 0 ;;
+    -h|--help)     sed -n '2,31p' "$0"; exit 0 ;;
     --)            shift; POS+=("$@"); break ;;
     -*)            echo "error: unknown option $1 (see --help)" >&2; exit 1 ;;
     *)             POS+=("$1"); shift ;;
   esac
 done
 set -- "${POS[@]+"${POS[@]}"}"
+
+# ---- 0. game ----------------------------------------------------------------------------------------------------------
+pick_game() {   # the first question: which game (unless --game, FNV_BUILD_GAME or the game folder given says it; a
+                # non-interactive run without any of them builds New Vegas, as before)
+  local a
+  if [ -n "$GID" ]; then return; fi
+  if [ -n "${1:-}" ] && [ -f "$1/Fallout3.exe" ]; then GID=fo3; return; fi
+  if [ -n "${1:-}" ] && [ -f "$1/FalloutNV.exe" ]; then GID=fnv; return; fi
+  if [ $LIST = 1 ] || [ ! -t 0 ]; then GID=fnv; return; fi
+  echo "Which game are you building?"
+  echo "  1) Fallout: New Vegas"
+  echo "  2) Fallout 3 (Game of the Year Edition)"
+  while :; do
+    read -r -p "Game [1-2]: " a || exit 1
+    case "$a" in 1) GID=fnv; return ;; 2) GID=fo3; return ;; esac
+  done
+}
+pick_game "${1:-}"
+case "$GID" in
+  fnv|nv|newvegas|"new vegas") GID=fnv ;;
+  fo3|fallout3|"fallout 3") GID=fo3 ;;
+  *) echo "error: unknown game '$GID' (fnv or fo3)" >&2; exit 1 ;;
+esac
+# everything game-specific (the recompiler's FNV_GAME switch selects the hooks, the lifted output and the caches)
+if [ $GID = fnv ]; then
+  G_NAME="Fallout: New Vegas"; G_FOLDER_NAME="Fallout New Vegas"; G_EXE=FalloutNV.exe; G_ESM=FalloutNV.esm
+  G_STEAM_DIRS=("Fallout New Vegas")
+  G_DIR=fnv; G_LAUNCHER="Fallout New Vegas.sh"; G_BIN=fnv_a64gfx; G_SCRIPTS=scripts/device
+  G_RECOMP=out/recomp; G_GAMEDIR=game; G_WORK=work; G_SETTINGS=settings
+  G_DOCS="My Games/FalloutNV"; G_LOCAL=FalloutNV
+  G_PLUGINS="FalloutNV DeadMoney HonestHearts OldWorldBlues LonesomeRoad GunRunnersArsenal CaravanPack ClassicPack MercenaryPack TribalPack"
+  G_TEXBSAS=("Fallout - Textures.bsa" "Fallout - Textures2.bsa" "Update.bsa" "DeadMoney - Main.bsa" "HonestHearts - Main.bsa"
+             "OldWorldBlues - Main.bsa" "LonesomeRoad - Main.bsa" "GunRunnersArsenal - Main.bsa" "CaravanPack - Main.bsa"
+             "ClassicPack - Main.bsa" "MercenaryPack - Main.bsa" "TribalPack - Main.bsa")
+  G_STREAMED="Fallout - Textures.bsa,Fallout - Textures2.bsa"; G_SOUND="Fallout - Sound.bsa"
+else
+  G_NAME="Fallout 3"; G_FOLDER_NAME="Fallout 3"; G_EXE=Fallout3.exe; G_ESM=Fallout3.esm
+  G_STEAM_DIRS=("Fallout 3 goty" "Fallout 3")
+  G_DIR=fo3; G_LAUNCHER="Fallout 3.sh"; G_BIN=fo3_a64gfx; G_SCRIPTS=scripts/device/fo3
+  G_RECOMP=out/recomp_fo3; G_GAMEDIR=game/fo3; G_WORK=work/fo3; G_SETTINGS=fo3.settings
+  G_DOCS="My Games/Fallout3"; G_LOCAL=Fallout3
+  G_PLUGINS="Fallout3 Anchorage ThePitt BrokenSteel PointLookout Zeta"   # the official load order
+  G_TEXBSAS=("Fallout - Textures.bsa" "Anchorage - Main.bsa" "ThePitt - Main.bsa" "BrokenSteel - Main.bsa"
+             "PointLookout - Main.bsa" "Zeta - Main.bsa")
+  G_STREAMED="Fallout - Textures.bsa"; G_SOUND=   # the sound archive is copied unchanged (as tested)
+fi
+[ $LIST = 1 ] || echo "game: $G_NAME"
 
 # ---- 0. device and distribution -------------------------------------------------------------------------------------
 # one profile per pair: setup/targets/<device>-<distro>.sh (setup/targets/README.md)
@@ -103,13 +153,15 @@ if [ -n "$T_GLIBC" ]; then
 fi
 
 find_game() {   # the game in any Steam library on this PC (native, ~/.steam or Flatpak Steam)
-  local root lib
+  local root lib d
   for root in "$HOME/.local/share/Steam" "$HOME/.steam/steam" "$HOME/.var/app/com.valvesoftware.Steam/.local/share/Steam"; do
     [ -f "$root/steamapps/libraryfolders.vdf" ] || continue
     while IFS= read -r lib; do
-      if [ -f "$lib/steamapps/common/Fallout New Vegas/FalloutNV.exe" ]; then
-        echo "$lib/steamapps/common/Fallout New Vegas"; return 0
-      fi
+      for d in "${G_STEAM_DIRS[@]}"; do
+        if [ -f "$lib/steamapps/common/$d/$G_EXE" ]; then
+          echo "$lib/steamapps/common/$d"; return 0
+        fi
+      done
     done < <(echo "$root"; sed -n 's/^[[:space:]]*"path"[[:space:]]*"\(.*\)"[[:space:]]*$/\1/p' "$root/steamapps/libraryfolders.vdf")
   done
   return 0
@@ -120,14 +172,14 @@ if [ -z "$GAME" ]; then
   FOUND=$(find_game)
   [ -t 0 ] || GAME=$FOUND
   if [ -z "$GAME" ] && [ -t 0 ]; then
-    echo "Where is Fallout: New Vegas installed? (Steam: right-click the game > Manage > Browse local files)"
+    echo "Where is $G_NAME installed? (Steam: right-click the game > Manage > Browse local files)"
     [ -n "$FOUND" ] && echo "Found: $FOUND  (press Enter to use it)"
-    read -r -p "Fallout New Vegas folder: " GAME || true
+    read -r -p "$G_FOLDER_NAME folder: " GAME || true
     GAME=${GAME:-$FOUND}
     GAME=${GAME%\"}; GAME=${GAME#\"}; GAME=${GAME%\'}; GAME=${GAME#\'}   # pasted with quotes
   fi
 fi
-[ -n "$GAME" ] || { echo "usage: ./build.sh \"<Fallout New Vegas folder>\" [out folder]" >&2; exit 1; }
+[ -n "$GAME" ] || { echo "usage: ./build.sh [--game fnv|fo3] \"<game folder>\" [out folder]" >&2; exit 1; }
 [ -d "$GAME" ] || { echo "error: no such folder: $GAME" >&2; exit 1; }
 GAME=$(cd "$GAME" && pwd)
 OUT=$(mkdir -p "${2:-$R/output}" && cd "${2:-$R/output}" && pwd)
@@ -139,6 +191,7 @@ IN_WSL=0
 grep -qi microsoft /proc/sys/kernel/osrelease 2>/dev/null && IN_WSL=1   # Windows Subsystem for Linux
 
 # ---- pinned inputs --------------------------------------------------------------------------------------------------
+FO3_EXE_SHA=c3f97c2255fa041a851c17cf372d69aaadd8694e2dc4230ba556001bbfbd2f3e    # Steam Fallout3.exe (GOTY, the 2021 build; no DRM wrapper)
 STEAM_EXE_SHA=3a87f92f011e5dc9179ddf733cf08be2b39ea6e5b7a8a9e3a9a72dafcc1b104d     # Steam FalloutNV.exe 1.4.0.525
 UNPACKED_EXE_SHA=84503f801595d4413b7ea0770e9aa372afdb8b02538448bbba050914d889869f  # the same after Steamless
 GOG_EXE_SHA=89e7020487e80f20ddc92ea641c4433b2c6839a82f45a076e414d167d11dd0fe  # GOG FalloutNV.exe 1.4.0.525 (already unpacked; .text identical to the Steamless output except 16 padding bytes)
@@ -167,10 +220,10 @@ done
 echo '#include <zlib.h>' | clang -E -x c - >/dev/null 2>&1 || die "zlib headers missing (zlib1g-dev / zlib)"
 python3 -c 'import venv' 2>/dev/null || die "python3 venv module missing (python3-venv)"
 [ "$(uname -m)" = x86_64 ] || die "the build machine must be x86-64 Linux"
-[ -f "$GAME/FalloutNV.exe" ] && [ -f "$GAME/Data/FalloutNV.esm" ] || die "$GAME is not a Fallout New Vegas folder"
+[ -f "$GAME/$G_EXE" ] && [ -f "$GAME/Data/$G_ESM" ] || die "$GAME is not a $G_NAME folder (no $G_EXE and Data/$G_ESM)"
 
 cd "$R"
-mkdir -p dl toolchains game work
+mkdir -p dl toolchains "$G_GAMEDIR" "$G_WORK"
 
 # ---- 1. tools -------------------------------------------------------------------------------------------------------
 step "tools"
@@ -196,7 +249,20 @@ git -C dl/Vulkan-Headers checkout -q "$VKHEADERS_REV"
 [ -f sysroot-aarch64-vk/lib/libglslang.a ] || python3 -I recomp/tools/fetch_vk_sysroot.py sysroot-aarch64-vk
 
 # ---- 2. the exe without the Steam wrapper ---------------------------------------------------------------------------
-step "FalloutNV.exe"
+step "$G_EXE"
+if [ $GID = fo3 ]; then
+  # Fallout 3 (Steam GOTY, the 2021 build) has no Steam DRM wrapper: the exe is used as it is. The port's hooks are at
+  # that build's addresses, so another Fallout3.exe (an older patch, a modified or cracked exe) would not work.
+  FSHA=$(sha256sum < "$GAME/Fallout3.exe" | cut -d' ' -f1)
+  if [ "$FSHA" != $FO3_EXE_SHA ]; then
+    echo "error: $GAME/Fallout3.exe hashes to $FSHA," >&2
+    echo "       not the supported Steam Game of the Year Edition exe ($FO3_EXE_SHA)." >&2
+    echo "       In Steam: right-click Fallout 3 > Properties > Installed Files > Verify integrity, then build again." >&2
+    [ "${FNV_ANY_EXE:-0}" = 1 ] || exit 1
+    echo "       FNV_ANY_EXE=1: continuing anyway (expect crashes)" >&2
+  fi
+  cmp -s "$GAME/Fallout3.exe" "$G_GAMEDIR/Fallout3.exe" 2>/dev/null || cp -f "$GAME/Fallout3.exe" "$G_GAMEDIR/Fallout3.exe"
+else
 GEXE=game/FalloutNV.exe
 GSHA=""; [ -f "$GEXE" ] && GSHA=$(sha256sum < "$GEXE" | cut -d' ' -f1)
 SAVED=$(cat game/FalloutNV.exe.sha 2>/dev/null || true)
@@ -249,29 +315,35 @@ if [ ! -f "$GEXE" ] || { [ "$GSHA" != "$UNPACKED_EXE_SHA" ] && [ "$GSHA" != "$SA
     rm -f game/FalloutNV.exe.sha
   fi
 fi
-echo "ok: game/FalloutNV.exe"
+fi
+echo "ok: $G_GAMEDIR/$G_EXE"
 
 # ---- 3. recompile and build -----------------------------------------------------------------------------------------
-step "recompiling FalloutNV.exe to C++ (1-5 min)"
+step "recompiling $G_EXE to C++ (1-5 min)"
 cd "$R/recomp"
 export FNV_DECOMP="$R/fnv_decomp"
-mkdir -p out/recomp
+export FNV_GAME=$GID   # the recompiler's game switch (hooks, lifted output folder, caches)
+EXE="$R/$G_GAMEDIR/$G_EXE"
+mkdir -p "$G_RECOMP"
 # lift again when the exe, the lifter or its hook/fix-up lists changed (a new hook renames the lifted body: stale
 # sources then fail to link with a duplicate symbol)
-if [ ! -f out/recomp/recomp_63.cpp ] || [ out/recomp/recomp_63.cpp -ot "$R/game/FalloutNV.exe" ] ||
-   [ -n "$(find tools/recomp.py tools/lift_stubs.py port/recomp -maxdepth 1 -name '*.py' -o -maxdepth 1 -name '*.txt' 2>/dev/null | while read f; do [ "$f" -nt out/recomp/recomp_63.cpp ] && echo "$f"; done)" ]; then
-  FNV_LIFT_JOBS=$JOBS "$R/venv/bin/python" -B tools/recomp.py --exe "$R/game/FalloutNV.exe" --shards 64
+LAST="$G_RECOMP/recomp_63.cpp"
+if [ ! -f "$LAST" ] || [ "$LAST" -ot "$EXE" ] ||
+   [ -n "$(find tools/recomp.py tools/lift_stubs.py tools/x87_static.py tools/game.py port/recomp -maxdepth 1 -name '*.py' -o -maxdepth 1 -name '*.txt' 2>/dev/null | while read f; do [ "$f" -nt "$LAST" ] && echo "$f"; done)" ]; then
+  FNV_LIFT_JOBS=$JOBS "$R/venv/bin/python" -B tools/recomp.py --exe "$EXE" --shards 64
 fi
-"$R/venv/bin/python" -B tools/gen_import_table.py --exe "$R/game/FalloutNV.exe"
-cp -f port/pregen/com_tables.inc port/pregen/d3d9_caps.inc out/recomp/
+"$R/venv/bin/python" -B tools/gen_import_table.py --exe "$EXE"
+cp -f port/pregen/com_tables.inc port/pregen/d3d9_caps.inc "$G_RECOMP/"
 
 step "building the aarch64 binary ($JOBS jobs)"
 # PGO: profiles/a64gfx.proftext holds execution counts from device play (Strip, casino, porch, a teleport route,
 # combat): +2-4% on the Strip and casino over the older porch-only profile, which gave ~8% over no PGO. It is LLVM's
 # text format, so any clang/llvm-profdata reads it; file-local functions are keyed by source path, written as @ROOT@.
 # If the conversion or clang's check fails, the build goes on without PGO (FNV_NO_PGO=1 forces that).
-PGO_ENV=
-if [ "${FNV_NO_PGO:-0}" != 1 ] && [ -f "$R/profiles/a64gfx.proftext" ]; then
+PGO_ENV=; OPT=-O3
+# (the profile was recorded with New Vegas; Fallout 3 builds without PGO, at -O2 as tested on the devices)
+[ $GID = fo3 ] && OPT=-O2
+if [ $GID = fnv ] && [ "${FNV_NO_PGO:-0}" != 1 ] && [ -f "$R/profiles/a64gfx.proftext" ]; then
   PROF="$R/work/a64gfx.profdata"
   mkdir -p "$R/work"
   if sed "s|^@ROOT@/|$(cd "$R" && pwd -P)/|" "$R/profiles/a64gfx.proftext" > "$PROF.txt" &&
@@ -284,57 +356,55 @@ if [ "${FNV_NO_PGO:-0}" != 1 ] && [ -f "$R/profiles/a64gfx.proftext" ]; then
   fi
   rm -f "$PROF.txt"
 fi
-# -O3: +3.7% in a busy interior, same elsewhere (device A/B, 2026-12-10)
-env FNV_JOBS=$JOBS FNV_OPT=-O3 FNV_TARGET=aarch64 FNV_GFX=1 FNV_VARIANT=$VARIANT ${LDF:+FNV_LDFLAGS="$LDF"} $PGO_ENV python3 -B tools/recomp_build_linux.py
+# New Vegas -O3: +3.7% in a busy interior, same elsewhere (device A/B, 2026-12-10)
+env FNV_JOBS=$JOBS FNV_OPT=$OPT FNV_TARGET=aarch64 FNV_GFX=1 FNV_VARIANT=$VARIANT ${LDF:+FNV_LDFLAGS="$LDF"} $PGO_ENV python3 -B tools/recomp_build_linux.py
 cd "$R"
-BIN="recomp/out/recomp/linux_aarch64_$VARIANT/fnv_linux"
+BIN="recomp/$G_RECOMP/linux_aarch64_$VARIANT/fnv_linux"
 
 [ "${FNV_SKIP_DATA:-0}" = 1 ] && { echo "binary: $BIN"; exit 0; }
 
 # ---- 4. texture pack and shrunk archives ----------------------------------------------------------------------------
 BSAS=()
-for b in "Fallout - Textures.bsa" "Fallout - Textures2.bsa" "Update.bsa" \
-         "DeadMoney - Main.bsa" "HonestHearts - Main.bsa" "OldWorldBlues - Main.bsa" "LonesomeRoad - Main.bsa" \
-         "GunRunnersArsenal - Main.bsa" "CaravanPack - Main.bsa" "ClassicPack - Main.bsa" "MercenaryPack - Main.bsa" \
-         "TribalPack - Main.bsa"; do
+for b in "${G_TEXBSAS[@]}"; do
   [ -f "$GAME/Data/$b" ] && BSAS+=("$GAME/Data/$b")
 done
+W=$G_WORK   # this game's generated data (work/ for New Vegas, work/fo3/ for Fallout 3)
 # Texture streaming: the pack keeps every level up to 1024 px as mip chains (version 2), and the base game's texture
 # archives keep only the small levels of the textures the renderer can find a chain for (stream list); the renderer
 # streams the rest from the pack into a pool the size of Settings > Display > Texture Size (Small 32 MB by default).
 # (work/textures.etc2pack, from builds before 2026-12-17, is the old version-1 pack and is no longer used.)
-if [ ! -f work/textures2.etc2pack ] || [ ! -f work/stream-list.txt ]; then
+if [ ! -f $W/textures2.etc2pack ] || [ ! -f $W/stream-list.txt ]; then
   step "ETC2 texture pack with mip chains (1-10 min, mostly disk reads and writes)"
   OUT="$R/work/texpack-tool" sh recomp/tools/texpack/build.sh
-  work/texpack-tool/texpack --out work/textures2.etc2pack.part --skip 0 --max 1024 --keymax 64 \
-    --stream-list work/stream-list.txt.part --jobs "$JOBS" "${BSAS[@]}"
-  mv work/stream-list.txt.part work/stream-list.txt
-  mv work/textures2.etc2pack.part work/textures2.etc2pack
-  rm -rf work/mobile_s
+  work/texpack-tool/texpack --out $W/textures2.etc2pack.part --skip 0 --max 1024 --keymax 64 \
+    --stream-list $W/stream-list.txt.part --jobs "$JOBS" "${BSAS[@]}"
+  mv $W/stream-list.txt.part $W/stream-list.txt
+  mv $W/textures2.etc2pack.part $W/textures2.etc2pack
+  rm -rf $W/mobile_s
 fi
-if [ ! -f "work/mobile/Fallout - Sound.bsa" ]; then
+if [ -n "$G_SOUND" ] && [ ! -f "$W/mobile/$G_SOUND" ]; then
   step "shrunk sound archive"
-  venv/bin/python -B recomp/tools/mobile_archives.py --game "$GAME" --cap 256 --only "Fallout - Sound.bsa" --out work/mobile.part
-  rm -rf work/mobile && mv work/mobile.part work/mobile
+  venv/bin/python -B recomp/tools/mobile_archives.py --game "$GAME" --cap 256 --only "$G_SOUND" --out $W/mobile.part
+  rm -rf $W/mobile && mv $W/mobile.part $W/mobile
 fi
-if [ ! -f "work/mobile_s/Fallout - Textures2.bsa" ]; then
+if [ ! -f "$W/mobile_s/${G_STREAMED##*,}" ]; then
   step "streamed texture archives"
   venv/bin/python -B recomp/tools/mobile_archives.py --game "$GAME" --cap 256 \
-    --only "Fallout - Textures.bsa,Fallout - Textures2.bsa" --stream-list work/stream-list.txt --stream-cap 64 \
-    --out work/mobile_s.part
-  rm -rf work/mobile_s && mv work/mobile_s.part work/mobile_s
+    --only "$G_STREAMED" --stream-list $W/stream-list.txt --stream-cap 64 \
+    --out $W/mobile_s.part
+  rm -rf $W/mobile_s && mv $W/mobile_s.part $W/mobile_s
 fi
 
 # ---- 5. the ports folder --------------------------------------------------------------------------------------------
 step "assembling $OUT"
-F="$OUT/fnv"
-mkdir -p "$F/Data" "$F/docs/My Games/FalloutNV" "$F/docs/FalloutNV"
-llvm-objcopy --strip-debug "$BIN" "$F/fnv_a64gfx"
-cp -f game/FalloutNV.exe "$GAME/Fallout_default.ini" "$F/"
-cp -f scripts/device/play.sh "$F/play.sh"
+F="$OUT/$G_DIR"
+mkdir -p "$F/Data" "$F/docs/$G_DOCS" "$F/docs/$G_LOCAL"
+llvm-objcopy --strip-debug "$BIN" "$F/$G_BIN"
+cp -f "$G_GAMEDIR/$G_EXE" "$GAME/Fallout_default.ini" "$F/"
+cp -f "$G_SCRIPTS/play.sh" "$F/play.sh"
 cp -f "$TD/$TARGET.sh" "$F/target.conf"   # read by play.sh and the ports entry on the device
-cp -f "scripts/device/Fallout New Vegas.sh" "$OUT/Fallout New Vegas.sh"
-chmod +x "$F/fnv_a64gfx" "$F/play.sh" "$OUT/Fallout New Vegas.sh"
+cp -f "$G_SCRIPTS/$G_LAUNCHER" "$OUT/$G_LAUNCHER"
+chmod +x "$F/$G_BIN" "$F/play.sh" "$OUT/$G_LAUNCHER"
 if [ -n "$T_GLIBC" ]; then
   sh "$R/setup/fetch_glibc.sh" "$TC_DIR/aarch64-none-linux-gnu" "$F"
 else
@@ -345,25 +415,29 @@ fi
 copy() { cp -f --reflink=auto "$1" "$2"; }
 for f in "$GAME"/Data/*; do
   n=$(basename "$f")
-  case "$n" in
-    Video|*.txt|*.base) ;;                                    # Bink videos unsupported; .base = installer RAR artifacts (GOG)
-    "Fallout - Textures.bsa"|"Fallout - Textures2.bsa") copy "work/mobile_s/$n" "$F/Data/$n" ;;
-    "Fallout - Sound.bsa") copy "work/mobile/$n" "$F/Data/$n" ;;
-    *) if [ -d "$f" ]; then cp -rf --reflink=auto "$f" "$F/Data/"; else copy "$f" "$F/Data/$n"; fi ;;
-  esac
+  if [ -f "$W/mobile_s/$n" ]; then copy "$W/mobile_s/$n" "$F/Data/$n"       # streamed texture archives (same names)
+  elif [ -n "$G_SOUND" ] && [ "$n" = "$G_SOUND" ]; then copy "$W/mobile/$n" "$F/Data/$n"
+  else
+    case "$n" in
+      Video|*.txt|*.base) ;;                                  # Bink videos unsupported; .base = installer RAR artifacts (GOG)
+      *) if [ -d "$f" ]; then cp -rf --reflink=auto "$f" "$F/Data/"; else copy "$f" "$F/Data/$n"; fi ;;
+    esac
+  fi
 done
-copy work/textures2.etc2pack "$F/textures.etc2pack"
+copy $W/textures2.etc2pack "$F/textures.etc2pack"
 # the target's starting settings (the game's saved settings and the port's options, as on the tested device): a new
 # install starts with them; an installed game keeps its own (--deploy never overwrites docs/, a manual update
 # restores the backed-up docs/)
-if [ -d "$TD/$TARGET.settings" ]; then
-  cp -f "$TD/$TARGET.settings/FalloutPrefs.ini.port" "$TD/$TARGET.settings/port.ini" "$F/docs/My Games/FalloutNV/"
+# (New Vegas: setup/targets/<target>.settings/; Fallout 3: <target>.fo3.settings/, port.ini only so far)
+if [ -d "$TD/$TARGET.$G_SETTINGS" ]; then
+  for s in FalloutPrefs.ini.port port.ini; do
+    [ -f "$TD/$TARGET.$G_SETTINGS/$s" ] && cp -f "$TD/$TARGET.$G_SETTINGS/$s" "$F/docs/$G_DOCS/"
+  done
 fi
-P="$F/docs/FalloutNV/plugins.txt"
+P="$F/docs/$G_LOCAL/plugins.txt"
 if [ ! -f "$P" ]; then
   : > "$P"
-  for e in FalloutNV DeadMoney HonestHearts OldWorldBlues LonesomeRoad GunRunnersArsenal \
-           CaravanPack ClassicPack MercenaryPack TribalPack; do
+  for e in $G_PLUGINS; do
     [ -f "$F/Data/$e.esm" ] && printf '%s.esm\r\n' "$e" >> "$P"
   done
 fi
@@ -379,17 +453,17 @@ if [ -n "$DEPLOY" ]; then
     [ -n "$DEPLOY_PATH" ] || die "none of the ports folders ($T_PORTS_DIRS) exists on $DEPLOY; pass --deploy-path"
   fi
   echo "into $DEPLOY:$DEPLOY_PATH"
-  $SSH "$DEPLOY" "mkdir -p '$DEPLOY_PATH/fnv'" || die "cannot create $DEPLOY_PATH/fnv on $DEPLOY"
+  $SSH "$DEPLOY" "mkdir -p '$DEPLOY_PATH/$G_DIR'" || die "cannot create $DEPLOY_PATH/$G_DIR on $DEPLOY"
   RS="rsync -rt --no-perms --no-o --no-g --partial -e"
   # binary and launcher first (small), then the bulk data; --partial so an interrupted copy resumes
   GLIB=; [ -d "$F/glibc" ] && GLIB="$F/glibc/"
-  $RS "$SSH" "$F/fnv_a64gfx" "$F/play.sh" "$F/target.conf" $GLIB "$DEPLOY:$DEPLOY_PATH/fnv/"
-  $RS "$SSH" "$OUT/Fallout New Vegas.sh" "$DEPLOY:$DEPLOY_PATH/"
-  $RS "$SSH" --ignore-existing "$F/docs" "$DEPLOY:$DEPLOY_PATH/fnv/"   # never overwrites saves or settings
-  $RS "$SSH" "$F/Data" "$F/textures.etc2pack" "$F/FalloutNV.exe" "$F/Fallout_default.ini" "$DEPLOY:$DEPLOY_PATH/fnv/"
-  $SSH "$DEPLOY" "chmod +x '$DEPLOY_PATH/fnv/fnv_a64gfx' '$DEPLOY_PATH/fnv/play.sh' '$DEPLOY_PATH/Fallout New Vegas.sh' 2>/dev/null; true"
+  $RS "$SSH" "$F/$G_BIN" "$F/play.sh" "$F/target.conf" $GLIB "$DEPLOY:$DEPLOY_PATH/$G_DIR/"
+  $RS "$SSH" "$OUT/$G_LAUNCHER" "$DEPLOY:$DEPLOY_PATH/"
+  $RS "$SSH" --ignore-existing "$F/docs" "$DEPLOY:$DEPLOY_PATH/$G_DIR/"   # never overwrites saves or settings
+  $RS "$SSH" "$F/Data" "$F/textures.etc2pack" "$F/$G_EXE" "$F/Fallout_default.ini" "$DEPLOY:$DEPLOY_PATH/$G_DIR/"
+  $SSH "$DEPLOY" "chmod +x '$DEPLOY_PATH/$G_DIR/$G_BIN' '$DEPLOY_PATH/$G_DIR/play.sh' '$DEPLOY_PATH/$G_LAUNCHER' 2>/dev/null; true"
   echo
-  echo "Done. On the device, refresh the game list (or restart it) and start \"Fallout New Vegas\" from Ports."
+  echo "Done. On the device, refresh the game list (or restart it) and start \"${G_LAUNCHER%.sh}\" from Ports."
   exit 0
 fi
 cat <<EOF
@@ -397,10 +471,10 @@ cat <<EOF
 Finished ($T_DEVICE_NAME, $T_DISTRO_NAME). Now copy these two items to the SD card yourself, into the ports folder of
 the games partition ($PD on the device; the same place as other PortMaster-style ports):
 
-  $OUT/Fallout New Vegas.sh   ->  ports/Fallout New Vegas.sh
-  $OUT/fnv/                   ->  ports/fnv/
+  $OUT/$G_LAUNCHER   ->  ports/$G_LAUNCHER
+  $OUT/$G_DIR/   ->  ports/$G_DIR/
 
 (or run build.sh again with --deploy USER@HOST to copy them over ssh). Then put the card back in the device, refresh
-the game list (or restart it) and start "Fallout New Vegas" from Ports. README.md, "Copy to the SD card", has the
+the game list (or restart it) and start "${G_LAUNCHER%.sh}" from Ports. README.md, "Copy to the SD card", has the
 details. Do not share these files: they are made from your copy of the game.
 EOF

@@ -1,8 +1,9 @@
 @echo off
 rem Windows version of setup/update.sh: pulls the latest changes and rebuilds in WSL.
 rem
-rem usage: update.bat ["<Fallout New Vegas folder>"] ["<out folder>"] [--device NAME --distro NAME]
-rem   Without a folder it asks (and suggests the one it found). First run needs --device/--distro
+rem usage: update.bat ["<game folder>"] ["<out folder>"] [--game fnv^|fo3] [--device NAME --distro NAME]
+rem   It first asks which game (unless --game, FNV_BUILD_GAME or the folder given says it), then, without a
+rem   folder, where the game is (and suggests the one it found). First run needs --device/--distro
 rem   (./build.sh --list shows them); later runs reuse the saved choices.
 setlocal EnableExtensions
 
@@ -11,8 +12,10 @@ set "GAME="
 set "OUT="
 set "FNV_DEVICE="
 set "FNV_DISTRO="
+set "GID=%FNV_BUILD_GAME%"
 :parse
 if "%~1"=="" goto :parsed
+if /i "%~1"=="--game" ( set "GID=%~2" & shift & shift & goto :parse )
 if /i "%~1"=="--device" ( set "FNV_DEVICE=%~2" & shift & shift & goto :parse )
 if /i "%~1"=="--distro" ( set "FNV_DISTRO=%~2" & shift & shift & goto :parse )
 if not defined GAME ( set "GAME=%~1" & shift & goto :parse )
@@ -22,25 +25,66 @@ goto :parse
 :parsed
 
 set "ASKED="
+rem ---- which game: --game / FNV_BUILD_GAME, else the folder given, else ask (the first question)
+if not defined GID if defined GAME if exist "%GAME%\Fallout3.exe" set "GID=fo3"
+if not defined GID if defined GAME if exist "%GAME%\FalloutNV.exe" set "GID=fnv"
+if defined GID goto :havegid
+set "ASKED=1"
+echo Which game are you updating?
+echo   1) Fallout: New Vegas
+echo   2) Fallout 3 (Game of the Year Edition)
+:askgid
+set "A="
+set /p "A=Game [1-2]: "
+if "%A%"=="1" set "GID=fnv"
+if "%A%"=="2" set "GID=fo3"
+if not defined GID goto :askgid
+:havegid
+if /i "%GID%"=="fnv" goto :gfnv
+if /i "%GID%"=="fo3" goto :gfo3
+echo error: unknown game "%GID%" (fnv or fo3)
+goto :fail
+:gfnv
+set "GID=fnv"
+set "GNAME=Fallout: New Vegas"
+set "GFOLDER=Fallout New Vegas"
+set "GEXE=FalloutNV.exe"
+set "GDIR1=Fallout New Vegas"
+set "GDIR2=Fallout New Vegas"
+set "GOUT=fnv"
+goto :gset
+:gfo3
+set "GID=fo3"
+set "GNAME=Fallout 3"
+set "GFOLDER=Fallout 3"
+set "GEXE=Fallout3.exe"
+set "GDIR1=Fallout 3 goty"
+set "GDIR2=Fallout 3"
+set "GOUT=fo3"
+:gset
+set "FNV_BUILD_GAME=%GID%"
+
 if defined GAME goto :havegame
 set "ASKED=1"
 set "FOUND="
 set "STEAM="
 for /f "tokens=2,*" %%A in ('reg query "HKCU\Software\Valve\Steam" /v SteamPath 2^>nul ^| find "SteamPath"') do set "STEAM=%%B"
 if defined STEAM set "STEAM=%STEAM:/=\%"
-if defined STEAM if exist "%STEAM%\steamapps\common\Fallout New Vegas\FalloutNV.exe" set "FOUND=%STEAM%\steamapps\common\Fallout New Vegas"
-if not defined FOUND if exist "%ProgramFiles(x86)%\Steam\steamapps\common\Fallout New Vegas\FalloutNV.exe" set "FOUND=%ProgramFiles(x86)%\Steam\steamapps\common\Fallout New Vegas"
-echo Where is Fallout: New Vegas installed?
+if defined STEAM if exist "%STEAM%\steamapps\common\%GDIR1%\%GEXE%" set "FOUND=%STEAM%\steamapps\common\%GDIR1%"
+if defined STEAM if not defined FOUND if exist "%STEAM%\steamapps\common\%GDIR2%\%GEXE%" set "FOUND=%STEAM%\steamapps\common\%GDIR2%"
+if not defined FOUND if exist "%ProgramFiles(x86)%\Steam\steamapps\common\%GDIR1%\%GEXE%" set "FOUND=%ProgramFiles(x86)%\Steam\steamapps\common\%GDIR1%"
+if not defined FOUND if exist "%ProgramFiles(x86)%\Steam\steamapps\common\%GDIR2%\%GEXE%" set "FOUND=%ProgramFiles(x86)%\Steam\steamapps\common\%GDIR2%"
+echo Where is %GNAME% installed?
 if defined FOUND echo Found: "%FOUND%"  - press Enter to use it
-set /p "GAME=Fallout New Vegas folder: "
+set /p "GAME=%GFOLDER% folder: "
 if not defined GAME set "GAME=%FOUND%"
 
 :havegame
 if not defined GAME goto :usage
 set "GAME=%GAME:"=%"
 if "%GAME:~-1%"=="\" set "GAME=%GAME:~0,-1%"
-if not exist "%GAME%\FalloutNV.exe" (
-  echo error: "%GAME%" is not a Fallout New Vegas folder ^(no FalloutNV.exe^)
+if not exist "%GAME%\%GEXE%" (
+  echo error: "%GAME%" is not a %GNAME% folder ^(no %GEXE%^)
   goto :fail
 )
 if not defined OUT set "OUT=%REPO%\output"
@@ -49,7 +93,7 @@ if not exist "%OUT%\" mkdir "%OUT%" || goto :fail
 for %%I in ("%OUT%") do set "OUT=%%~fI"
 
 where wsl.exe >nul 2>&1 || goto :nowsl
-set "WSLENV=FNV_JOBS:FNV_SKIP_DATA:FNV_DEVICE:FNV_DISTRO:%WSLENV%"
+set "WSLENV=FNV_JOBS:FNV_SKIP_DATA:FNV_DEVICE:FNV_DISTRO:FNV_BUILD_GAME:%WSLENV%"
 call "%REPO%\setup\wsl_distro.bat"
 if not defined WSLD goto :nodistro
 
@@ -63,14 +107,14 @@ wsl.exe -d "%WSLD%" --cd "%REPO%" -e bash setup/wsl.sh update "%GAME%" "%OUT%" "
 
 echo.
 echo ==========================================================================================
-echo  Done. Copy %OUT%\Fallout New Vegas.sh and %OUT%\fnv to the SD card again (the binary
-echo  in fnv\ is new; your saves and settings in fnv\docs are not touched by the build).
+echo  Done. Copy %OUT%\%GFOLDER%.sh and %OUT%\%GOUT% to the SD card again (the binary
+echo  in %GOUT%\ is new; your saves and settings in %GOUT%\docs are not touched by the build).
 echo ==========================================================================================
 if defined ASKED pause
 exit /b 0
 
 :usage
-echo usage: update.bat ["<Fallout New Vegas folder>"] ["<out folder>"] [--device NAME --distro NAME]
+echo usage: update.bat ["<game folder>"] ["<out folder>"] [--game fnv^|fo3] [--device NAME --distro NAME]
 goto :fail
 
 :nowsl

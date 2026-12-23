@@ -15,6 +15,7 @@
 #include <atomic>
 #include <chrono>
 #include <map>
+#include <execinfo.h>
 #include <unordered_map>
 #include <unordered_set>
 #include <mutex>
@@ -35,6 +36,37 @@ volatile uint32_t g_present_count;
 uint64_t g_pal_vb_creates;           // CreateVertexBuffer calls (FNV_HOOK_STATS diagnosis)
 volatile uint32_t g_draw_stats[2];  // draw calls and primitives (DrawPrimitive/DrawIndexedPrimitive), for host logs  // every Present, renderer or not (host_linux.cpp's benchmark reads it)
 void waitstats_frame(uint64_t frames, uint64_t frame_us, uint64_t render_wait_us);   // pal_kernel.cpp
+// set by an engine hook around a pass whose draws should not reach the GPU (Skyrim: the shadow passes, tes5_hooks.cpp);
+// the draws return D3D_OK, clears and state changes still go through
+volatile bool g_pal_skip_draws = false;
+bool g_pal_skip_rt = false;   // draws into render target 0 dropped: the R32F depth copy (below) or FNV_SKIP_RT_FMT (test)
+uint32_t g_pal_dropped_rt = 0;   // draws dropped by g_pal_skip_rt (diagnostics; FNV_SKIP_RT_FMT=<D3DFORMAT>: draws into such a target 0 dropped, test)
+
+// ---- Skyrim's R32F depth pass replaced by a depth copy (FNV_DEPTH_COPY, default on for Skyrim) -------------------------
+// After its opaque pass Skyrim draws the whole scene again into a full-size R32F target (~1,650 draws), whose pixel
+// shader writes clip z / clip w: the D3D depth the main view's depth buffer already holds. Soft particles and water
+// read it. Here the draws into it are dropped and, when the game leaves the target, the renderer copies the main depth
+// into it (OP_DEPTH_COPY). The main depth: the depth surface with the most draws this frame (a 1-draw pass binds
+// another just before), of the target's size.
+static uint32_t g_ds_run = 0, g_ds_best = 0, g_ds_best_n = 0;   // draws since the depth surface changed; the busiest this frame
+static uint32_t g_dc_dst = 0, g_dc_src = 0;                      // an R32F depth target is bound: copy into it on leaving
+static bool g_dc_done = false;                                   // copied this frame: later binds draw as usual (the game
+                                                                 // clears the main depth for first-person, then adds ~14 draws)
+static bool depth_copy_on()
+{
+#ifdef FNV_GAME_TES5
+    static const bool on = !(getenv("FNV_DEPTH_COPY") && !atoi(getenv("FNV_DEPTH_COPY")));
+#else
+    static const bool on = getenv("FNV_DEPTH_COPY") && atoi(getenv("FNV_DEPTH_COPY"));
+#endif
+    return on;
+}
+static void ds_changed(uint32_t old_ds)
+{
+    if (g_ds_run > g_ds_best_n) { g_ds_best_n = g_ds_run; g_ds_best = old_ds; }
+    g_ds_run = 0;
+}
+void fnv_host_dump_guest_stack(FnvCpu& s, int max);   // host_linux.cpp (FNV_RT_BT)
 int fnv_fps_cap();                          // fnv_hooks.cpp: Settings > Display > FPS Cap (0 = none)
 extern "C" uint64_t* fnv_present_stats() { return (uint64_t*)g_present_stats; }
 
@@ -175,7 +207,8 @@ struct Tex                                  // textures, and standalone surfaces
     uint32_t ld(uint32_t l) const { return depth >> l ? depth >> l : 1; }
 };
 struct Surf { Tex* tex; uint32_t face, level; };
-struct Buf { uint32_t id, size, kind, usage, pool, fvf, fmt, mem; bool locked = false; uint32_t lo = 0, lsize = 0; uint32_t obj; Device* dev; bool keep = false; };
+struct Buf { uint32_t id, size, kind, usage, pool, fvf, fmt, mem; bool locked = false; uint32_t lo = 0, lsize = 0; uint32_t obj; Device* dev; bool keep = false;
+             uint32_t lflags = 0; };   // the last Lock's flags (D3DLOCK_DISCARD 0x2000 / NOOVERWRITE 0x1000: OP_UPLOAD_BUFFER id bits)
 struct Shader { uint32_t id, stage, tokens, bytes; uint32_t obj; Device* dev; const std::string* name = nullptr; };
 // Shader quality Low (FNV_PS_FLAT=1 / port.ini shaders=low; default off): the lit-object pixel shaders below sample s1
 // only as a tangent-space normal map (rgb * 2 - 1, normalised, dotted with the light vectors; alpha never read: checked
@@ -356,8 +389,27 @@ void unlock_rect(Tex* t, uint32_t face, uint32_t level)
     if (L.locked && t->kind != 4) upload_level(t, face, level, L.lx, L.ly, L.lw, L.lh);
     L.locked = false;
 }
-void sf_LockRect(FnvCpu& s) { Surf* sf = surf(s); lock_rect(sf->tex, sf->face, sf->level, A(1), A(2), A(3)); RET(0, 4); }
-void sf_UnlockRect(FnvCpu& s) { Surf* sf = surf(s); unlock_rect(sf->tex, sf->face, sf->level); RET(0, 1); }
+void tex_log(const char* what, const Tex* a, const Tex* b, uint32_t extra, uint32_t caller);
+bool tex_log_on();
+void sf_LockRect(FnvCpu& s)
+{
+    Surf* sf = surf(s);
+    if (tex_log_on()) tex_log("SurfLockRect", sf->tex, nullptr, A(3), M32(s.esp));
+    lock_rect(sf->tex, sf->face, sf->level, A(1), A(2), A(3));
+    RET(0, 4);
+}
+void sf_UnlockRect(FnvCpu& s)
+{
+    Surf* sf = surf(s);
+    if (tex_log_on())
+    {
+        Level& L = sf->tex->lv[sf->face * sf->tex->levels + sf->level];
+        const uint8_t* p = (const uint8_t*)(uintptr_t)L.mem;
+        tex_log("SurfUnlockRect", sf->tex, nullptr, p ? p[0] | p[1] << 8 | p[2] << 16 | (uint32_t)p[3] << 24 : 0, M32(s.esp));
+    }
+    unlock_rect(sf->tex, sf->face, sf->level);
+    RET(0, 1);
+}
 void sf_GetContainer(FnvCpu& s)
 {
     Surf* sf = surf(s);
@@ -428,7 +480,9 @@ bool tex_log_on() { static const bool on = getenv("FNV_TEX_LOG") != nullptr; ret
 void tex_log(const char* what, const Tex* a, const Tex* b, uint32_t extra, uint32_t caller)
 {
     static std::atomic<int> n;
-    if (!tex_log_on() || !((a && a->w == 512) || (b && b->w == 512)) || n++ > 150) return;
+    // FNV_TEX_LOG=<width>: textures of that width (an empty or 0 value: 512)
+    static const uint32_t lw = getenv("FNV_TEX_LOG") && atoi(getenv("FNV_TEX_LOG")) > 0 ? (uint32_t)atoi(getenv("FNV_TEX_LOG")) : 512;
+    if (!tex_log_on() || !((a && a->w == lw) || (b && b->w == lw)) || n++ > 150) return;
     char m[200];
     snprintf(m, sizeof m, "[tex] %s %u(%ux%u fmt %u lv %u use %#x pool %u kind %u)%s%u(%ux%u fmt %u kind %u) x %#x from %08x\n", what,
              a ? a->id : 0, a ? a->w : 0, a ? a->h : 0, a ? a->fmt : 0, a ? a->levels : 0, a ? a->usage : 0, a ? a->pool : 0,
@@ -436,7 +490,17 @@ void tex_log(const char* what, const Tex* a, const Tex* b, uint32_t extra, uint3
     fnv_host_log(m);
 }
 void tx_LockRect(FnvCpu& s) { Tex* t = tex(s); tex_log("LockRect", t, nullptr, A(1), M32(s.esp)); if (A(1) >= t->levels) RET(D3DERR_INVALIDCALL, 5); lock_rect(t, 0, A(1), A(2), A(3), A(4)); RET(0, 5); }
-void tx_UnlockRect(FnvCpu& s) { Tex* t = tex(s); if (A(1) < t->levels) unlock_rect(t, 0, A(1)); RET(0, 2); }
+void tx_UnlockRect(FnvCpu& s)
+{
+    Tex* t = tex(s);
+    if (tex_log_on() && A(1) < t->levels && t->lv[A(1)].mem)
+    {
+        const uint8_t* p = (const uint8_t*)(uintptr_t)t->lv[A(1)].mem;
+        tex_log("UnlockRect", t, nullptr, p[0] | p[1] << 8 | p[2] << 16 | (uint32_t)p[3] << 24, M32(s.esp));
+    }
+    if (A(1) < t->levels) unlock_rect(t, 0, A(1));
+    RET(0, 2);
+}
 void cu_LockRect(FnvCpu& s) { Tex* t = tex(s); if (A(2) >= t->levels) RET(D3DERR_INVALIDCALL, 6); lock_rect(t, A(1), A(2), A(3), A(4), A(5)); RET(0, 6); }
 void cu_UnlockRect(FnvCpu& s) { Tex* t = tex(s); if (A(2) < t->levels) unlock_rect(t, A(1), A(2)); RET(0, 3); }
 void vt_LockBox(FnvCpu& s)
@@ -543,7 +607,7 @@ void bf_Lock(FnvCpu& s)
     }
     if (!size || off + size > b->size) { size = b->size - (off < b->size ? off : 0); }
     b->locked = !(flags & 0x10);
-    b->lo = off; b->lsize = size;
+    b->lo = off; b->lsize = size; b->lflags = flags;
     if (!b->mem)
     {                                                 // dropped after its last upload (buf_drops)
         b->mem = low_u32(low_calloc(1, b->size ? b->size : 4));
@@ -561,7 +625,8 @@ void bf_Unlock(FnvCpu& s)
 {
     Buf* b = bufo(s);
     if (b->locked && b->lsize)
-        emit(OP_UPLOAD_BUFFER, {b->id, b->lo, b->lsize}, (const void*)(uintptr_t)(b->mem + b->lo), b->lsize);
+        emit(OP_UPLOAD_BUFFER, {b->id | (b->lflags & 0x2000 ? kUpDiscard : 0u) | (b->lflags & 0x1000 ? kUpNoOverwrite : 0u), b->lo, b->lsize},
+             (const void*)(uintptr_t)(b->mem + b->lo), b->lsize);
     b->locked = false;
     if (buf_drops(b))
     {
@@ -757,6 +822,8 @@ void dv_Present(FnvCpu& s)
     if (g_ring.enabled)
     {
         emit(OP_PRESENT, {d->frame});
+        g_ds_run = g_ds_best = g_ds_best_n = 0;
+        g_dc_done = false;
         __atomic_add_fetch(&g_ring.frames_sent, 1, __ATOMIC_RELEASE);
         // stay at most one frame ahead of the renderer: the page releases one frame per screen refresh
         // (web/recomp/index.html pace()), and every frame queued beyond that is 17 ms of late input
@@ -896,11 +963,96 @@ void copy_surface_data(uint32_t src, uint32_t dst)
     memcpy((void*)(uintptr_t)mb, (void*)(uintptr_t)ma, La.bytes < Lb.bytes ? La.bytes : Lb.bytes);
     upload_level(b->tex, b->face, b->level, 0, 0, b->tex->lw(b->level), b->tex->lh(b->level));
 }
+// UpdateSurface(src, const RECT* src_rect, dst, const POINT* dst_point): the source rectangle (null: all of it) to the
+// destination point (null: 0,0), row by row with each level's own pitch (block formats in whole 4x4 blocks); only that
+// rectangle is uploaded. Skyrim's Scaleform fills its 1024x1024 A8 glyph cache this way, one glyph at a time from a
+// 512x512 system-memory surface: copying the whole source to 0,0 left only the newest glyph (no menu text).
 void dv_UpdateSurface(FnvCpu& s)
 {
     if (tex_log_on()) tex_log("UpdateSurface", ((Surf*)com_host(A(1)))->tex, ((Surf*)com_host(A(3)))->tex, 0, M32(s.esp));
-    copy_surface_data(A(1), A(3));
+    Surf* a = (Surf*)com_host(A(1));
+    Surf* b = (Surf*)com_host(A(3));
+    const uint32_t r = A(2), pt = A(4);
+    if (!a || !b || a->tex->fmt != b->tex->fmt) { copy_surface_data(A(1), A(3)); RET(0, 5); return; }
+    Tex* ta = a->tex; Tex* tb = b->tex;
+    uint32_t sx = 0, sy = 0, w = ta->lw(a->level), h = ta->lh(a->level), dx = 0, dy = 0;
+    if (r) { sx = M32(r); sy = M32(r + 4); w = M32(r + 8) - sx; h = M32(r + 12) - sy; }
+    if (pt) { dx = M32(pt); dy = M32(pt + 4); }
+    const uint32_t dw = tb->lw(b->level), dh = tb->lh(b->level), sw = ta->lw(a->level), sh = ta->lh(a->level);
+    if (sx >= sw || sy >= sh || dx >= dw || dy >= dh) { RET(0, 5); return; }
+    w = std::min({w, sw - sx, dw - dx}); h = std::min({h, sh - sy, dh - dy});
+    const uint32_t ma = level_mem(ta, a->face, a->level), mb = level_mem(tb, b->face, b->level);
+    Level& La = ta->lv[a->face * ta->levels + a->level];
+    Level& Lb = tb->lv[b->face * tb->levels + b->level];
+    uint32_t bb;
+    const bool block = is_block(ta->fmt, &bb);
+    const uint32_t unit = block ? 4 : 1, ub = block ? bb : bytes_per_pixel(ta->fmt);
+    const uint32_t cols = (w + unit - 1) / unit, rows = (h + unit - 1) / unit;
+    for (uint32_t k = 0; k < rows; ++k)
+        memcpy((void*)(uintptr_t)(mb + (dy / unit + k) * Lb.pitch + (dx / unit) * ub),
+               (const void*)(uintptr_t)(ma + (sy / unit + k) * La.pitch + (sx / unit) * ub), (size_t)cols * ub);
+    upload_level(tb, b->face, b->level, dx, dy, w, h);
     RET(0, 5);
+}
+// D3DXLoadSurfaceFromMemory(dst surface, dst palette, dst rect, src memory, src format, src pitch, src palette,
+// src rect, filter, colour key): Skyrim's Scaleform fills its gradient textures (256x1, default pool: the console's
+// background, menu fills) this way; it was an unimplemented import, so they kept no pixels (GLES drew them
+// transparent, Vulkan opaque black). Same-format copies and the 32-bit / A8 conversions, point-sampled when the
+// rectangles differ in size; palettes and colour keys are not supported (logged).
+void d3dx_load_surface_from_memory(FnvCpu& s)
+{
+    Surf* d = A(0) ? (Surf*)com_host(A(0)) : nullptr;
+    const uint32_t drect = A(2), src = A(3), sfmt = A(4), spitch = A(5), srect = A(7), key = A(9);
+    static int logged;
+    if (!d || !src || !srect) { RET(D3DERR_INVALIDCALL, 10); return; }
+    Tex* t = d->tex;
+    const uint32_t dfmt = t->fmt, lw = t->lw(d->level), lh = t->lh(d->level);
+    uint32_t dx = 0, dy = 0, dw = lw, dh = lh;
+    if (drect) { dx = M32(drect); dy = M32(drect + 4); dw = M32(drect + 8) - dx; dh = M32(drect + 12) - dy; }
+    const uint32_t sx = M32(srect), sy = M32(srect + 4), sw = M32(srect + 8) - sx, sh = M32(srect + 12) - sy;
+    uint32_t bb;
+    const bool ok_fmt = !is_block(dfmt, &bb) && !is_block(sfmt, &bb) &&
+                        (sfmt == dfmt || ((sfmt == 21 || sfmt == 22 || sfmt == 32) && (dfmt == 21 || dfmt == 22 || dfmt == 28)) ||
+                         (sfmt == 28 && (dfmt == 21 || dfmt == 22)));
+    if (!ok_fmt || key || !dw || !dh || !sw || !sh || dx + dw > lw || dy + dh > lh)
+    {
+        if (logged++ < 10)
+        {
+            char m[200];
+            snprintf(m, sizeof m, "[d3dx] LoadSurfaceFromMemory %u -> %u (%ux%u -> %ux%u, key %#x): not supported\n", sfmt, dfmt, sw, sh, dw, dh, key);
+            fnv_host_log(m);
+        }
+        RET(0, 10);
+        return;
+    }
+    const uint32_t mem = level_mem(t, d->face, d->level);
+    Level& L = t->lv[d->face * t->levels + d->level];
+    const uint32_t sb = bytes_per_pixel(sfmt), db = bytes_per_pixel(dfmt);
+    for (uint32_t y = 0; y < dh; ++y)
+    {
+        const uint32_t yy = sy + (uint32_t)((uint64_t)y * sh / dh);
+        const uint8_t* srow = (const uint8_t*)(uintptr_t)(src + yy * spitch);
+        uint8_t* drow = (uint8_t*)(uintptr_t)(mem + (dy + y) * L.pitch) + dx * db;
+        for (uint32_t x = 0; x < dw; ++x)
+        {
+            const uint8_t* sp = srow + (sx + (uint32_t)((uint64_t)x * sw / dw)) * sb;
+            uint8_t* dp = drow + x * db;
+            if (sfmt == dfmt) memcpy(dp, sp, db);
+            else if (dfmt == 28) dp[0] = sfmt == 22 ? 255 : sp[3];                              // ARGB / ABGR -> A8
+            else if (sfmt == 28) { dp[0] = dp[1] = dp[2] = 0; dp[3] = sp[0]; }                // A8 -> ARGB
+            else if (sfmt == 32) { dp[0] = sp[2]; dp[1] = sp[1]; dp[2] = sp[0]; dp[3] = dfmt == 22 ? 255 : sp[3]; }   // ABGR (R,G,B,A bytes) -> ARGB
+            else { memcpy(dp, sp, 3); dp[3] = sfmt == 22 ? 255 : sp[3]; }                       // ARGB <-> XRGB
+        }
+    }
+    upload_level(t, d->face, d->level, dx, dy, dw, dh);
+    if (tex_log_on() && logged++ < 40)
+    {
+        char m[200];
+        snprintf(m, sizeof m, "[d3dx] LoadSurfaceFromMemory tex %u %ux%u fmt %u <- fmt %u %ux%u, first texel %08x, last %08x\n", t->id, dw, dh,
+                 dfmt, sfmt, sw, sh, M32(mem + dy * L.pitch + dx * db), M32(mem + (dy + dh - 1) * L.pitch + (dx + dw - 1) * db));
+        fnv_host_log(m);
+    }
+    RET(0, 10);
 }
 void dv_UpdateTexture(FnvCpu& s)
 {
@@ -956,7 +1108,44 @@ void dv_SetRenderTarget(FnvCpu& s)
     if (d->rt[i]) release(d->rt[i]);
     d->rt[i] = o;
     uint32_t f, l, id = tex_id_of_surface(o, &f, &l);
+    // FNV_RT_BT=<texture id>: the guest call stack of the first binds of that render target (which engine pass draws it)
+    static const std::string rt_bt = getenv("FNV_RT_BT") ? std::string(",") + getenv("FNV_RT_BT") + "," : std::string();
+    if (!rt_bt.empty() && rt_bt.find("," + std::to_string(id) + ",") != std::string::npos)
+    {
+        static std::map<uint32_t, int> shown;
+        if (shown[id]++ < 2)
+        {
+            char b[80];
+            snprintf(b, sizeof b, "[d3d9] SetRenderTarget(%u, texture %u): guest stack\n", i, id);
+            fnv_host_log(b);
+            // exact chain: host return addresses (lifted functions are host functions; symbolize offline)
+            void* bt[40];
+            int nb = backtrace(bt, 40);
+            std::string l = "[d3d9]   host pcs";
+            for (int k = 1; k < nb; ++k) { char h[24]; snprintf(h, sizeof h, " %p", bt[k]); l += h; }
+            l += "\n";
+            fnv_host_log(l.c_str());
+        }
+    }
+    if (i == 0 && g_dc_dst) { emit(OP_DEPTH_COPY, {g_dc_dst, g_dc_src}); g_dc_dst = 0; }   // leaving the R32F depth target
     emit(OP_SET_TARGET, {i, id, f, l});
+    if (i == 0)
+    {
+        static const int skip_fmt = getenv("FNV_SKIP_RT_FMT") ? atoi(getenv("FNV_SKIP_RT_FMT")) : -1;
+        g_pal_skip_rt = skip_fmt >= 0 && o && (int)((Surf*)com_host(o))->tex->fmt == skip_fmt;
+        if (o && depth_copy_on() && !g_dc_done && ((Surf*)com_host(o))->tex->fmt == 114u)   // D3DFMT_R32F
+        {
+            if (g_ds_run > g_ds_best_n) { g_ds_best_n = g_ds_run; g_ds_best = d->ds; }
+            Tex* t = ((Surf*)com_host(o))->tex;
+            Tex* z = g_ds_best ? ((Surf*)com_host(g_ds_best))->tex : nullptr;
+            if (z && z->w == t->w && z->h == t->h && g_ds_best_n >= 100)
+            {
+                g_dc_dst = id; g_dc_src = z->id;
+                g_pal_skip_rt = true;
+                g_dc_done = true;
+            }
+        }
+    }
     if (i == 0 && o)
     {                                                          // D3D9 resets the viewport to the new target
         Surf* sf = (Surf*)com_host(o);
@@ -981,6 +1170,7 @@ void dv_SetDepthStencilSurface(FnvCpu& s)
     uint32_t o = A(1);
     if (o) ++M32(o + 8);
     if (d->ds) release(d->ds);
+    if (o != d->ds) ds_changed(d->ds);
     d->ds = o;
     uint32_t f, l;
     emit(OP_SET_DEPTH, {tex_id_of_surface(o, &f, &l)});
@@ -1233,6 +1423,7 @@ void ps_stat(Device* d)
 }
 void count_draw(uint32_t prims)
 {
+    ++g_ds_run;
     __atomic_add_fetch(&g_draw_stats[0], 1u, __ATOMIC_RELAXED);
     __atomic_add_fetch(&g_draw_stats[1], prims, __ATOMIC_RELAXED);
 }
@@ -1240,10 +1431,27 @@ void count_draw(uint32_t prims)
 // renderer has, so draws outside passes go back to 0 (unknown)
 uint32_t g_tex_need = 0, g_tex_need_sent = 0;
 inline void sync_tex_need() { if (g_tex_need != g_tex_need_sent) { emit(OP_TEX_NEED, {g_tex_need}); g_tex_need_sent = g_tex_need; } }
-void dv_DrawPrimitive(FnvCpu& s) { sync_tex_need(); if (g_ps_stats) ps_stat(D(s)); count_draw(A(3)); emit(OP_DRAW, {A(1), A(2), A(3)}); RET(0, 4); }
-void dv_DrawIndexedPrimitive(FnvCpu& s) { if (g_batch_sim && batch_skip(D(s), A(1))) { RET(0, 7); return; } sync_tex_need(); if (g_ps_stats) ps_stat(D(s)); if (g_batch_stats) batch_stat(D(s), A(1), A(2), A(3), A(4), A(5), A(6)); count_draw(A(6)); emit(OP_DRAW_INDEXED, {A(1), A(2), A(3), A(4), A(5), A(6)}); RET(0, 7); }
+void dv_DrawPrimitive(FnvCpu& s) { if (g_pal_skip_draws || g_pal_skip_rt) { g_pal_dropped_rt += g_pal_skip_rt; RET(0, 4); return; } sync_tex_need(); if (g_ps_stats) ps_stat(D(s)); count_draw(A(3)); emit(OP_DRAW, {A(1), A(2), A(3)}); RET(0, 4); }
+// FNV_DRAW_BT=<texture ids>: the host call chain of the first draws into those render targets (symbolize offline)
+static void draw_bt(Device* d)
+{
+    static const std::string want = getenv("FNV_DRAW_BT") ? std::string(",") + getenv("FNV_DRAW_BT") + "," : std::string();
+    if (want.empty() || !d->rt[0]) return;
+    uint32_t f, l, id = tex_id_of_surface(d->rt[0], &f, &l);
+    if (want.find("," + std::to_string(id) + ",") == std::string::npos) return;
+    static std::map<uint32_t, int> shown;
+    if (shown[id]++ >= 6) return;
+    void* bt[40];
+    int nb = backtrace(bt, 40);
+    std::string m = "[d3d9] draw into texture " + std::to_string(id) + ": host pcs";
+    for (int k = 1; k < nb; ++k) { char h[24]; snprintf(h, sizeof h, " %p", bt[k]); m += h; }
+    m += "\n";
+    fnv_host_log(m.c_str());
+}
+void dv_DrawIndexedPrimitive(FnvCpu& s) { if (g_pal_skip_draws || g_pal_skip_rt) { g_pal_dropped_rt += g_pal_skip_rt; RET(0, 7); return; } draw_bt(D(s)); if (g_batch_sim && batch_skip(D(s), A(1))) { RET(0, 7); return; } sync_tex_need(); if (g_ps_stats) ps_stat(D(s)); if (g_batch_stats) batch_stat(D(s), A(1), A(2), A(3), A(4), A(5), A(6)); count_draw(A(6)); emit(OP_DRAW_INDEXED, {A(1), A(2), A(3), A(4), A(5), A(6)}); RET(0, 7); }
 void dv_DrawPrimitiveUP(FnvCpu& s)
 {
+    if (g_pal_skip_draws || g_pal_skip_rt) { g_pal_dropped_rt += g_pal_skip_rt; RET(0, 5); return; }
     uint32_t type = A(1), count = A(2), data = A(3), stride = A(4);
     uint32_t bytes = prim_vertices(type, count) * stride;
     sync_tex_need();
@@ -1255,6 +1463,7 @@ void dv_DrawPrimitiveUP(FnvCpu& s)
 }
 void dv_DrawIndexedPrimitiveUP(FnvCpu& s)
 {
+    if (g_pal_skip_draws || g_pal_skip_rt) { g_pal_dropped_rt += g_pal_skip_rt; RET(0, 9); return; }
     uint32_t type = A(1), minidx = A(2), nverts = A(3), count = A(4), idx = A(5), fmt = A(6), verts = A(7), stride = A(8);
     uint32_t isz = fmt == 102 ? 4 : 2;
     uint32_t ibytes = prim_vertices(type, count) * isz, vbytes = (minidx + nverts) * stride;
@@ -1372,6 +1581,13 @@ uint32_t new_shader(Device* d, uint32_t stage, uint32_t tokens)
     if (stage == 1 && ps_trivial(sh->name)) flags |= 0x200u;
     if (stage == 1 && ps_flat(sh->name)) flags |= 0x400u;
     emit(OP_CREATE_SHADER, {sh->id, stage | flags, h[0], h[1], h[2], h[3], h[4], n * 4}, gbuf(tokens), n * 4);
+    static const bool names = getenv("FNV_SHADER_NAMES") != nullptr;   // the renderer's shader ids ([vkt] "vs N ps N") -> package names
+    if (names)
+    {
+        char b[160];
+        snprintf(b, sizeof b, "[shader] id %u %s %s (%u tokens)\n", sh->id, stage ? "ps" : "vs", sh->name ? sh->name->c_str() : "?", n);
+        fnv_host_log(b);
+    }
     return sh->obj;
 }
 void dv_CreateVertexShader(FnvCpu& s) { M32(A(2)) = new_shader(D(s), 0, A(1)); RET(0, 3); }
@@ -1792,3 +2008,5 @@ void pal_d3d9_occ_mark()
     emit(OP_OCC_MARK, {});
 #endif
 }
+
+void pal_d3dx_load_surface_from_memory(FnvCpu& s) { d3dx_load_surface_from_memory(s); }   // pal_d3dx.cpp table

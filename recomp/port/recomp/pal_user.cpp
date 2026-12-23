@@ -241,8 +241,9 @@ void c_ImageList_LoadImageA(FnvCpu& s) { RET(0, 7); }
 void c_ImageList_Destroy(FnvCpu& s) { RET(1, 1); }
 void sh_CommandLineToArgvW(FnvCpu& s)
 {
-    // argv = {"FalloutNV.exe"}: an array of pointers followed by the strings, freed by LocalFree in the game
-    static uint16_t arg0[] = {'F', 'a', 'l', 'l', 'o', 'u', 't', 'N', 'V', '.', 'e', 'x', 'e', 0};
+    // argv = {the exe's name}: an array of pointers followed by the strings, freed by LocalFree in the game
+    static uint16_t arg0[32];
+    if (!arg0[0]) for (int i = 0; FNV_EXE_NAME[i]; ++i) arg0[i] = (uint8_t)FNV_EXE_NAME[i];
     uint32_t* argv = (uint32_t*)low_calloc(2, 4);
     argv[0] = (uint32_t)(uintptr_t)arg0;
     if (A(1)) M32(A(1)) = 1;
@@ -472,6 +473,55 @@ void b_void2(FnvCpu& s) { RET(0, 2); }
 void b_BinkCopyToBufferRect(FnvCpu& s) { RET(0, 11); }
 
 // ---- XInput: one gamepad (the browser's, or SDL's on Linux: fnv_gamepad), with the XINPUT_STATE layout ------------------
+// ---- keyboard layout (US): Skyrim turns DirectInput scan codes into text itself (console, name entry) through
+// MapVirtualKeyA (scan code -> virtual key) and ToUnicode (virtual key -> character)
+const uint8_t kScanToVk[0x3a] = {
+    0, 0x1b, '1', '2', '3', '4', '5', '6', '7', '8', '9', '0', 0xbd, 0xbb, 0x08, 0x09,                      // 00-0f
+    'Q', 'W', 'E', 'R', 'T', 'Y', 'U', 'I', 'O', 'P', 0xdb, 0xdd, 0x0d, 0x11, 'A', 'S',                   // 10-1f
+    'D', 'F', 'G', 'H', 'J', 'K', 'L', 0xba, 0xde, 0xc0, 0x10, 0xdc, 'Z', 'X', 'C', 'V',                  // 20-2f
+    'B', 'N', 'M', 0xbc, 0xbe, 0xbf, 0x10, 0x6a, 0x12, ' '};                                              // 30-39
+uint32_t vk_char(uint32_t vk, bool shift)
+{
+    if (vk >= 'A' && vk <= 'Z') return shift ? vk : vk + 32;
+    if (vk >= '0' && vk <= '9') return shift ? (uint32_t)")!@#$%^&*("[vk - '0'] : vk;
+    switch (vk)
+    {
+    case ' ': return ' ';
+    case 0xbd: return shift ? '_' : '-';
+    case 0xbb: return shift ? '+' : '=';
+    case 0xdb: return shift ? '{' : '[';
+    case 0xdd: return shift ? '}' : ']';
+    case 0xba: return shift ? ':' : ';';
+    case 0xde: return shift ? '"' : '\'';
+    case 0xc0: return shift ? '~' : '`';
+    case 0xdc: return shift ? '|' : '\\';
+    case 0xbc: return shift ? '<' : ',';
+    case 0xbe: return shift ? '>' : '.';
+    case 0xbf: return shift ? '?' : '/';
+    case 0x6a: return '*';
+    }
+    return 0;
+}
+void u_MapVirtualKeyA(FnvCpu& s)   // (code, type): 0 vk -> scan, 1/3 scan -> vk, 2 vk -> character
+{
+    const uint32_t code = A(0), type = A(1);
+    uint32_t r = 0;
+    if (type == 1 || type == 3) r = code < sizeof kScanToVk ? kScanToVk[code] : 0;
+    else if (type == 0) { for (uint32_t i = 1; i < sizeof kScanToVk; ++i) if (kScanToVk[i] == code) { r = i; break; } }
+    else if (type == 2) { r = vk_char(code, false); if (r >= 'a' && r <= 'z') r -= 32; }
+    RET(r, 2);
+}
+void u_ToUnicode(FnvCpu& s)        // (vk, scan, keystate[256], buf, cch, flags) -> characters written
+{
+    const uint32_t vk = A(0), ks = A(2), buf = A(3), cch = A(4);
+    const bool shift = ks && ((M8(ks + 0x10) | M8(ks + 0xa0) | M8(ks + 0xa1)) & 0x80);
+    const uint32_t c = vk_char(vk, shift);
+    if (!c || !buf || !cch) RET(0, 6);
+    M16(buf) = (uint16_t)c;
+    if (cch > 1) M16(buf + 2) = 0;
+    RET(1, 6);
+}
+
 std::mutex g_gamepad_mutex;
 bool g_gamepad_connected;
 uint32_t g_gamepad_packet, g_gamepad_buttons, g_gamepad_left, g_gamepad_right;
@@ -486,14 +536,17 @@ void x_XInputGetState(FnvCpu& s)
             // the game decides at start-up whether a pad exists: give the host's probe (renderer thread) time to finish
             for (int i = 0; i < 300 && g_pad_probe.load() == 1; ++i) usleep(10000);
         }
+        // an FNV_INPUT_SCRIPT with pad steps ("ms:p<hex>") reports a virtual pad when none is connected (headless runs)
+        static const bool script_pad = [] { const char* sc = getenv("FNV_INPUT_SCRIPT"); return sc && strstr(sc, ":p"); }();
         std::lock_guard<std::mutex> lock(g_gamepad_mutex);
+        const bool connected = g_gamepad_connected || script_pad;
         if (!logged)
         {
             logged = true;
-            fnv_host_log(g_gamepad_connected ? "[pad] first XInputGetState: connected\n"
+            fnv_host_log(connected ? "[pad] first XInputGetState: connected\n"
                                              : "[pad] first XInputGetState: not connected yet\n");
         }
-        if (g_gamepad_connected)
+        if (connected)
         {
             const uint32_t state = A(1);
             if (!state) RET(87, 2); // ERROR_INVALID_PARAMETER
@@ -506,6 +559,22 @@ void x_XInputGetState(FnvCpu& s)
         }
     }
     RET(1167, 2); // ERROR_DEVICE_NOT_CONNECTED
+}
+
+// XInputGetCapabilities(index, flags, XINPUT_CAPABILITIES*) (Skyrim imports it, ordinal 4): a standard gamepad on pad 0
+void x_XInputGetCapabilities(FnvCpu& s)
+{
+    std::lock_guard<std::mutex> lock(g_gamepad_mutex);
+    if (A(0) == 0 && g_gamepad_connected && A(2))
+    {
+        const uint32_t c = A(2);
+        M8(c) = 1; M8(c + 1) = 1; M16(c + 2) = 0;               // XINPUT_DEVTYPE_GAMEPAD, XINPUT_DEVSUBTYPE_GAMEPAD, flags
+        M16(c + 4) = 0xf3ff; M8(c + 6) = 255; M8(c + 7) = 255;   // every button, analogue triggers
+        M16(c + 8) = 0xffc0; M16(c + 10) = 0xffc0; M16(c + 12) = 0xffc0; M16(c + 14) = 0xffc0;   // stick resolution
+        M16(c + 16) = 0xffff; M16(c + 18) = 0xffff;             // both motors
+        RET(0, 3);
+    }
+    RET(1167, 3);   // ERROR_DEVICE_NOT_CONNECTED
 }
 
 void x_XInputSetState(FnvCpu& s)
@@ -809,7 +878,8 @@ const PalEntry kUser[] = {
     {"BinkOpen", b_BinkOpen}, {"BinkSetSoundSystem", b_BinkSetSoundSystem}, {"BinkOpenDirectSound", b_BinkOpenDirectSound},
     {"BinkClose", b_void1}, {"BinkDoFrame", b_void1}, {"BinkNextFrame", b_void1}, {"BinkWait", b_void1},
     {"BinkPause", b_void2}, {"BinkCopyToBufferRect", b_BinkCopyToBufferRect},
-    {"XInputGetState", x_XInputGetState}, {"XInputSetState", x_XInputSetState},
+    {"XInputGetState", x_XInputGetState}, {"XInputSetState", x_XInputSetState}, {"XInputGetCapabilities", x_XInputGetCapabilities},
+    {"MapVirtualKeyA", u_MapVirtualKeyA}, {"ToUnicode", u_ToUnicode},
     {"SteamAPI_Init", st_false}, {"SteamAPI_IsSteamRunning", st_false}, {"SteamAPI_RegisterCallback", st_false},
     {"SteamAPI_UnregisterCallback", st_false}, {"SteamAPI_RunCallbacks", st_false}, {"SteamAPI_Shutdown", st_false},
     {"SteamApps", st_false}, {"SteamFriends", st_false}, {"SteamUser", st_false}, {"SteamUserStats", st_false},
@@ -849,3 +919,6 @@ void pal_user_post(uint32_t msg, uint32_t wp, uint32_t lp)
     g_queue.push_back({g_main_hwnd, msg, wp, lp});
 }
 uint32_t pal_user_main_window() { return g_main_hwnd; }
+
+// whether the host reports a gamepad (Skyrim switches its gamepad setting on with it: tes5_hooks.cpp)
+bool pal_gamepad_connected() { std::lock_guard<std::mutex> lock(g_gamepad_mutex); return g_gamepad_connected; }

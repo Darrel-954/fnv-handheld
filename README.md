@@ -1,4 +1,4 @@
-# Fallout: New Vegas on ARM Linux handhelds (RG35XX Pro / H700 and R36S clones)
+# Fallout: New Vegas and Fallout 3 on ARM Linux handhelds (RG35XX Pro / H700 and R36S clones)
 
 **This port was vibecoded: it was written with AI assistance, mainly by Claude (Anthropic), with some secondary work
 by Qwen 4 A3B.**
@@ -22,6 +22,9 @@ into a folder you copy to the SD card. Everything it generates stays on your mac
 **R36S clones** (Rockchip RK3326, ArkOS) are also supported, with the same build script: it asks which device and
 distribution you have (see **R36S clones** below).
 
+**Fallout 3** (Steam Game of the Year Edition) builds with the same script and runtime: the first question is which
+game. It is newer and less tested than New Vegas; see **Fallout 3** below.
+
 ## Installing: three steps
 
 The port is installed like other PortMaster-style ports, except that you build its files yourself from your own copy
@@ -31,8 +34,8 @@ The game folder takes about 11 GB on the games partition. Other H700 devices (RG
 RG CubeXX, RG34XX) should work like the RG35XX Pro, but only the Pro has been tested.
 
 1. **Build on your PC.** Run `./build.sh` (Linux) or `build.bat` (Windows, see [WINDOWS.md](WINDOWS.md)). It asks
-   which device and distribution you have, then where your Steam copy of Fallout: New Vegas is installed, and writes
-   the finished files to `output/`.
+   which game (Fallout: New Vegas or Fallout 3), which device and distribution you have, then where your copy of the
+   game is installed, and writes the finished files to `output/`.
 2. **Copy to the SD card yourself.** Put `output/Fallout New Vegas.sh` and `output/fnv/` into the `roms/ports` folder
    of the device's games partition (or let `build.sh --deploy` copy them over ssh).
 3. **Play.** Start Fallout New Vegas from the Ports menu.
@@ -71,10 +74,14 @@ cd fnv-handheld
 ./build.sh
 ```
 
-It looks for the game in your Steam libraries and asks you to confirm, or to type the folder (in Steam: right-click
-the game > Manage > Browse local files). You can also pass the folder: `./build.sh "/path/to/Fallout New Vegas"`.
+It first asks which game you are building: 1) Fallout: New Vegas or 2) Fallout 3 (`--game fnv` / `--game fo3`
+answers without the menu; the rest of this section describes New Vegas, see **Fallout 3** for what differs).
 
-It first asks which device the files are for, and which distribution (operating system) runs on it. To answer
+It looks for the game in your Steam libraries and asks you to confirm, or to type the folder (in Steam: right-click
+the game > Manage > Browse local files). You can also pass the folder: `./build.sh "/path/to/Fallout New Vegas"`
+(the game is then known from the folder).
+
+It then asks which device the files are for, and which distribution (operating system) runs on it. To answer
 without the menu, pass them: `./build.sh --device rg35xxpro --distro rocknix`; `./build.sh --list` shows every
 supported pair. Each pair is one small profile in [setup/targets/](setup/targets/README.md) (how the game is started,
 the display, the controller database, the glibc); a distribution that is not listed yet can be added by copying the
@@ -242,6 +249,25 @@ The launcher (`fnv/play.sh` and the ports entry) reads the ArkOS profile (`fnv/t
   `FNV_GFX_API=gles` to use GLES.
 
 Quit from the game menu, or hold the guide/menu button for 2 seconds. EmulationStation restarts when the game exits.
+
+## Fallout 3
+
+`./build.sh` (or `build.bat`) builds Fallout 3 when you answer **2** to the first question (or pass `--game fo3`, or
+the Fallout 3 folder). Everything else works as for New Vegas, with these differences:
+
+- **Your copy:** Fallout 3 **Game of the Year Edition from Steam** (the current `Fallout3.exe`, from 2021). It has no
+  Steam DRM wrapper, so Steamless is not used. The build checks the exe's hash and stops on any other exe (an older
+  patch, GOG, a modified exe): the port's hooks are at that build's addresses. In Steam: right-click Fallout 3 >
+  Properties > Installed Files > Verify integrity if the hash does not match.
+- **Content:** the base game and all five DLC (Operation: Anchorage, The Pitt, Broken Steel, Point Lookout,
+  Mothership Zeta), in the official load order.
+- **Result:** `output/Fallout 3.sh` and `output/fo3/` (about 9 GB), next to New Vegas's files if you build both. Copy
+  them to `roms/ports` like New Vegas's: `ports/Fallout 3.sh` and `ports/fo3/`. Settings and saves are in
+  `fo3/docs/My Games/Fallout3/`.
+- **Build:** without profile-guided optimisation (the profile is New Vegas's). The texture pack is about 2.7 GB.
+- **Status:** newer and less tested than New Vegas. Tested: the main menu, a new game through the vault, Megaton
+  and VATS on the RG35XX Pro (base game), and the main menu on an R36S clone with all DLC. Fallout 3 runs slower than
+  New Vegas on the same device (its renderer draws hidden water, among other things).
 
 ## Troubleshooting
 

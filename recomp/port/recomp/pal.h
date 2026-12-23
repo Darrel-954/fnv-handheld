@@ -2,6 +2,21 @@
 // (threads, mutexes, files), so the same code serves the native test host (FNV_PAL=1) and the Emscripten build.
 // Guest pointers are host pointers in both (native: the process; wasm32: linear memory).
 #pragma once
+// the game this build runs (recomp_build_linux.py: FNV_GAME=fo3 defines FNV_GAME_FO3): its My Games folder and exe name
+#ifdef FNV_GAME_FO3
+#define FNV_MYGAMES "Fallout3"
+#define FNV_EXE_NAME "Fallout3.exe"
+#elif defined(FNV_GAME_TES5)
+#define FNV_MYGAMES "Skyrim"
+#define FNV_EXE_NAME "TESV.exe"
+#define FNV_INI_BASE "Skyrim"
+#else
+#define FNV_MYGAMES "FalloutNV"
+#define FNV_EXE_NAME "FalloutNV.exe"
+#endif
+#ifndef FNV_INI_BASE
+#define FNV_INI_BASE "Fallout"   // Fallout.ini, Fallout_default.ini, FalloutPrefs.ini (Skyrim: Skyrim*.ini)
+#endif
 #include "fnv_recomp_host.h"
 #include <stddef.h>
 #include <atomic>

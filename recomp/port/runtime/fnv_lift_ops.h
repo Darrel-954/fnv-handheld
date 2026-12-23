@@ -4,7 +4,7 @@
 #include <math.h>
 #include <stdint.h>
 #include <string.h>
-#if defined(__i386__) || defined(_M_IX86)
+#if defined(__i386__) || defined(__x86_64__) || defined(_M_IX86)
 #include <xmmintrin.h>
 #endif
 

@@ -22,6 +22,25 @@ import subprocess
 
 OBJDUMP = os.environ.get('FNV_OBJDUMP', r'C:\Program Files\LLVM\bin\llvm-objdump.exe' if os.name == 'nt' else 'llvm-objdump')
 LIFT_REGION = (0x00F34000, 0x00FDE58B)       # compiler-generated initializer/atexit code (EH stubs lie below)
+# The CRT's frame helpers change the caller's own frame (ebp, esp, fs:[0]): their calls are emulated in place (stmt,
+# 'call'). Addresses per game; `cookie` is __security_cookie, `exh4` the _except_handler4 that __SEH_prolog4 pushes.
+import game as _game  # noqa: E402
+if _game.FNV:
+    FRAME = {'eh_prolog3': 0x00ece255, 'eh_epilog3': 0x00ece2be, 'cookie_check': 0x00ec408c,
+             'seh_prolog4': 0x00ed1714, 'seh_epilog4': 0x00ed1759}
+    COOKIE, EXH4 = 0x011c16bc, 0x00ecc8e0
+elif _game.TES5:   # TESV.exe (2013, VS2008): New Vegas's helpers found by byte pattern (skyrim map/crtmatch.py)
+    LIFT_REGION = (0, 0)
+    FRAME = {'eh_prolog3': 0x00f5b6fb, 'eh_epilog3': 0x00f5b764, 'cookie_check': 0x00f56c95,
+             'seh_prolog4': 0x00f5d120, 'seh_epilog4': 0x00f5d165}
+    COOKIE, EXH4 = 0x012de484, 0x00f59430
+else:   # Fallout3.exe (Steam, 2021, VS2019): found by their byte patterns
+    LIFT_REGION = (0, 0)
+    FRAME = {'eh_prolog3': 0x00d7a636, 'eh_prolog3_gs': 0x00d7a66a, 'eh_prolog3_catch': 0x00d7a6a1,
+             'eh_epilog3': 0x00d7a610, 'eh_epilog3_gs': 0x00d7a625, 'cookie_check': 0x00d7971d,
+             'seh_prolog4': 0x00d7a6e0, 'alloca_probe_16': 0x00d79730, 'alloca_probe_8': 0x00d79746}
+    COOKIE, EXH4 = 0x01202954, 0x00d7c4d0
+FRAME_AT = {v: k for k, v in FRAME.items()}
 REG32 = ['eax', 'ecx', 'edx', 'ebx', 'esp', 'ebp', 'esi', 'edi']
 REG16 = {'ax': 'eax', 'cx': 'ecx', 'dx': 'edx', 'bx': 'ebx', 'si': 'esi', 'di': 'edi', 'bp': 'ebp', 'sp': 'esp'}
 REG8 = {'al': ('eax', 0), 'cl': ('ecx', 0), 'dl': ('edx', 0), 'bl': ('ebx', 0),
@@ -174,20 +193,40 @@ class Lifter:
                                     '--stop-address=%#x' % hi, self.exe], capture_output=True, text=True).stdout
             lines = lines.splitlines()
             self.resynced = getattr(self, 'resynced', 0) + 1
+        lone = []
         for l in lines:
             m = LINE.match(l)
             if m:
                 raw = bytes.fromhex(m.group(2))
                 ops = COMMENT.sub('', SYMBOL.sub('', m.group(4))).strip()
                 mnem = m.group(3)
-                if mnem in ('rep', 'repe', 'repne', 'lock'):
+                if mnem in ('rep', 'repe', 'repne', 'lock', 'bnd'):
                     part = ops.split(None, 1)
                     if not part:                    # objdump printed the prefix on a line of its own
+                        if mnem == 'lock' and len(raw) == 1:
+                            lone.append(int(m.group(1), 16))
                         mnem, ops = 'nop', ''
+                    elif mnem in ('repne', 'bnd') and part[0] in ('ret', 'jmp', 'call'):
+                        # F2 before a branch is MPX's bnd (VS2019's CRT), which some objdumps print as repne: a no-op
+                        mnem, ops = part[0], (part[1] if len(part) > 1 else '')
                     else:
-                        mnem, ops = (mnem + ' ' + part[0]) if mnem != 'lock' else part[0], \
+                        mnem, ops = (mnem + ' ' + part[0]) if mnem not in ('lock', 'bnd') else part[0], \
                             (part[1] if len(part) > 1 else '')
                 self.ins[int(m.group(1), 16)] = (len(raw), raw, mnem, ops)
+        # llvm-objdump prints every lock prefix as an instruction of its own ("f0 lock", then the operation at the next
+        # byte): lifted as a nop and a plain read-modify-write, all 13,450 of Fallout 3's atomics lost their atomicity
+        # (reference counts, lock-free lists: random crashes, stuck bucket locks; 2026-12-22). Fallout 3 merges the
+        # prefix into the instruction after it, at the prefix's address, so locked() sees the F0 byte. (New Vegas, built
+        # with VS2005, has no inline lock prefixes: the 36 lone "lock" lines in its disassembly are F0 bytes in data
+        # inside .text, decoded as code; New Vegas's output is kept byte-identical.)
+        if not _game.FNV:
+            for a in lone:
+                nxt = self.ins.get(a + 1)
+                if nxt is None:
+                    self.resync(a + 1, a + 17)
+                    nxt = self.ins.get(a + 1)
+                if nxt and nxt[2] != 'nop':
+                    self.ins[a] = (1 + nxt[0], b'\xf0' + nxt[1], nxt[2], nxt[3])
         self.ranges.append((lo, hi))
         self.range_set.add((lo, hi))
 
@@ -252,6 +291,8 @@ class Lifter:
         expr = []
         for sign, t in re.findall(r'([+-]?)\s*([^+-]+)', inner.replace(' ', '')):
             sign = sign or '+'
+            if t == 'eiz' or t.startswith('eiz*') or t.endswith('*eiz'):
+                continue                                # the zero index of multi-byte NOPs (VS2019 padding)
             if '*' in t:
                 r, sc = t.split('*')
                 if r not in REG32:
@@ -270,7 +311,7 @@ class Lifter:
             if m.group(2) == 'fs:':
                 off = num(m.group(3).strip())
                 if off == 0:
-                    return ('fs', 32, 's.fs0')       # SEH chain head: private to the lifted call
+                    return ('fs', 32, 'M32(s.fs_base)')       # SEH chain head: private to the lifted call
                 return ('fsr', 32, off)              # other TEB fields: read-only (fs:[0x2c] = TLS array)
             return ('mem', SIZES[m.group(1) or 'dword'], self.mem_addr(m.group(3)))
         if op in REG32:
@@ -402,7 +443,8 @@ class Lifter:
                 if not self.is_code(target):
                     break
                 indices.append(i)
-            if len(indices) < 2:
+            # (VS2019 keeps degenerate switches: one entry, every case of a byte table mapping to it; Fallout 3 only)
+            if len(indices) < (2 if _game.FNV else 1):
                 return None
         values = []
         for i in indices:
@@ -436,6 +478,8 @@ class Lifter:
 
         if mnem in ('nop', 'int3', 'wait', 'fwait'):
             return ''
+        if not _game.FNV and P and P[0][0] == 'mem' and mnem in ('inc', 'dec', 'add', 'sub', 'or', 'and', 'xor') and self.locked(raw):
+            return self.stmt_vs2019(raw, mnem, ops, P)      # an atomic read-modify-write (inlined Interlocked*)
         if mnem in ('mov', 'movzx', 'movsx'):
             src = self.read(P[1])
             if mnem == 'movsx':
@@ -468,6 +512,21 @@ class Lifter:
             op = {'and': '&', 'test': '&', 'or': '|', 'xor': '^'}[mnem]
             st = '{ uint32_t r_ = (%s) %s (%s); LOGICF(r_, %d);' % (self.read(P[0]), op, self.read(P[1], bits), bits)
             return st + (' %s }' % self.write(P[0], 'r_') if mnem != 'test' else ' }')
+        if mnem in ('shl', 'shr', 'sar', 'sal') and not _game.FNV:
+            # Fallout 3 (checked against the CPU by the instruction differential test): CF is the last bit shifted
+            # out, OF the count-1 rule, and an 8/16-bit sar shifts in copies of the operand's own sign bit
+            bits = P[0][1]
+            a, b = self.read(P[0]), (self.read(P[1]) if len(P) > 1 else '1u')
+            if mnem == 'sar':
+                a = '(uint32_t)(int32_t)(int%d_t)(%s)' % (bits, a)
+            v = {'shl': '(uint32_t)(a_ << c_)', 'sal': '(uint32_t)(a_ << c_)', 'shr': '(uint32_t)(a_ >> c_)',
+                 'sar': '(uint32_t)((int32_t)a_ >> c_)'}[mnem]
+            cf = {'shl': '(c_ <= %du ? (a_ >> (%du - c_)) & 1u : 0u)' % (bits, bits), 'shr': '((a_ >> (c_ - 1u)) & 1u)',
+                  'sar': '(((int32_t)a_ >> (c_ - 1u)) & 1)'}[mnem if mnem != 'sal' else 'shl']
+            of = {'shl': '((r_ >> %du) & 1u) ^ (uint32_t)s.cf' % (bits - 1), 'shr': '(a_ >> %du) & 1u' % (bits - 1),
+                  'sar': '0'}[mnem if mnem != 'sal' else 'shl']
+            return ('{ uint32_t a_ = %s, c_ = (%s) & 31u; if (c_) { uint32_t r_ = %s; LOGICF(r_, %d); s.cf = (int)%s; '
+                    's.of = (int)(%s); %s } }') % (a, b, v, bits, cf, of, self.write(P[0], 'r_'))
         if mnem in ('shl', 'shr', 'sar', 'sal'):
             a, b = self.read(P[0]), (self.read(P[1]) if len(P) > 1 else '1u')
             v = {'shl': '(uint32_t)(a_ << c_)', 'sal': '(uint32_t)(a_ << c_)', 'shr': '(uint32_t)(a_ >> c_)',
@@ -478,6 +537,22 @@ class Lifter:
             a, b = (self.read(P[1]), self.read(P[2])) if len(P) == 3 else (self.read(P[0]), self.read(P[1]))
             return '{ int64_t p_ = (int64_t)(int32_t)(%s) * (int32_t)(%s); %s s.cf = s.of = p_ != (int32_t)p_; }' % (
                 a, b, self.write(P[0], '(uint32_t)p_'))
+        if mnem in ('mul', 'imul', 'div', 'idiv') and len(P) == 1 and P[0][1] in (8, 16) and not _game.FNV:
+            # Fallout 3: the 8-bit forms work on ax (al * src, ax / src -> al, ah), the 16-bit ones on dx:ax
+            v, bits = self.read(P[0]), P[0][1]
+            if bits == 8:
+                return {
+                    'mul': '{ uint32_t p_ = (s.eax & 0xffu) * ((%s) & 0xffu); s.eax = (s.eax & 0xffff0000u) | (p_ & 0xffffu); s.cf = s.of = (p_ >> 8) != 0; }',
+                    'imul': '{ int32_t p_ = (int32_t)(int8_t)s.eax * (int32_t)(int8_t)(%s); s.eax = (s.eax & 0xffff0000u) | ((uint32_t)p_ & 0xffffu); s.cf = s.of = p_ != (int8_t)p_; }',
+                    'div': '{ uint32_t n_ = s.eax & 0xffffu, d_ = (%s) & 0xffu; s.eax = (s.eax & 0xffff0000u) | ((n_ %% d_) << 8) | ((n_ / d_) & 0xffu); }',
+                    'idiv': '{ int32_t n_ = (int16_t)s.eax, d_ = (int8_t)(%s); s.eax = (s.eax & 0xffff0000u) | (((uint32_t)(n_ %% d_) & 0xffu) << 8) | ((uint32_t)(n_ / d_) & 0xffu); }',
+                }[mnem] % v
+            return {
+                'mul': '{ uint32_t p_ = (s.eax & 0xffffu) * ((%s) & 0xffffu); s.eax = (s.eax & 0xffff0000u) | (p_ & 0xffffu); s.edx = (s.edx & 0xffff0000u) | (p_ >> 16); s.cf = s.of = (p_ >> 16) != 0; }',
+                'imul': '{ int32_t p_ = (int32_t)(int16_t)s.eax * (int32_t)(int16_t)(%s); s.eax = (s.eax & 0xffff0000u) | ((uint32_t)p_ & 0xffffu); s.edx = (s.edx & 0xffff0000u) | ((uint32_t)p_ >> 16); s.cf = s.of = p_ != (int16_t)p_; }',
+                'div': '{ uint32_t n_ = ((s.edx & 0xffffu) << 16) | (s.eax & 0xffffu), d_ = (%s) & 0xffffu; s.eax = (s.eax & 0xffff0000u) | ((n_ / d_) & 0xffffu); s.edx = (s.edx & 0xffff0000u) | (n_ %% d_); }',
+                'idiv': '{ int32_t n_ = (int32_t)(((s.edx & 0xffffu) << 16) | (s.eax & 0xffffu)), d_ = (int16_t)(%s); s.eax = (s.eax & 0xffff0000u) | ((uint32_t)(n_ / d_) & 0xffffu); s.edx = (s.edx & 0xffff0000u) | ((uint32_t)(n_ %% d_) & 0xffffu); }',
+            }[mnem] % v
         if mnem in ('mul', 'imul', 'div', 'idiv') and len(P) == 1:
             v = self.read(P[0])
             return {
@@ -495,6 +570,15 @@ class Lifter:
             # inc/dec leave CF alone
             return '{ int cf_ = s.cf; uint32_t a_ = %s, r_ = a_ %s 1u; %s(a_, 1u, r_, %d); s.cf = cf_; %s }' % (
                 a, '+' if mnem == 'inc' else '-', 'ADDF' if mnem == 'inc' else 'SUBF', bits, self.write(P[0], 'r_'))
+        if mnem in ('sbb', 'adc') and not _game.FNV:
+            # Fallout 3: the carry-in is not folded into the source (a source of all ones plus a carry wrapped to 0)
+            bits = P[0][1]
+            a, b, m = self.read(P[0]), self.read(P[1], bits), '0x%xull' % ((1 << bits) - 1)
+            if mnem == 'sbb':
+                return ('{ uint32_t a_ = %s, b_ = %s, c_ = (uint32_t)s.cf, r_ = a_ - b_ - c_; SUBF(a_, b_, r_, %d); '
+                        's.cf = (uint64_t)(a_ & %s) < (uint64_t)(b_ & %s) + c_; %s }') % (a, b, bits, m, m, self.write(P[0], 'r_'))
+            return ('{ uint32_t a_ = %s, b_ = %s, c_ = (uint32_t)s.cf, r_ = a_ + b_ + c_; ADDF(a_, b_, r_, %d); '
+                    's.cf = (uint64_t)(a_ & %s) + (uint64_t)(b_ & %s) + c_ > %s; %s }') % (a, b, bits, m, m, m, self.write(P[0], 'r_'))
         if mnem in ('sbb', 'adc'):
             bits = P[0][1]
             a, b = self.read(P[0]), self.read(P[1], bits)
@@ -532,6 +616,9 @@ class Lifter:
                   'paddd': ('uint32_t', 'a_[i_] + b_[i_]'), 'psubd': ('uint32_t', 'a_[i_] - b_[i_]'),
                   'pand': ('uint64_t', 'a_[i_] & b_[i_]'), 'pandn': ('uint64_t', '~a_[i_] & b_[i_]'),
                   'por': ('uint64_t', 'a_[i_] | b_[i_]'), 'pxor': ('uint64_t', 'a_[i_] ^ b_[i_]')}
+        if _game.TES5:   # Skyrim only, so New Vegas (which has a paddusw at 0x00d9e1e2) and Fallout 3 stay byte-identical
+            PACKED.update({'pcmpgtd': ('int32_t', 'a_[i_] > b_[i_] ? (int32_t)-1 : (int32_t)0'),
+                           'paddusw': ('uint16_t', 'a_[i_] + b_[i_] > 0xffff ? 0xffff : a_[i_] + b_[i_]')})
         SHIFTS = {'pslld': ('uint32_t', '<<', 32), 'psrld': ('uint32_t', '>>', 32), 'psllw': ('uint16_t', '<<', 16),
                   'psrlw': ('uint16_t', '>>', 16), 'psllq': ('uint64_t', '<<', 64), 'psrlq': ('uint64_t', '>>', 64)}
         if len(P) == 2 and P[0][0] in ('mm', 'xmm') and (mnem in PACKED or (mnem in SHIFTS and P[1][0] == 'imm')):
@@ -545,7 +632,7 @@ class Lifter:
                         % (t, nb * 8 // w, dst, nb, nb * 8 // w, expr, dst, nb))
             t, expr = PACKED[mnem]
             src = {'mm': 'MMX(%s)', 'xmm': 'X(%s)'}.get(P[1][0], '(const uint8_t*)(uintptr_t)%s') % P[1][2]
-            n = nb // int({'int16_t': 2, 'uint16_t': 2, 'uint8_t': 1, 'uint32_t': 4, 'uint64_t': 8}[t])
+            n = nb // int({'int16_t': 2, 'uint16_t': 2, 'uint8_t': 1, 'int32_t': 4, 'uint32_t': 4, 'uint64_t': 8}[t])
             return ('{ %s a_[%d], b_[%d]; memcpy(a_, %s, %d); memcpy(b_, %s, %d); for (int i_ = 0; i_ < %d; ++i_) '
                     'a_[i_] = (%s)(%s); memcpy(%s, a_, %d); }' % (t, n, n, dst, nb, src, nb, n, t, expr, dst, nb))
         if mnem == 'movd' and len(P) == 2 and P[1][0] in ('xmm', 'mm') and P[0][0] in ('reg', 'mem'):
@@ -689,39 +776,51 @@ class Lifter:
             # OpenAI model: these VC9 SEH helpers establish/restore the *caller* frame.
             # A normal lifted CALL creates an independent state and loses EAX, EBP,
             # ESP and fs:[0]. Emulate the call and helper on the current state.
-            if target == 0x00ece255:
-                return ('PUSH(0x%08xu); PUSH(s.eax); PUSH(s.fs0); '
+            kind = FRAME_AT.get(target)
+            if kind in ('eh_prolog3', 'eh_prolog3_gs', 'eh_prolog3_catch'):
+                # the _GS form keeps the frame's cookie at ebp-0x10, the _catch form the stack pointer there
+                extra = {'eh_prolog3': '', 'eh_prolog3_gs': 'M32(s.ebp - 0x10u) = s.eax; ',
+                         'eh_prolog3_catch': 'M32(s.ebp - 0x10u) = s.esp; '}[kind]
+                return ('PUSH(0x%08xu); PUSH(s.eax); PUSH(M32(s.fs_base)); '
                         's.eax = s.esp + 0xcu; '
                         '{ uint32_t a_ = s.esp, b_ = M32(s.esp + 0xcu), r_ = a_ - b_; '
                         'SUBF(a_, b_, r_, 32); s.esp = r_; } '
                         'PUSH(s.ebx); PUSH(s.esi); PUSH(s.edi); M32(s.eax) = s.ebp; '
-                        's.ebp = s.eax; s.eax = M32(0x011c16bcu) ^ s.ebp; '
-                        'LOGICF(s.eax, 32); PUSH(s.eax); PUSH(M32(s.ebp - 4u)); '
+                        's.ebp = s.eax; s.eax = M32(0x%08xu) ^ s.ebp; '
+                        'LOGICF(s.eax, 32); PUSH(s.eax); %sPUSH(M32(s.ebp - 4u)); '
                         'M32(s.ebp - 4u) = 0xffffffffu; s.eax = s.ebp - 0xcu; '
-                        's.fs0 = s.eax; (void)POP();') % (addr + n)
-            if target == 0x00ece2be:
-                return ('PUSH(0x%08xu); s.ecx = M32(s.ebp - 0xcu); s.fs0 = s.ecx; '
+                        'M32(s.fs_base) = s.eax; (void)POP();') % (addr + n, COOKIE, extra)
+            if kind in ('eh_epilog3', 'eh_epilog3_gs'):
+                gs = ''
+                if kind == 'eh_epilog3_gs':     # the frame's cookie checked first, as __security_check_cookie would
+                    gs = ('s.ecx = M32(s.ebp - 0x10u) ^ s.ebp; if (s.ecx != M32(0x%08xu)) fnv_trap_soft(0x%08xu, '
+                          '"security cookie mismatch in lifted code at this call site (continuing)"); ') % (COOKIE, addr)
+                return (gs + 'PUSH(0x%08xu); s.ecx = M32(s.ebp - 0xcu); M32(s.fs_base) = s.ecx; '
                         's.ecx = POP(); s.edi = POP(); s.edi = POP(); s.esi = POP(); '
                         's.ebx = POP(); s.esp = s.ebp; s.ebp = POP(); '
                         'PUSH(s.ecx); (void)POP();') % (addr + n)
-            if target == 0x00ec408c:      # __security_check_cookie: ecx vs the cookie, every other register preserved
+            if kind == 'cookie_check':    # __security_check_cookie: ecx vs the cookie, every other register preserved
                 # report the call site: the function whose frame was overrun (the trap logs each address once)
-                return ('if (s.ecx != M32(0x011c16bcu)) fnv_trap_soft(0x%08xu, "security cookie mismatch in lifted '
-                        'code at this call site (continuing)");') % addr
-            if target == 0x00ed1714:      # __SEH_prolog4: same shape as 0xece255 with a handler/scope table and frame size
-                return ('PUSH(0x%08xu); PUSH(0x00ecc8e0u); PUSH(s.fs0); '
+                return ('if (s.ecx != M32(0x%08xu)) fnv_trap_soft(0x%08xu, "security cookie mismatch in lifted '
+                        'code at this call site (continuing)");') % (COOKIE, addr)
+            if kind == 'seh_prolog4':     # __SEH_prolog4: same shape as __EH_prolog3 with a handler/scope table and frame size
+                return ('PUSH(0x%08xu); PUSH(0x%08xu); PUSH(M32(s.fs_base)); '
                         's.eax = M32(s.esp + 0x10u); M32(s.esp + 0x10u) = s.ebp; s.ebp = s.esp + 0x10u; '
                         '{ uint32_t a_ = s.esp, b_ = s.eax, r_ = a_ - b_; SUBF(a_, b_, r_, 32); s.esp = r_; } '
                         'PUSH(s.ebx); PUSH(s.esi); PUSH(s.edi); '
-                        's.eax = M32(0x011c16bcu); M32(s.ebp - 4u) ^= s.eax; s.eax ^= s.ebp; LOGICF(s.eax, 32); '
+                        's.eax = M32(0x%08xu); M32(s.ebp - 4u) ^= s.eax; s.eax ^= s.ebp; LOGICF(s.eax, 32); '
                         'PUSH(s.eax); M32(s.ebp - 0x18u) = s.esp; PUSH(M32(s.ebp - 8u)); '
                         's.eax = M32(s.ebp - 4u); M32(s.ebp - 4u) = 0xfffffffeu; M32(s.ebp - 8u) = s.eax; '
-                        's.eax = s.ebp - 0x10u; s.fs0 = s.eax; (void)POP();') % (addr + n)
-            if target == 0x00ed1759:      # __SEH_epilog4
-                return ('PUSH(0x%08xu); s.ecx = M32(s.ebp - 0x10u); s.fs0 = s.ecx; '
+                        's.eax = s.ebp - 0x10u; M32(s.fs_base) = s.eax; (void)POP();') % (addr + n, EXH4, COOKIE)
+            if kind == 'seh_epilog4':     # __SEH_epilog4
+                return ('PUSH(0x%08xu); s.ecx = M32(s.ebp - 0x10u); M32(s.fs_base) = s.ecx; '
                         's.ecx = POP(); s.edi = POP(); s.edi = POP(); s.esi = POP(); '
                         's.ebx = POP(); s.esp = s.ebp; s.ebp = POP(); '
                         'PUSH(s.ecx); (void)POP();') % (addr + n)
+            if kind in ('alloca_probe_16', 'alloca_probe_8'):
+                # eax grown so the new stack pointer is 16- (8-) aligned, then the probe (_chkstk: esp -= eax)
+                m = 15 if kind == 'alloca_probe_16' else 7
+                return '{ uint32_t e_ = s.eax + ((s.esp - s.eax) & %du); s.eax = e_ < s.eax ? 0xffffffffu : e_; s.esp -= s.eax; }' % m
             resolved = self.resolve_code(target)
             if resolved and any(name in resolved[1].lower() for name in ('chkstk', 'alloca_probe')):
                 return 's.esp -= s.eax;'
@@ -787,6 +886,10 @@ class Lifter:
             if 0xE0 <= b <= 0xEF:     # fucom/fucomp st(i)
                 return 'FCOM(ST(0), ST(%d));%s' % (b & 7, ' FPOP();' if b >= 0xE8 else '')
             return self._unsup(mnem, ops)
+        if _game.TES5 and raw[0] in (0xDB, 0xDF) and len(raw) == 2 and 0xE8 <= raw[1] <= 0xF7:
+            # fucomi/fcomi st(i) (DB), fucomip/fcomip (DF): ZF/PF/CF like an unsigned compare, all three on unordered
+            return ('{ double a_ = ST(0), b_ = ST(%d); int u_ = a_ != a_ || b_ != b_; s.zf = u_ || a_ == b_; s.pf = u_; '
+                    's.cf = u_ || a_ < b_; s.of = 0; s.sf = 0; }%s' % (raw[1] & 7, ' FPOP();' if raw[0] == 0xDF else ''))
         if raw[0] == 0xDA and raw[1:2] == b'\xe9':
             return 'FCOM(ST(0), ST(1)); FPOP(); FPOP();'          # fucompp
         if raw[0] == 0xDF and raw[1:2] == b'\xe0':
@@ -847,6 +950,9 @@ class Lifter:
                     return 'memcpy((void*)(uintptr_t)%s, X(%s), 4);' % (d[2], s_[2])
                 return 'memcpy(X(%s), X(%s), 4);' % (d[2], s_[2])
             return 'UNPCKLPS(X(%s), %s);' % (d[2], src)
+        if _game.TES5 and mnem == 'sqrtps' and len(P) == 2 and P[0][0] == 'xmm':
+            return ('{ float a_[4]; memcpy(a_, %s, 16); for (int k_ = 0; k_ < 4; ++k_) a_[k_] = sqrtf(a_[k_]); '
+                    'memcpy(X(%s), a_, 16); }') % ('X(%s)' % P[1][2] if P[1][0] == 'xmm' else '(const uint8_t*)(uintptr_t)%s' % P[1][2], P[0][2])
         if mnem in ('sqrtss', 'rsqrtss', 'rcpps', 'unpckhps') and len(P) == 2:
             d, s_ = P[0], P[1]
             src = 'X(%s)' % s_[2] if s_[0] == 'xmm' else '(const uint8_t*)(uintptr_t)%s' % s_[2]
@@ -862,6 +968,15 @@ class Lifter:
             return '{ float f_ = (float)(int32_t)(%s); memcpy(X(%s), &f_, 4); }' % (self.read(P[1]), P[0][2])
         if mnem == 'bswap' and len(P) == 1:
             return self.write(P[0], '__builtin_bswap32(%s)' % self.read(P[0]))
+        if mnem in ('rol', 'ror') and 1 <= len(P) <= 2 and not _game.FNV:
+            # Fallout 3: a rotate sets CF to the bit rotated into place (bit 0 for rol, the top bit for ror)
+            cnt, bits = (self.read(P[1]) if len(P) > 1 else '1u'), P[0][1]
+            fn = 'LIFT_ROL' if mnem == 'rol' else 'LIFT_ROR'
+            cf = 'r_ & 1u' if mnem == 'rol' else '(r_ >> %du) & 1u' % (bits - 1)
+            of = '((r_ >> %du) & 1u) ^ (r_ & 1u)' % (bits - 1) if mnem == 'rol' else \
+                '((r_ >> %du) ^ (r_ >> %du)) & 1u' % (bits - 1, bits - 2)
+            return '{ uint32_t c_ = (%s) & 31u, r_ = %s(%s, c_, %d); if (c_) { s.cf = (int)(%s); s.of = (int)(%s); } %s }' % (
+                cnt, fn, self.read(P[0]), bits, cf, of, self.write(P[0], 'r_'))
         if mnem in ('rol', 'ror') and 1 <= len(P) <= 2:
             cnt = self.read(P[1]) if len(P) > 1 else '1u'
             fn = 'LIFT_ROL' if mnem == 'rol' else 'LIFT_ROR'
@@ -872,8 +987,11 @@ class Lifter:
                 v = '(c_ ? (uint32_t)((a_ << c_) | (b_ >> (32u - c_))) : a_)'
             else:
                 v = '(c_ ? (uint32_t)((a_ >> c_) | (b_ << (32u - c_))) : a_)'
-            return '{ uint32_t a_ = %s, b_ = %s, c_ = (%s) & 31u; uint32_t r_ = %s; if (c_) { LOGICF(r_, 32); } %s }' % (
-                self.read(P[0]), self.read(P[1]), cnt, v, self.write(P[0], 'r_'))
+            # Fallout 3: CF is the last bit shifted out of the destination
+            cf = '' if _game.FNV else (' s.cf = (int)((a_ >> (32u - c_)) & 1u);' if mnem == 'shld' else
+                                       ' s.cf = (int)((a_ >> (c_ - 1u)) & 1u);')
+            return '{ uint32_t a_ = %s, b_ = %s, c_ = (%s) & 31u; uint32_t r_ = %s; if (c_) { LOGICF(r_, 32);%s } %s }' % (
+                self.read(P[0]), self.read(P[1]), cnt, v, cf, self.write(P[0], 'r_'))
         if mnem == 'movhlps' and len(P) == 2:
             return 'memcpy(X(%s), X(%s) + 8, 8);' % (P[0][2], P[1][2])
         if mnem in ('pxor', 'movdqa', 'movdqu', 'movapd', 'movupd') and len(P) == 2:
@@ -895,7 +1013,202 @@ class Lifter:
             return '{ float a_[4]; memcpy(a_, %s, 16); for (int i_ = 0; i_ < 4; ++i_) a_[i_] = 1.0f / sqrtf(a_[i_]); memcpy(X(%s), a_, 16); }' % (src, P[0][2])
         if mnem == 'fsincos':
             return '{ double v_ = ST(0); ST(0) = sin(v_); FPUSH(cos(v_)); }'
+        # New Vegas keeps its lifted output byte-identical (its few such sites are data or never-run CRT paths)
+        r = None if _game.FNV else self.stmt_vs2019(raw, mnem, ops, P)
+        if r is not None:
+            return r
         return self._unsup(mnem, ops)
+
+    # ---- instructions Visual Studio 2019 emits (Fallout3.exe) and VS2005 (FalloutNV.exe) does not ---------------
+    @staticmethod
+    def locked(raw):
+        for b in raw[:4]:
+            if b == 0xF0:
+                return True
+            if b not in (0x26, 0x2E, 0x36, 0x3E, 0x64, 0x65, 0x66, 0x67, 0xF2, 0xF3):
+                return False
+        return False
+
+    def stmt_vs2019(self, raw, mnem, ops, P):
+        def xsrc(o):
+            return 'X(%s)' % o[2] if o[0] == 'xmm' else '(const uint8_t*)(uintptr_t)%s' % o[2]
+        T = {8: 'uint8_t', 16: 'uint16_t', 32: 'uint32_t'}
+        lock = self.locked(raw) and P and P[0][0] == 'mem'
+        if mnem == 'xadd' and len(P) == 2:
+            bits = P[0][1]
+            if lock:
+                return ('{ uint32_t b_ = %s, a_ = (uint32_t)__atomic_fetch_add((%s*)(uintptr_t)(uint32_t)(%s), (%s)b_, '
+                        '__ATOMIC_SEQ_CST), r_ = a_ + b_; ADDF(a_, b_, r_, %d); %s }') % (
+                    self.read(P[1], bits), T[bits], P[0][2], T[bits], bits, self.write(P[1], 'a_'))
+            return '{ uint32_t a_ = %s, b_ = %s, r_ = a_ + b_; ADDF(a_, b_, r_, %d); %s %s }' % (
+                self.read(P[0]), self.read(P[1], bits), bits, self.write(P[1], 'a_'), self.write(P[0], 'r_'))
+        if mnem == 'cmpxchg' and len(P) == 2:
+            bits = P[0][1]
+            acc = {8: 'al', 16: 'ax', 32: 'eax'}[bits]
+            A = self.parse(acc)
+            if P[0][0] == 'mem':
+                # always atomic on memory: the lock prefix is what the code means (a lone cmpxchg is never relied on to race)
+                if True:
+                    return ('{ %s e_ = (%s)(%s); uint32_t a_ = (uint32_t)e_; '
+                            'bool ok_ = __atomic_compare_exchange_n((%s*)(uintptr_t)(uint32_t)(%s), &e_, (%s)(%s), false, '
+                            '__ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST); uint32_t b_ = (uint32_t)e_, r_ = a_ - b_; SUBF(a_, b_, r_, %d); '
+                            'if (!ok_) { %s } }') % (T[bits], T[bits], self.read(A), T[bits], P[0][2], T[bits],
+                                                     self.read(P[1], bits), bits, self.write(A, 'b_'))
+            return ('{ uint32_t a_ = %s, b_ = %s, r_ = a_ - b_; SUBF(a_, b_, r_, %d); if (s.zf) { %s } else { %s } }') % (
+                self.read(A), self.read(P[0]), bits, self.write(P[0], self.read(P[1], bits)), self.write(A, 'b_'))
+        if lock and mnem in ('inc', 'dec', 'add', 'sub', 'or', 'and', 'xor') and P[0][0] == 'mem':
+            bits = P[0][1]
+            ptr = '(%s*)(uintptr_t)(uint32_t)(%s)' % (T[bits], P[0][2])
+            b = '1u' if mnem in ('inc', 'dec') else self.read(P[1], bits)
+            fn = {'inc': 'add', 'dec': 'sub', 'add': 'add', 'sub': 'sub', 'or': 'or', 'and': 'and', 'xor': 'xor'}[mnem]
+            if fn in ('or', 'and', 'xor'):
+                return '{ uint32_t r_ = (uint32_t)__atomic_%s_fetch(%s, (%s)(%s), __ATOMIC_SEQ_CST); LOGICF(r_, %d); }' % (
+                    fn, ptr, T[bits], b, bits)
+            keep = mnem in ('inc', 'dec')
+            return ('{ %suint32_t b_ = %s, a_ = (uint32_t)__atomic_fetch_%s(%s, (%s)b_, __ATOMIC_SEQ_CST), r_ = a_ %s b_; '
+                    '%s(a_, b_, r_, %d);%s }') % ('int cf_ = s.cf; ' if keep else '', b, fn, ptr, T[bits],
+                                                 '+' if fn == 'add' else '-', 'ADDF' if fn == 'add' else 'SUBF', bits,
+                                                 ' s.cf = cf_;' if keep else '')
+        if mnem in ('comiss', 'ucomiss', 'comisd', 'ucomisd') and len(P) == 2:
+            t, n = ('float', 4) if mnem.endswith('ss') else ('double', 8)
+            return ('{ %s a_, b_; memcpy(&a_, X(%s), %d); memcpy(&b_, %s, %d); s.of = s.sf = 0; '
+                    'if (a_ != a_ || b_ != b_) { s.zf = s.pf = s.cf = 1; } else { s.pf = 0; s.zf = a_ == b_; s.cf = a_ < b_; } }') % (
+                t, P[0][2], n, xsrc(P[1]), n)
+        if mnem == 'movsd' and len(P) == 2:                     # SSE2 scalar double move (the string movsd is above)
+            d, s_ = P[0], P[1]
+            if d[0] == 'xmm' and s_[0] == 'mem':
+                return 'memset(X(%s), 0, 16); memcpy(X(%s), %s, 8);' % (d[2], d[2], xsrc(s_))
+            if d[0] == 'mem':
+                return 'memcpy((void*)(uintptr_t)%s, X(%s), 8);' % (d[2], s_[2])
+            return 'memmove(X(%s), X(%s), 8);' % (d[2], s_[2])
+        if mnem in ('minss', 'maxss') and len(P) == 2:
+            return 'SSEF(X(%s), %s, 1, %s);' % (P[0][2], xsrc(P[1]), 'FOP_MIN' if mnem == 'minss' else 'FOP_MAX')
+        if mnem in ('addsd', 'subsd', 'mulsd', 'divsd', 'minsd', 'maxsd', 'sqrtsd') and len(P) == 2:
+            op = {'addsd': 'a_ + b_', 'subsd': 'a_ - b_', 'mulsd': 'a_ * b_', 'divsd': 'a_ / b_',
+                  'minsd': 'a_ < b_ ? a_ : b_', 'maxsd': 'a_ > b_ ? a_ : b_', 'sqrtsd': 'sqrt(b_)'}[mnem]
+            return '{ double a_, b_; memcpy(&a_, X(%s), 8); memcpy(&b_, %s, 8); a_ = %s; memcpy(X(%s), &a_, 8); }' % (
+                P[0][2], xsrc(P[1]), op, P[0][2])
+        if mnem == 'cvtss2sd' and len(P) == 2:
+            return '{ float f_; memcpy(&f_, %s, 4); double d_ = f_; memcpy(X(%s), &d_, 8); }' % (xsrc(P[1]), P[0][2])
+        if mnem == 'cvtsd2ss' and len(P) == 2:
+            return '{ double d_; memcpy(&d_, %s, 8); float f_ = (float)d_; memcpy(X(%s), &f_, 4); }' % (xsrc(P[1]), P[0][2])
+        if mnem == 'cvtps2pd' and len(P) == 2:
+            return '{ float f_[2]; memcpy(f_, %s, 8); double d_[2] = {f_[0], f_[1]}; memcpy(X(%s), d_, 16); }' % (
+                xsrc(P[1]), P[0][2])
+        if mnem == 'cvtpd2ps' and len(P) == 2:
+            return ('{ double d_[2]; memcpy(d_, %s, 16); float f_[4] = {(float)d_[0], (float)d_[1], 0.f, 0.f}; '
+                    'memcpy(X(%s), f_, 16); }') % (xsrc(P[1]), P[0][2])
+        if mnem == 'cvtdq2pd' and len(P) == 2:
+            return '{ int32_t i_[2]; memcpy(i_, %s, 8); double d_[2] = {(double)i_[0], (double)i_[1]}; memcpy(X(%s), d_, 16); }' % (
+                xsrc(P[1]), P[0][2])
+        if mnem == 'cvtdq2ps' and len(P) == 2:
+            return ('{ int32_t i_[4]; memcpy(i_, %s, 16); float f_[4]; for (int k_ = 0; k_ < 4; ++k_) f_[k_] = (float)i_[k_]; '
+                    'memcpy(X(%s), f_, 16); }') % (xsrc(P[1]), P[0][2])
+        if _game.TES5 and mnem in ('cvtps2dq', 'cvttps2dq') and len(P) == 2 and P[0][0] == 'xmm':
+            # four floats to int32 (nearest / truncated, like cvtss2si above); out of range or NaN: 0x80000000
+            v = 'trunc(w_)' if mnem.startswith('cvtt') else 'nearbyint(w_)'
+            return ('{ float f_[4]; memcpy(f_, %s, 16); uint32_t r_[4]; for (int k_ = 0; k_ < 4; ++k_) { double w_ = f_[k_]; '
+                    'w_ = %s; r_[k_] = (w_ >= -2147483648.0 && w_ < 2147483648.0) ? (uint32_t)(int32_t)w_ : 0x80000000u; } '
+                    'memcpy(X(%s), r_, 16); }') % (xsrc(P[1]), v, P[0][2])
+        if mnem == 'cvtsi2sd' and len(P) == 2:
+            return '{ double d_ = (double)(int32_t)(%s); memcpy(X(%s), &d_, 8); }' % (self.read(P[1]), P[0][2])
+        if mnem in ('cvttss2si', 'cvtss2si', 'cvttsd2si', 'cvtsd2si') and len(P) == 2:
+            t, n = ('float', 4) if 'ss2' in mnem else ('double', 8)
+            v = 'trunc(v_)' if mnem.startswith('cvtt') else 'nearbyint(v_)'
+            return ('{ %s v_; memcpy(&v_, %s, %d); double w_ = %s; uint32_t r_ = (w_ >= -2147483648.0 && w_ < 2147483648.0) ? '
+                    '(uint32_t)(int32_t)w_ : 0x80000000u; %s }') % (t, xsrc(P[1]), n, v, self.write(P[0], 'r_'))
+        if mnem == 'psrldq' and len(P) == 2 and P[1][0] == 'imm':
+            k = P[1][2] & 0xff
+            return '{ uint8_t t_[16] = {0}; if (%d < 16) memcpy(t_, X(%s) + %d, 16 - %d); memcpy(X(%s), t_, 16); }' % (
+                k, P[0][2], min(k, 16), min(k, 16), P[0][2])
+        if mnem == 'pslldq' and len(P) == 2 and P[1][0] == 'imm':
+            k = P[1][2] & 0xff
+            return '{ uint8_t t_[16] = {0}; if (%d < 16) memcpy(t_ + %d, X(%s), 16 - %d); memcpy(X(%s), t_, 16); }' % (
+                k, min(k, 16), P[0][2], min(k, 16), P[0][2])
+        if mnem == 'pshufb' and len(P) == 2 and P[0][0] == 'xmm':
+            return ('{ uint8_t a_[16], m_[16], r_[16]; memcpy(a_, X(%s), 16); memcpy(m_, %s, 16); '
+                    'for (int k_ = 0; k_ < 16; ++k_) r_[k_] = (m_[k_] & 0x80) ? 0 : a_[m_[k_] & 15]; memcpy(X(%s), r_, 16); }') % (
+                P[0][2], xsrc(P[1]), P[0][2])
+        if mnem in ('pcmpeqb', 'pcmpeqw', 'pcmpeqd', 'pmaxub', 'pminub', 'psubb') and len(P) == 2 and P[0][0] == 'xmm':
+            t, e = {'pcmpeqb': ('uint8_t', 'a_[k_] == b_[k_] ? 0xffu : 0u'), 'pcmpeqw': ('uint16_t', 'a_[k_] == b_[k_] ? 0xffffu : 0u'),
+                    'pcmpeqd': ('uint32_t', 'a_[k_] == b_[k_] ? 0xffffffffu : 0u'), 'pmaxub': ('uint8_t', 'a_[k_] > b_[k_] ? a_[k_] : b_[k_]'),
+                    'pminub': ('uint8_t', 'a_[k_] < b_[k_] ? a_[k_] : b_[k_]'), 'psubb': ('uint8_t', 'a_[k_] - b_[k_]')}[mnem]
+            n = 16 // {'uint8_t': 1, 'uint16_t': 2, 'uint32_t': 4}[t]
+            return ('{ %s a_[%d], b_[%d]; memcpy(a_, X(%s), 16); memcpy(b_, %s, 16); for (int k_ = 0; k_ < %d; ++k_) '
+                    'a_[k_] = (%s)(%s); memcpy(X(%s), a_, 16); }') % (t, n, n, P[0][2], xsrc(P[1]), n, t, e, P[0][2])
+        if _game.TES5 and mnem == 'packssdw' and len(P) == 2 and P[0][0] == 'xmm':
+            # signed dwords of dst then src to signed words, saturated
+            return ('{ int32_t a_[4], b_[4]; int16_t r_[8]; memcpy(a_, X(%s), 16); memcpy(b_, %s, 16); for (int k_ = 0; k_ < 4; ++k_) '
+                    '{ r_[k_] = (int16_t)(a_[k_] > 32767 ? 32767 : a_[k_] < -32768 ? -32768 : a_[k_]); '
+                    'r_[k_ + 4] = (int16_t)(b_[k_] > 32767 ? 32767 : b_[k_] < -32768 ? -32768 : b_[k_]); } memcpy(X(%s), r_, 16); }'
+                    % (P[0][2], xsrc(P[1]), P[0][2]))
+        if mnem == 'pmovmskb' and len(P) == 2:
+            return ('{ uint8_t b_[16]; memcpy(b_, X(%s), 16); uint32_t m_ = 0; for (int k_ = 0; k_ < 16; ++k_) m_ |= (uint32_t)(b_[k_] >> 7) << k_; %s }'
+                    % (P[1][2], self.write(P[0], 'm_')))
+        if mnem in ('psrld', 'psrad', 'pslld', 'psrlw', 'psraw', 'psllw') and len(P) == 2 and P[0][0] == 'xmm':
+            t = {'psrld': 'uint32_t', 'psrad': 'int32_t', 'pslld': 'uint32_t', 'psrlw': 'uint16_t', 'psraw': 'int16_t', 'psllw': 'uint16_t'}[mnem]
+            w = 32 if 'd' in mnem[-1] else 16
+            cnt = '(uint64_t)(%s & 0xffu)' % P[1][2] if P[1][0] == 'imm' else '({ uint64_t c_; memcpy(&c_, %s, 8); c_; })' % xsrc(P[1])
+            arith = mnem.startswith('psra')
+            left = mnem.startswith('psl')
+            expr = ('(%s)(c_ >= %d ? (a_[k_] < 0 ? -1 : 0) : a_[k_] >> c_)' % (t, w) if arith else
+                    '(%s)(c_ >= %d ? 0 : a_[k_] %s c_)' % (t, w, '<<' if left else '>>'))
+            n = 128 // w
+            return ('{ uint64_t c_ = %s; %s a_[%d]; memcpy(a_, X(%s), 16); for (int k_ = 0; k_ < %d; ++k_) a_[k_] = %s; memcpy(X(%s), a_, 16); }'
+                    % (cnt, t, n, P[0][2], n, expr, P[0][2]))
+        if mnem == 'pextrw' and len(P) == 3:
+            return '{ uint16_t w_; memcpy(&w_, X(%s) + 2 * (%d & 7), 2); %s }' % (P[1][2], P[2][2], self.write(P[0], '(uint32_t)w_'))
+        if mnem == 'pinsrw' and len(P) == 3:
+            return '{ uint16_t w_ = (uint16_t)(%s); memcpy(X(%s) + 2 * (%d & 7), &w_, 2); }' % (self.read(P[1], 16), P[0][2], P[2][2])
+        if mnem in ('pshuflw', 'pshufhw', 'pshufd') and len(P) == 3:
+            imm = P[2][2] & 0xff
+            if mnem == 'pshufd':
+                return ('{ uint32_t a_[4], r_[4]; memcpy(a_, %s, 16); for (int k_ = 0; k_ < 4; ++k_) r_[k_] = a_[(%d >> (2 * k_)) & 3]; '
+                        'memcpy(X(%s), r_, 16); }') % (xsrc(P[1]), imm, P[0][2])
+            base = 0 if mnem == 'pshuflw' else 4
+            return ('{ uint16_t a_[8], r_[8]; memcpy(a_, %s, 16); memcpy(r_, a_, 16); for (int k_ = 0; k_ < 4; ++k_) '
+                    'r_[%d + k_] = a_[%d + ((%d >> (2 * k_)) & 3)]; memcpy(X(%s), r_, 16); }') % (xsrc(P[1]), base, base, imm, P[0][2])
+        if (mnem != 'punpckhdq' or _game.TES5) and mnem in ('punpckldq', 'punpckhdq', 'punpcklqdq', 'punpckhqdq', 'unpcklpd', 'unpckhpd', 'punpcklbw') and len(P) == 2 and P[0][0] == 'xmm':
+            if mnem == 'punpcklbw':
+                return ('{ uint8_t a_[16], b_[16], r_[16]; memcpy(a_, X(%s), 16); memcpy(b_, %s, 16); for (int k_ = 0; k_ < 8; ++k_) '
+                        '{ r_[2 * k_] = a_[k_]; r_[2 * k_ + 1] = b_[k_]; } memcpy(X(%s), r_, 16); }') % (P[0][2], xsrc(P[1]), P[0][2])
+            if mnem == 'punpckhdq':   # (Skyrim only: the mnemonic is admitted below for TES5)
+                return ('{ uint32_t a_[4], b_[4], r_[4]; memcpy(a_, X(%s), 16); memcpy(b_, %s, 16); r_[0] = a_[2]; r_[1] = b_[2]; '
+                        'r_[2] = a_[3]; r_[3] = b_[3]; memcpy(X(%s), r_, 16); }') % (P[0][2], xsrc(P[1]), P[0][2])
+            if mnem == 'punpckldq':
+                return ('{ uint32_t a_[4], b_[4], r_[4]; memcpy(a_, X(%s), 16); memcpy(b_, %s, 16); r_[0] = a_[0]; r_[1] = b_[0]; '
+                        'r_[2] = a_[1]; r_[3] = b_[1]; memcpy(X(%s), r_, 16); }') % (P[0][2], xsrc(P[1]), P[0][2])
+            hi = mnem in ('punpckhqdq', 'unpckhpd')
+            return ('{ uint64_t a_[2], b_[2], r_[2]; memcpy(a_, X(%s), 16); memcpy(b_, %s, 16); r_[0] = a_[%d]; r_[1] = b_[%d]; '
+                    'memcpy(X(%s), r_, 16); }') % (P[0][2], xsrc(P[1]), int(hi), int(hi), P[0][2])
+        if mnem in ('addpd', 'subpd', 'mulpd', 'divpd', 'minpd', 'maxpd', 'andpd', 'orpd', 'xorpd', 'andnpd') and len(P) == 2:
+            if mnem in ('andpd', 'orpd', 'xorpd', 'andnpd'):
+                return 'SSEB(X(%s), %s, %d);' % (P[0][2], xsrc(P[1]), ('andpd', 'andnpd', 'orpd', 'xorpd').index(mnem))
+            op = {'addpd': 'a_[k_] + b_[k_]', 'subpd': 'a_[k_] - b_[k_]', 'mulpd': 'a_[k_] * b_[k_]', 'divpd': 'a_[k_] / b_[k_]',
+                  'minpd': 'a_[k_] < b_[k_] ? a_[k_] : b_[k_]', 'maxpd': 'a_[k_] > b_[k_] ? a_[k_] : b_[k_]'}[mnem]
+            return ('{ double a_[2], b_[2]; memcpy(a_, X(%s), 16); memcpy(b_, %s, 16); for (int k_ = 0; k_ < 2; ++k_) a_[k_] = %s; '
+                    'memcpy(X(%s), a_, 16); }') % (P[0][2], xsrc(P[1]), op, P[0][2])
+        if mnem in ('pmaxsw', 'pminsw') and len(P) == 2 and P[0][0] == 'xmm':
+            c = '>' if mnem == 'pmaxsw' else '<'
+            return ('{ int16_t a_[8], b_[8]; memcpy(a_, X(%s), 16); memcpy(b_, %s, 16); for (int k_ = 0; k_ < 8; ++k_) '
+                    'if (b_[k_] %s a_[k_]) a_[k_] = b_[k_]; memcpy(X(%s), a_, 16); }') % (P[0][2], xsrc(P[1]), c, P[0][2])
+        if mnem in ('bt', 'bts', 'btr', 'btc') and len(P) == 2 and P[0][0] == 'reg16':
+            b = '((%s) & 15u)' % self.read(P[1])
+            v = self.read(P[0])
+            op_ = {'bt': '', 'bts': ' %s' % self.write(P[0], '(%s) | (1u << %s)' % (v, b)),
+                   'btr': ' %s' % self.write(P[0], '(%s) & ~(1u << %s)' % (v, b)),
+                   'btc': ' %s' % self.write(P[0], '(%s) ^ (1u << %s)' % (v, b))}[mnem]
+            return '{ s.cf = (int)(((%s) >> %s) & 1u);%s }' % (v, b, op_)
+        if mnem == 'cbw':
+            return 's.eax = (s.eax & 0xffff0000u) | (uint16_t)(int16_t)(int8_t)s.eax;'
+        if mnem == 'fisttp' and P and P[0][0] == 'mem' and P[0][1] in (16, 32, 64):
+            b = P[0][1]
+            return 'M%d(%s) = (uint%d_t)(int%d_t)(int64_t)trunc(ST(0)); FPOP();' % (b, P[0][2], b, b)
+        if mnem in ('bsr', 'bsf') and len(P) == 2:
+            v = self.read(P[1])
+            f = '31u - (uint32_t)__builtin_clz(v_)' if mnem == 'bsr' else '(uint32_t)__builtin_ctz(v_)'
+            return '{ uint32_t v_ = %s; s.zf = v_ == 0; if (v_) { %s } }' % (v, self.write(P[0], f))
+        return None
 
     def _unsup(self, mnem, ops):
         raise Unsupported('%s %s' % (mnem, ops))

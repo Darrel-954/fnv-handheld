@@ -7,9 +7,9 @@
 #     folder. Your downloads and build caches (dl/, venv/, toolchains/, sysroot-*/,
 #     game/, work/, output/, fnv_decomp/) are preserved, so the rebuild reuses them.
 #
-# usage: ./setup/update.sh [--device NAME] [--distro NAME] ["<Fallout New Vegas folder>"] [<out folder>]
+# usage: ./setup/update.sh [--game fnv|fo3] [--device NAME] [--distro NAME] ["<game folder>"] [<out folder>]
 #   The first run remembers your choices in .fnv-update.conf next to this repo; later runs
-#   just use them. Pass arguments again to change them.
+#   just use them (the last game built, and each game's folder). Pass arguments again to change them.
 set -euo pipefail
 
 R=$(cd "$(dirname "$0")/.." && pwd)
@@ -17,9 +17,10 @@ CONF="$R/.fnv-update.conf"
 ZIP_URL="https://github.com/Darrel-954/fnv-handheld/archive/refs/heads/main.zip"
 
 # ---- options (same shape as build.sh) ----------------------------------------------------------------------------
-DEV=; DISTRO=; POS=()
+GID=; DEV=; DISTRO=; POS=()
 while [ $# -gt 0 ]; do
   case "$1" in
+    --game) GID=${2:?--game needs fnv or fo3}; shift 2 ;;
     --device) DEV=${2:?--device needs a name}; shift 2 ;;
     --distro) DISTRO=${2:?--distro needs a name}; shift 2 ;;
     -h|--help) sed -n '2,14p' "$0"; exit 0 ;;
@@ -32,20 +33,33 @@ set -- "${POS[@]+"${POS[@]}"}"
 
 # saved choices from a previous run: plain KEY=value lines, read (not sourced) so paths with spaces work and nothing
 # in the file runs. Order: arguments, then FNV_DEVICE/FNV_DISTRO, then the saved values.
-S_GAME=; S_OUT=; S_DEVICE=; S_DISTRO=
+# (GAME= is the New Vegas folder, from before Fallout 3 support; GAME_FO3= the Fallout 3 folder; GAMEID= the last game)
+S_GAME=; S_GAME_FO3=; S_GID=; S_OUT=; S_DEVICE=; S_DISTRO=
 if [ -f "$CONF" ]; then
   while IFS='=' read -r k v; do
-    case $k in GAME) S_GAME=$v ;; OUT) S_OUT=$v ;; DEVICE) S_DEVICE=$v ;; DISTRO) S_DISTRO=$v ;; esac
+    case $k in GAME) S_GAME=$v ;; GAME_FO3) S_GAME_FO3=$v ;; GAMEID) S_GID=$v ;; OUT) S_OUT=$v ;; DEVICE) S_DEVICE=$v ;; DISTRO) S_DISTRO=$v ;; esac
   done < "$CONF"
 fi
-GAME=${1:-$S_GAME}; OUT=${2:-${S_OUT:-$R/output}}
+# the game: --game, FNV_BUILD_GAME, the folder given, the last one built, else New Vegas
+GID=${GID:-${FNV_BUILD_GAME:-}}
+if [ -z "$GID" ] && [ -n "${1:-}" ]; then
+  [ -f "$1/Fallout3.exe" ] && GID=fo3
+  [ -f "$1/FalloutNV.exe" ] && GID=fnv
+fi
+GID=${GID:-${S_GID:-fnv}}
+case "$GID" in fnv|fo3) ;; *) echo "error: unknown game '$GID' (fnv or fo3)" >&2; exit 1 ;; esac
+if [ $GID = fo3 ]; then GAME=${1:-$S_GAME_FO3}; EXE=Fallout3.exe; NAME="Fallout 3"
+else GAME=${1:-$S_GAME}; EXE=FalloutNV.exe; NAME="Fallout New Vegas"; fi
+OUT=${2:-${S_OUT:-$R/output}}
 DEV=${DEV:-${FNV_DEVICE:-$S_DEVICE}}; DISTRO=${DISTRO:-${FNV_DISTRO:-$S_DISTRO}}
 # a game folder is optional: without one, build.sh looks in the Steam libraries and asks
-if [ -n "$GAME" ] && [ ! -f "$GAME/FalloutNV.exe" ]; then
-  echo "error: \"$GAME\" is not a Fallout New Vegas folder (no FalloutNV.exe)" >&2; exit 1
+if [ -n "$GAME" ] && [ ! -f "$GAME/$EXE" ]; then
+  echo "error: \"$GAME\" is not a $NAME folder (no $EXE)" >&2; exit 1
 fi
+[ $GID = fo3 ] && S_GAME_FO3=$GAME || S_GAME=$GAME
 # remember for next time (only what is known; build.sh asks for the rest)
-{ [ -n "$GAME" ] && echo "GAME=$GAME"; echo "OUT=$OUT"; [ -n "$DEV" ] && echo "DEVICE=$DEV"; [ -n "$DISTRO" ] && echo "DISTRO=$DISTRO"; true; } > "$CONF"
+{ echo "GAMEID=$GID"; [ -n "$S_GAME" ] && echo "GAME=$S_GAME"; [ -n "$S_GAME_FO3" ] && echo "GAME_FO3=$S_GAME_FO3"
+  echo "OUT=$OUT"; [ -n "$DEV" ] && echo "DEVICE=$DEV"; [ -n "$DISTRO" ] && echo "DISTRO=$DISTRO"; true; } > "$CONF"
 
 # a build in progress: bash running build.sh, or its compile step (not any process that merely mentions build.sh,
 # such as an editor or a shell command line)
@@ -76,9 +90,9 @@ else
 fi
 
 # ---- rebuild -----------------------------------------------------------------------------------------------------
-ARGS=()
+ARGS=(--game "$GID")
 [ -n "$DEV" ] && ARGS+=(--device "$DEV")
 [ -n "$DISTRO" ] && ARGS+=(--distro "$DISTRO")
 [ -z "$DEV" ] && echo "note: build.sh will ask for the device; ./setup/update.sh --device NAME --distro NAME saves the answer (./build.sh --list)"
-echo "==> rebuilding (${DEV:-device: ask} / ${DISTRO:-distribution: ask}, game: ${GAME:-find}, out: $OUT)"
+echo "==> rebuilding $NAME (${DEV:-device: ask} / ${DISTRO:-distribution: ask}, game folder: ${GAME:-find}, out: $OUT)"
 exec bash "$R/build.sh" "${ARGS[@]+"${ARGS[@]}"}" "$GAME" "$OUT"   # an empty game folder: build.sh finds or asks

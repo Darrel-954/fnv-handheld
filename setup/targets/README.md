@@ -29,3 +29,7 @@ assignments only (no bash features, no commands run at load time).
 it ahead of the low graphics preset) and `port.ini` (the port's Settings > Display options). They are copies of the
 files on the tested device. An installed game keeps its own: `--deploy` never overwrites `docs/`.
 
+Fallout 3 reads `<device>-<distro>.fo3.settings/` the same way, into `fo3/docs/My Games/Fallout3/` (so far only
+`port.ini`: the same options as New Vegas without the Strip draw distance; Image Space has no switch in Fallout 3).
+The profile itself (`<device>-<distro>.sh`) is shared by both games.
+

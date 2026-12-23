@@ -14,6 +14,8 @@ const char* (*g_pal_ini_port_hook)(const char* app, const char* key) = nullptr; 
 
 #include <algorithm>
 #include <atomic>
+#include <condition_variable>
+#include <shared_mutex>
 #include <chrono>
 #include <condition_variable>
 #include <map>
@@ -818,6 +820,18 @@ void k_ReleaseSemaphore(FnvCpu& s)
     wake(o);
     RET(1, 3);
 }
+// for host code (fo3_hooks.cpp's quit fix): release a guest semaphore once; false if it is not one or is full
+}  // namespace
+bool pal_release_semaphore(uint32_t h)
+{
+    std::lock_guard<std::mutex> lk(g_mx);
+    Obj* o = get(h);
+    if (!o || o->type != OBJ_SEMAPHORE || o->count + 1 > o->max) return false;
+    ++o->count;
+    wake(o);
+    return true;
+}
+namespace {
 void k_CreateMutexA(FnvCpu& s)
 {
     Obj* o = new Obj;
@@ -888,6 +902,8 @@ void k_CloseHandle(FnvCpu& s)
     std::lock_guard<std::mutex> lk(g_mx);
     uint32_t h = A(0);
     Obj* o = get(h);
+    static const bool clog = getenv("FNV_CLOSE_LOG") != nullptr;     // debugging: who closes which handle
+    if (clog) { char b[96]; snprintf(b, sizeof b, "[pal] CloseHandle %08x (type %d) from %08x\n", h, o ? (int)o->type : -1, M32(s.esp)); fnv_host_log(b); }
     if (!o) RET(fnv_host_close_foreign(h) ? 1 : 1, 1);
     if (o->type == OBJ_FILE && o->f) pal_fs_close(o->f);
     if (o->type == OBJ_THREAD && !o->signaled) RET(1, 1);   // the thread still uses its object: keep it until it ends
@@ -1236,6 +1252,40 @@ void k_GetFileAttributesA(FnvCpu& s)
     }
     RET(st.dir ? 0x10u : 0x20u, 1);
 }
+// (name, GetFileExInfoStandard, WIN32_FILE_ATTRIBUTE_DATA*): attributes, three FILETIMEs (zero), size high/low.
+// Skyrim checks files and archives with it (New Vegas never called it).
+void k_GetFileAttributesExA(FnvCpu& s)
+{
+    PalStat st;
+    if (!stat_path(host_path(gstr(A(0))), st))
+    {
+        if (fs_trace()) { char b[600]; snprintf(b, sizeof b, "[fs] GetFileAttributesExA %s: missing\n", gstr(A(0))); fnv_host_log(b); }
+        set_err(2); RET(0, 3);
+    }
+    uint32_t d = A(2);
+    memset((void*)(uintptr_t)d, 0, 36);
+    M32(d) = st.dir ? 0x10u : 0x20u;
+    M32(d + 28) = (uint32_t)(st.size >> 32);
+    M32(d + 32) = (uint32_t)st.size;
+    RET(1, 3);
+}
+// (name, buffer length, buffer, file part*): the name as given (game paths are already rooted or relative to the game
+// folder, which host_path resolves later). Skyrim's movie player calls it; registered for Skyrim only.
+[[maybe_unused]] static void k_GetFullPathNameA(FnvCpu& s)
+{
+    const char* v = gstr(A(0));
+    const uint32_t n = (uint32_t)strlen(v);
+    if (A(1) <= n) RET(n + 1, 4);
+    memcpy((void*)(uintptr_t)A(2), v, n + 1);
+    if (A(3))
+    {
+        const char* k = strrchr(v, '\\');
+        const char* k2 = strrchr(v, '/');
+        if (k2 > k) k = k2;
+        M32(A(3)) = A(2) + (uint32_t)(k ? k - v + 1 : 0);
+    }
+    RET(n, 4);
+}
 void k_CreateDirectoryA(FnvCpu& s)
 {
     std::string p = host_path(gstr(A(0)));
@@ -1307,16 +1357,33 @@ void k_GetPrivateProfileStringA(FnvCpu& s)
     uint32_t size = A(4);
     std::vector<std::string> items;
     bool list = !app || !key;
-    if (!file || !ini_lookup(file, app, key, items))
+    const bool found = file && ini_lookup(file, app, key, items);
+    if (!found)
     {
         items.clear();
         if (!list) items.push_back(def ? trim(def) : std::string());
+    }
+    // FNV_INI_TRACE=<substring>: log the lookups whose key contains it (case-sensitive), with the answer
+    static const char* tr = getenv("FNV_INI_TRACE");
+    if (tr && key && strstr(key, tr))
+    {
+        char b[400];
+        snprintf(b, sizeof b, "[ini] %s:%s = '%s'%s (%s)\n", key, app ? app : "", items.empty() ? "" : items[0].c_str(),
+                 found ? "" : " default", file ? file : "");
+        fnv_host_log(b);
     }
     RET(ini_copy(out, size, items, list), 6);
 }
 void k_GetPrivateProfileIntA(FnvCpu& s)
 {
     std::vector<std::string> items;
+    static const char* tr = getenv("FNV_INI_TRACE");
+    if (tr && gstr(A(1)) && strstr(gstr(A(1)), tr))
+    {
+        char b[300];
+        snprintf(b, sizeof b, "[ini] int %s:%s (%s)\n", gstr(A(1)), gstr(A(0)) ? gstr(A(0)) : "", gstr(A(3)) ? gstr(A(3)) : "");
+        fnv_host_log(b);
+    }
     if (!ini_lookup(gstr(A(3)), gstr(A(0)), gstr(A(1)), items) || items.empty()) RET(A(2), 4);
     RET((uint32_t)strtol(items[0].c_str(), nullptr, 0), 4);
 }
@@ -1515,8 +1582,13 @@ void k_GetStringTypeW(FnvCpu& s)
 }
 
 // ---- process information --------------------------------------------------------------------------------------------
-void k_GetCommandLineA(FnvCpu& s) { static char cl[] = "\"FalloutNV.exe\""; RET((uintptr_t)cl, 0); }
-void k_GetCommandLineW(FnvCpu& s) { static uint16_t cl[] = {'F', 'a', 'l', 'l', 'o', 'u', 't', 'N', 'V', '.', 'e', 'x', 'e', 0}; RET((uintptr_t)cl, 0); }
+void k_GetCommandLineA(FnvCpu& s) { static char cl[] = "\"" FNV_EXE_NAME "\""; RET((uintptr_t)cl, 0); }
+void k_GetCommandLineW(FnvCpu& s)
+{
+    static uint16_t cl[32];
+    if (!cl[0]) for (int i = 0; FNV_EXE_NAME[i]; ++i) cl[i] = (uint8_t)FNV_EXE_NAME[i];
+    RET((uintptr_t)cl, 0);
+}
 void k_GetStartupInfoA(FnvCpu& s) { memset((void*)(uintptr_t)A(0), 0, 68); M32(A(0)) = 68; RET(0, 1); }
 void k_GetEnvironmentStringsW(FnvCpu& s) { static uint16_t env[2] = {0, 0}; RET((uintptr_t)env, 0); }
 void k_GetEnvironmentStringsA(FnvCpu& s) { static char env[2] = {0, 0}; RET((uintptr_t)env, 0); }
@@ -1602,6 +1674,212 @@ void k_RegCloseKey(FnvCpu& s) { RET(0, 1); }
 void k_RegCreateKeyExA(FnvCpu& s) { RET(5, 9); }
 void k_RegSetValueExA(FnvCpu& s) { RET(5, 6); }
 
+
+#if defined(FNV_GAME_FO3) || defined(FNV_GAME_TES5)   // Skyrim (VS2008) may call some of these too
+// ---- Fallout 3 (VS2019's CRT): the wide-character and newer kernel32 calls New Vegas never made --------------------
+// Wide strings are converted to 8 bits (the game's paths and names are ASCII) and the call goes to the A version,
+// with the converted string put in a slot of a small ring the guest can address (host statics lie below 4 GB).
+std::string wstr(uint32_t p)
+{
+    std::string r;
+    if (!p) return r;
+    for (uint32_t i = 0; i < 4096; i += 2)
+    {
+        uint16_t c = M16(p + i);
+        if (!c) break;
+        r += c < 0x80 ? (char)c : '?';
+    }
+    return r;
+}
+uint32_t wput(uint32_t dst, const std::string& v, uint32_t cap)   // cap in characters, with the terminator
+{
+    uint32_t n = 0;
+    for (; n < v.size() && n + 1 < cap; ++n) M16(dst + 2 * n) = (uint8_t)v[n];
+    if (cap) M16(dst + 2 * n) = 0;
+    return n;
+}
+char g_wa[16][1024];
+std::atomic<unsigned> g_wa_next{0};
+uint32_t wa_arg(FnvCpu& s, int i)                // argument i (a wide string) replaced by its 8-bit copy
+{
+    uint32_t p = A(i);
+    if (!p) return 0;
+    char* b = g_wa[g_wa_next++ & 15];
+    std::string v = wstr(p);
+    strncpy(b, v.c_str(), 1023); b[1023] = 0;
+    uint32_t g = (uint32_t)(uintptr_t)b;
+    M32(s.esp + 4u + 4u * (uint32_t)i) = g;
+    return g;
+}
+void k_GetStartupInfoW(FnvCpu& s) { memset((void*)(uintptr_t)A(0), 0, 68); M32(A(0)) = 68; RET(0, 1); }
+void k_IsProcessorFeaturePresent(FnvCpu& s)
+{
+    // what the emulated cpuid offers: cmpxchg8b, MMX, SSE, SSE2, rdtsc; no SSE3, no __fastfail (int 0x29)
+    uint32_t f = A(0);
+    RET(f == 2 || f == 3 || f == 6 || f == 8 || f == 10, 1);
+}
+void k_InitializeCriticalSectionEx(FnvCpu& s) { cs_init(A(0)); RET(1, 3); }
+void k_InitializeSListHead(FnvCpu& s) { memset((void*)(uintptr_t)A(0), 0, 8); RET(0, 1); }
+void k_EncodePointer(FnvCpu& s) { RET(A(0), 1); }
+void k_LoadLibraryExW(FnvCpu& s) { RET(0, 3); }  // the CRT probes api-ms-win-* sets and falls back to kernel32
+void k_GetModuleHandleExW(FnvCpu& s) { if (A(2)) M32(A(2)) = fnv_host_image_base(); RET(1, 3); }
+void k_CreateFileW(FnvCpu& s) { wa_arg(s, 0); k_CreateFileA(s); }
+void k_GetFileAttributesW(FnvCpu& s) { wa_arg(s, 0); k_GetFileAttributesA(s); }
+void k_CreateEventW(FnvCpu& s) { wa_arg(s, 3); k_CreateEventA(s); }
+// MoveFileExW(from, to, flags): the save game is written to "<name>.fos.tmp" and moved over "<name>.fos" with
+// MOVEFILE_REPLACE_EXISTING (1); without that flag an existing target fails with ERROR_ALREADY_EXISTS (183)
+void k_MoveFileExW(FnvCpu& s)
+{
+    std::string from = host_path(wstr(A(0)).c_str()), to = host_path(wstr(A(1)).c_str());
+    PalStat st;
+    if (!(A(2) & 1u) && stat_path(to, st)) { set_err(183); RET(0, 3); }
+    bool ok = pal_fs_rename(from.c_str(), to.c_str());
+    if (!ok) set_err(stat_path(from, st) ? 5 : 2);
+    RET(ok, 3);
+}
+// condition variables and SRW locks (Vista): VS2019's C++ library looks them up with GetProcAddress and otherwise falls
+// back to the Concurrency Runtime. A condition variable is a generation counter; waiters sleep on one host condition
+// variable and wake when their counter moves (or on time-out).
+std::mutex g_wcv_mx;
+std::condition_variable g_wcv;
+bool cv_wait(uint32_t cv, uint32_t gen, uint32_t ms)
+{
+    std::unique_lock<std::mutex> lk(g_wcv_mx);
+    auto moved = [&] { return __atomic_load_n(gp(cv), __ATOMIC_ACQUIRE) != gen; };
+    if (ms == 0xffffffffu) { g_wcv.wait(lk, moved); return true; }
+    return g_wcv.wait_for(lk, std::chrono::milliseconds(ms), moved);
+}
+void k_InitializeConditionVariable(FnvCpu& s) { M32(A(0)) = 0; RET(0, 1); }
+void k_WakeConditionVariable(FnvCpu& s)
+{
+    { std::lock_guard<std::mutex> lk(g_wcv_mx); __atomic_add_fetch(gp(A(0)), 1u, __ATOMIC_RELEASE); }
+    g_wcv.notify_all();                            // (all wake; those whose counter did not move sleep again)
+    RET(0, 1);
+}
+void k_SleepConditionVariableCS(FnvCpu& s)
+{
+    uint32_t cv = A(0), cs = A(1), ms = A(2), gen = __atomic_load_n(gp(cv), __ATOMIC_ACQUIRE);
+    uint32_t rec = M32(cs + 8);
+    M32(cs + 8) = 0; M32(cs + 12) = 0;
+    for (uint32_t i = 0; i < rec; ++i) cs_of(cs)->unlock();
+    bool ok = cv_wait(cv, gen, ms);
+    for (uint32_t i = 0; i < rec; ++i) cs_of(cs)->lock();
+    M32(cs + 12) = cur_tid(); M32(cs + 8) = rec;
+    if (!ok) set_err(1460);                       // ERROR_TIMEOUT
+    RET(ok, 3);
+}
+std::shared_mutex* srw_of(uint32_t l)
+{
+    uint32_t m = __atomic_load_n(gp(l), __ATOMIC_ACQUIRE);
+    if (m) return (std::shared_mutex*)(uintptr_t)m;
+    std::lock_guard<std::mutex> lk(g_cs_init);
+    m = M32(l);
+    if (!m) { m = low_u32(new (low_alloc(sizeof(std::shared_mutex))) std::shared_mutex); __atomic_store_n(gp(l), m, __ATOMIC_RELEASE); }
+    return (std::shared_mutex*)(uintptr_t)m;
+}
+void k_InitializeSRWLock(FnvCpu& s) { M32(A(0)) = 0; RET(0, 1); }
+void k_AcquireSRWLockExclusive(FnvCpu& s) { srw_of(A(0))->lock(); RET(0, 1); }
+void k_ReleaseSRWLockExclusive(FnvCpu& s) { srw_of(A(0))->unlock(); RET(0, 1); }
+void k_AcquireSRWLockShared(FnvCpu& s) { srw_of(A(0))->lock_shared(); RET(0, 1); }
+void k_ReleaseSRWLockShared(FnvCpu& s) { srw_of(A(0))->unlock_shared(); RET(0, 1); }
+void k_TryAcquireSRWLockExclusive(FnvCpu& s) { RET(srw_of(A(0))->try_lock(), 1); }
+void k_SleepConditionVariableSRW(FnvCpu& s)
+{
+    uint32_t cv = A(0), l = A(1), ms = A(2), shared = A(3) & 1, gen = __atomic_load_n(gp(cv), __ATOMIC_ACQUIRE);
+    if (shared) srw_of(l)->unlock_shared(); else srw_of(l)->unlock();
+    bool ok = cv_wait(cv, gen, ms);
+    if (shared) srw_of(l)->lock_shared(); else srw_of(l)->lock();
+    if (!ok) set_err(1460);
+    RET(ok, 4);
+}
+void k_GetFileInformationByHandle(FnvCpu& s)
+{
+    // BY_HANDLE_FILE_INFORMATION: attributes, 3 FILETIMEs, volume serial, size high/low, links, index high/low
+    Obj* o = file_of(A(0));
+    if (!o || !o->f) { set_err(6); RET(0, 2); }
+    int64_t cur = pal_fs_tell(o->f);
+    pal_fs_seek(o->f, 0, SEEK_END);
+    int64_t size = pal_fs_tell(o->f);
+    pal_fs_seek(o->f, cur, SEEK_SET);
+    uint32_t d = A(1);
+    memset((void*)(uintptr_t)d, 0, 52);
+    M32(d) = 0x20u;                               // FILE_ATTRIBUTE_ARCHIVE
+    M32(d + 28) = 1;                              // volume serial
+    M32(d + 32) = (uint32_t)((uint64_t)size >> 32);
+    M32(d + 36) = (uint32_t)size;
+    M32(d + 40) = 1;                              // links
+    M32(d + 48) = A(0);                           // file index: the handle (unique while open)
+    RET(1, 2);
+}
+void k_UnhandledExceptionFilter(FnvCpu& s)
+{
+    // the CRT's fatal paths (invalid parameter, /GS failure, abort) build an exception record and land here
+    uint32_t ep = A(0), rec = ep ? M32(ep) : 0, ctx = ep ? M32(ep + 4) : 0;
+    char b[200];
+    snprintf(b, sizeof b, "UnhandledExceptionFilter: code %08x at %08x (context eip %08x esp %08x)", rec ? M32(rec) : 0,
+             rec ? M32(rec + 12) : 0, ctx ? M32(ctx + 0xb8) : 0, ctx ? M32(ctx + 0xc4) : 0);
+    if (getenv("FNV_DIAG_TABLE"))                 // bring-up diagnostic: a guest table (count, entries) and vtable slot 1
+    {
+        uint32_t t = strtoul(getenv("FNV_DIAG_TABLE"), 0, 16), n = M32(t);
+        char l[160];
+        snprintf(l, sizeof l, "[diag] table %08x: %u entries\n", t, n); fnv_host_log(l);
+        for (uint32_t i = 0; i < n && i < 16; ++i)
+        {
+            uint32_t o = M32(t + 8 + 4 * i), vt = o ? M32(o) : 0;
+            snprintf(l, sizeof l, "[diag]   [%u] obj %08x vtable %08x slot1 %08x\n", i, o, vt, vt ? M32(vt + 4) : 0); fnv_host_log(l);
+        }
+    }
+    fnv_rtrap(s, M32(s.esp), b);
+}
+void k_GetFileAttributesExW(FnvCpu& s)
+{
+    // (name, GetFileExInfoStandard, WIN32_FILE_ATTRIBUTE_DATA*): attributes, three FILETIMEs (zero), size high/low
+    std::string name = wstr(A(0));
+    PalStat st;
+    if (!stat_path(host_path(name.c_str()), st)) { set_err(2); RET(0, 3); }
+    uint32_t d = A(2);
+    memset((void*)(uintptr_t)d, 0, 36);
+    M32(d) = st.dir ? 0x10u : 0x20u;
+    M32(d + 28) = (uint32_t)(st.size >> 32);
+    M32(d + 32) = (uint32_t)st.size;
+    RET(1, 3);
+}
+void k_GetCurrentDirectoryW(FnvCpu& s)
+{
+    std::string d = pal_fs_cwd();
+    if (A(0) <= d.size()) RET(d.size() + 1, 2);
+    RET(wput(A(1), d, A(0)), 2);
+}
+void k_GetFullPathNameW(FnvCpu& s)
+{
+    std::string v = wstr(A(0));
+    if (A(1) <= v.size()) RET(v.size() + 1, 4);
+    uint32_t n = wput(A(2), v, A(1));
+    if (A(3))
+    {
+        size_t k = v.find_last_of("\\/");
+        M32(A(3)) = A(2) + 2u * (uint32_t)(k == std::string::npos ? 0 : k + 1);
+    }
+    RET(n, 4);
+}
+void k_SetFilePointerEx(FnvCpu& s)
+{
+    // (h, distance low, distance high, new position*, method): SetFilePointer(h, low, &high, method) on the same frame
+    static uint32_t hi_slot[16];
+    static std::atomic<unsigned> next{0};
+    uint32_t* hi = &hi_slot[next++ & 15];
+    const uint32_t esp = s.esp, out = A(3), method = A(4);
+    *hi = A(2);
+    M32(esp + 12) = (uint32_t)(uintptr_t)hi;      // argument 2: the high part's address
+    M32(esp + 16) = method;                       // argument 3: the method
+    k_SetFilePointer(s);
+    const uint32_t lo = s.eax;
+    if (out) { M32(out) = lo; M32(out + 4) = *hi; }
+    hret(s, 1, 5);
+    s.esp = esp + 4u + 20u;                       // (k_SetFilePointer already moved esp: set it from the entry value)
+}
+#endif
+
 const PalEntry kKernel[] = {
     {"GetLastError", k_GetLastError}, {"SetLastError", k_SetLastError},
     {"GetCurrentThreadId", k_GetCurrentThreadId}, {"GetCurrentProcessId", k_GetCurrentProcessId},
@@ -1655,9 +1933,30 @@ const PalEntry kKernel[] = {
     {"GlobalMemoryStatusEx", k_GlobalMemoryStatusEx}, {"GlobalMemoryStatus", k_GlobalMemoryStatus},
     {"GetUserNameA", k_GetUserNameA}, {"GetComputerNameA", k_GetComputerNameA},
     {"GetCurrentDirectoryA", k_GetCurrentDirectoryA}, {"RaiseException", k_RaiseException},
+    {"GetFileAttributesExA", k_GetFileAttributesExA},
+#ifdef FNV_GAME_TES5
+    {"GetFullPathNameA", k_GetFullPathNameA},
+#endif
     {"OutputDebugStringA", k_OutputDebugStringA},
     {"RegOpenKeyExA", k_RegOpenKeyExA}, {"RegQueryValueExA", k_RegQueryValueExA}, {"RegCloseKey", k_RegCloseKey},
     {"RegCreateKeyExA", k_RegCreateKeyExA}, {"RegSetValueExA", k_RegSetValueExA},
+#if defined(FNV_GAME_FO3) || defined(FNV_GAME_TES5)
+    {"GetStartupInfoW", k_GetStartupInfoW}, {"IsProcessorFeaturePresent", k_IsProcessorFeaturePresent},
+    {"InitializeCriticalSectionEx", k_InitializeCriticalSectionEx}, {"InitializeSListHead", k_InitializeSListHead},
+    {"EncodePointer", k_EncodePointer}, {"DecodePointer", k_EncodePointer}, {"LoadLibraryExW", k_LoadLibraryExW},
+    {"GetModuleHandleExW", k_GetModuleHandleExW}, {"CreateFileW", k_CreateFileW}, {"MoveFileExW", k_MoveFileExW},
+    {"GetFileAttributesW", k_GetFileAttributesW}, {"CreateEventW", k_CreateEventW},
+    {"GetFileAttributesExW", k_GetFileAttributesExW}, {"UnhandledExceptionFilter", k_UnhandledExceptionFilter},
+    {"GetFileInformationByHandle", k_GetFileInformationByHandle},
+    {"InitializeConditionVariable", k_InitializeConditionVariable}, {"WakeConditionVariable", k_WakeConditionVariable},
+    {"WakeAllConditionVariable", k_WakeConditionVariable}, {"SleepConditionVariableCS", k_SleepConditionVariableCS},
+    {"SleepConditionVariableSRW", k_SleepConditionVariableSRW}, {"InitializeSRWLock", k_InitializeSRWLock},
+    {"AcquireSRWLockExclusive", k_AcquireSRWLockExclusive}, {"ReleaseSRWLockExclusive", k_ReleaseSRWLockExclusive},
+    {"AcquireSRWLockShared", k_AcquireSRWLockShared}, {"ReleaseSRWLockShared", k_ReleaseSRWLockShared},
+    {"TryAcquireSRWLockExclusive", k_TryAcquireSRWLockExclusive},
+    {"GetCurrentDirectoryW", k_GetCurrentDirectoryW}, {"GetFullPathNameW", k_GetFullPathNameW},
+    {"SetFilePointerEx", k_SetFilePointerEx},
+#endif
     {nullptr, nullptr}};
 } // namespace
 

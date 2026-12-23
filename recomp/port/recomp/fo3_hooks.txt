@@ -1,0 +1,22 @@
+# Lifted Fallout 3 functions wrapped by hand-written hooks in fo3_hooks.cpp (tools/recomp.py renames the lifted body f_X_orig).
+00b22d20   # BSCullingProcess::Process: parallel culling (work items, worker-safe check)
+00b22df0   # NiCullingProcess::Process(camera, scene, set): the main camera's pass engages parallel culling
+00b22ee0   # BSCullingProcess::AppendVirtual: recorded during a parallel pass, replayed in walk order
+00b31700   # BSMultiBoundRoom::OnVisible: interior rooms culled in parallel
+0093ecc0   # quit crash: the update thread object's deleting destructor stops the thread first
+009405e0   # the update thread's procedure: notes that it returned
+0093e9b0   # the update thread's singleton destructor: marks quitting (quit crash)
+009406b0   # the 50 ms update thread's per-tick calls: skipped once quitting
+009403f0
+00bffd90   # BSShaderPPLightingProperty::GetRenderPasses_2x: light cap (FNV_MAX_LIGHTS, default 2) and no env-map pass (FNV_ENVMAP)
+00681a10   # NavMesh::FindClosestTriangleForLocation: per-thread result cache (FNV_NAV_CACHE=1; default off)
+00613320   # NiTransform::operator* (an aligned-stack copy, 5.6% of the game thread outdoors on the PC): native (FNV_FASTMATH)
+00cb5090   # NiBound::Merge (3.4% of the game thread outdoors on the PC): native (FNV_FASTMATH)
+00b74dd0   # BSFadeNode::UpdateSelectedDownwardPass: cell animation throttle (FNV_ANIM_THROTTLE)
+009677f0   # StartMenu::CreateMenuElements: the port's Settings > Display options (port.ini)
+00970090   # Settings > Display > Texture Size callback: applies the streaming budget at once (texpool)
+00bcf3b0   # BSBatchRenderer::RenderPassImmediately: texture streaming size per pass (texneed, OP_TEX_NEED)
+00d6b9a0   # NiDX9VertexBufferManager::LockVB: write into the lock pointer directly (no staging copy in and out)
+00b38520   # BSParallelTaskManager ctor: workers 1..n-1 (fnv_ptm_workers)
+00b38780   # BSParallelTaskManager::RunTask (parallel-for): wakes and waits the extra workers
+009026c0   # InterfaceManager::DrawInterface_Screen: OP_UI_BEGIN (world FXAA/upscale before the interface)

@@ -32,10 +32,11 @@ import x87_static  # noqa: E402
 
 CRT_LO = 0x00ec2f00   # FalloutNV.exe 1.4.0.525: the statically linked MSVC CRT runs from here to the end of .text
 from decomp_path import DECOMP_DIR  # noqa: E402
+import game  # noqa: E402
 from relink import Image  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
-OUT = ROOT / 'out/recomp'
+OUT = game.OUT
 
 
 # ---- parallel workers ----------------------------------------------------------------------------------------------
@@ -118,6 +119,34 @@ INTRINSICS = {0x00ec44d0: 'memmove', 0x00ec7230: 'memmove', 0x00ec61c0: 'memset'
               0x00ec7690: 'strchr', 0x00ec6e30: 'strrchr', 0x00ec7750: 'strstr', 0x00ec8a19: 'strncmp',
               0x00ecc7b0: 'strncpy', 0x00ecbf20: 'strpbrk', 0x00ecdb00: 'wcslen',
               0x00af6e50: 'archive_sort'}
+
+
+# Fallout 3 game-bug fixes: C++ run after the instruction at the address (it has returned, for a call)
+FO3_AFTER = {
+    # the voice reader's open (0x9d9850) deletes its file when ov_open_callbacks fails but keeps the pointer, and the
+    # caller (0x9d7743 -> 0x9d9790) deletes it again: harmless on Windows (the freed block keeps its vtable), a jump
+    # into the heap here, where a freed block's first word is the free-list link
+    0x9d997b: 'M32(s.edi + 0x2d0u) = 0u;',
+    # the main loop sees the quit byte ([[0x123c5d4]+1]) and starts the shutdown here: end the process before the
+    # game's racy teardown (threads left running into freed objects; fo3_hooks.cpp fo3_fast_exit)
+    0x9b3ff8: 'fo3_fast_exit();',
+}
+
+
+# Skyrim: C++ run after the instruction at the address
+TES5_AFTER = {
+    # the CRT's __sse2_available (0x01bc0460, from its cpuid check): kept 0, so floor/ceil/pow/... take their x87
+    # paths (the SSE2 ones use packed compares and shifts nothing else in the game uses); the lifter models x87
+    # rounding control
+    0xf62c6d: 'M32(0x01bc0460u) = 0u;',
+    # Havok swept-transform split (0x00d68c40): the rotation over a step, clamped to pi, is cut into segments of at
+    # most pi/4 written to a 4-entry array followed by its count (+0x110). On Windows D3D9 runs this thread's x87 at
+    # single precision and the limit comes out at exactly 9.0 (4 segments); in double it can land a few ulps above
+    # (9.0000095), a fifth segment overwrites the count and the loop after it runs off the stack (crash after New
+    # Game, 2026-12-23). Cap the limit at 4 segments until x87 precision control is modelled.
+    0xd68fcd: 'if (MD(s.esp + 0x20u) > 9.0) MD(s.esp + 0x20u) = 9.0;',
+}
+GAME_AFTER = FO3_AFTER if game.FO3 else TES5_AFTER if game.TES5 else {}
 
 
 class Recompiler(ls.Lifter):
@@ -311,6 +340,12 @@ class Recompiler(ls.Lifter):
         return 'MREL(%s, %s);' % (e, val) + (' LOGICF(0u, 32);' if mnem == 'and' else '')
 
     def stmt(self, addr, n, raw, mnem, ops, labels, entry, end):
+        st = self.stmt_base(addr, n, raw, mnem, ops, labels, entry, end)
+        if addr in GAME_AFTER:
+            st += ' ' + GAME_AFTER[addr]
+        return st
+
+    def stmt_base(self, addr, n, raw, mnem, ops, labels, entry, end):
         x = self.extra(mnem, ops)
         if x is not None:
             return x
@@ -332,12 +367,17 @@ class Recompiler(ls.Lifter):
                 tgt = ('s.' + o) if o in ls.REG32 else self.read(self.parse(o))
                 return '%s(%s, 0x%08xu);' % ('RCALLIK' if keep else 'RCALLI', tgt, nxt)
             target = ls.num(o.split()[0])
+            if target in LIBM_XMM:
+                return '{ double x_; memcpy(&x_, X(0), 8); x_ = %s(x_); memcpy(X(0), &x_, 8); }' % LIBM_XMM[target]
             m = CRT_MATH.get(target)
             if m:                               # cdecl double math: arguments at [esp], result in st0
                 fn, nargs = m
                 xs = ', '.join('MD(s.esp + %du)' % (8 * i) for i in range(nargs))
                 return 'FPUSH(%s(%s));' % (fn, xs)
-            if self.resolve_code(target):       # x87/edx:eax helpers lowered inline by the base class
+            # x87/edx:eax helpers (by name) and, for Fallout 3, the frame helpers (by address) lowered inline by the
+            # base class. New Vegas calls its unnamed ones (__SEH_prolog4, the cookie check) as lifted functions,
+            # which works on the shared guest stack; its output stays as it was.
+            if self.resolve_code(target) or (not game.FNV and target in ls.FRAME_AT):
                 return super().stmt(addr, n, raw, mnem, ops, labels, entry, end)
             if not self.is_code(target):
                 return 'fnv_trap(0x%08xu, "recomp: call outside .text"); RETURN(0);' % addr
@@ -368,6 +408,11 @@ class Recompiler(ls.Lifter):
                 except ls.Unsupported as e:
                     self.unsupported[a] = str(e)
                     st = 'fnv_trap(0x%08xu, "recomp: unsupported instruction"); return;' % a
+                except (ValueError, KeyError, IndexError, AssertionError, TypeError) as e:
+                    # an operand the lifter cannot read (16-bit addressing, ...): data decoded as code when the
+                    # functions are found without a decompilation (Fallout 3). A trap, not a failed lift.
+                    self.unsupported[a] = 'operand: %s %s (%s)' % (mnem, ops, e)
+                    st = 'fnv_trap(0x%08xu, "recomp: unreadable instruction"); return;' % a
                 body[a] = st
                 if len(labels) != queued_n:
                     for t in labels - queued:
@@ -395,7 +440,7 @@ class Recompiler(ls.Lifter):
         h = hashlib.sha1(Path(ls.__file__).read_bytes() + Path(__file__).read_bytes())
         with open(self.exe, 'rb') as f:
             h.update(hashlib.sha256(f.read()).digest())
-        return ROOT / 'out/cache' / ('recomp_%s.pickle' % h.hexdigest()[:16])
+        return game.CACHE / ('recomp_%s.pickle' % h.hexdigest()[:16])
 
     def run(self, entries, use_cache=True):
         import pickle
@@ -460,7 +505,7 @@ class Recompiler(ls.Lifter):
         ref = re.compile(r'\bf_([0-9a-f]{8})\b')
         out = []
         hooks = load_hooks()
-        unaligned = load_addr_list('fnv_unaligned_fp.txt')
+        unaligned = load_addr_list(game.UNALIGNED)
         # static x87 depth (tools/x87_static.py); FNV_X87_DYNAMIC=1 keeps the run-time stack everywhere
         import os
         base = runtime_imm(self.lifted)
@@ -526,6 +571,48 @@ RUNTIME_IMM = {
     0x00c44ceb: ('b_ = 0x1u', 'b_ = fnv_ptm_workers'),            # StartThreads
     0x00c44d4b: ('b_ = 0x1u', 'b_ = fnv_ptm_workers'),            # WaitForThreads
 }
+
+
+LIBM_XMM = {}
+if game.TES5:
+    # TESV.exe (2013, VS2008): the CRT runs from about here (std::_Lockit at 0x00f50e7c, the lowest helper found by
+    # matching New Vegas's CRT code); x87 maths like New Vegas. Not yet identified: the CRT maths entry points (each
+    # matches twice: VS2008 has x87 and SSE2 copies), memmove.
+    CRT_LO = 0x00f50000
+    INTRINSICS = {0x00f52e30: 'memmove', 0x00f537f0: 'memmove', 0x00f52240: 'memset', 0x00f5b670: 'strlen', 0x00f6fc7d: 'memcmp', 0x00f5d180: 'strcmp',
+                  0x00f520f0: 'strchr', 0x00f53700: 'strrchr', 0x00f521b0: 'strstr', 0x00f54538: 'strncmp',
+                  0x00f59140: 'strncpy', 0x00f593f0: 'strpbrk'}
+    RUNTIME_IMM = {}
+    # identified by byte match with New Vegas (sqrt fabs fmod exp), by running them natively on test values (floor
+    # ceil exp pow atan sin cos tan, _CIpow _CIexp; skyrim/harness) and by their x87 cores (log fldln2+fyl2x, log10
+    # fldlg2+fyl2x; asin = fpatan(x / sqrt(1-x^2)), acos = the operands swapped)
+    CRT_MATH = {0x00f52d84: ('sqrt', 1), 0x00f531cc: ('fabs', 1), 0x00f53290: ('fmod', 2), 0x00f55df0: ('exp', 1),
+                0x00f53f40: ('floor', 1), 0x00f54a20: ('ceil', 1), 0x00f54070: ('pow', 2), 0x00f54b40: ('cos', 1),
+                0x00f54c70: ('acos', 1), 0x00f54dc0: ('sin', 1), 0x00f54ef0: ('asin', 1), 0x00f55230: ('atan', 1),
+                0x00f55350: ('log', 1), 0x00f554a0: ('tan', 1), 0x00f5af10: ('log10', 1),
+                0x00f55dd0: ('atan2', 2)}   # (y, x) doubles on the stack: dispatch table 0x012df3a0 named "atan2"
+    # x87-convention helpers (argument and result in st0; pow: st1 ^ st0), inlined by name (INLINE_HELPERS)
+    FO3_NAMES = {0x00f53e50: '_chkstk', 0x00f52680: '_ftol2_sse', 0x00f54b80: '_CIcos', 0x00f54cb0: '_CIacos',
+                 0x00f54e00: '_CIsin', 0x00f54f30: '_CIasin', 0x00f55270: '_CIatan', 0x00f55390: '_CIlog',
+                 0x00f554e0: '_CItan', 0x00f55e2c: '_CIexp', 0x00f5af50: '_CIlog10', 0x00f540b0: '_CIpow',
+                 0x00f5329a: '_CIfmod', 0x00f52d70: '_CIsqrt', 0x00f55dda: '_CIatan2'}
+    # _CIatan2 / atan2 (0x00f55dda / 0x00f55dd0, 17 call sites each) were missing until 2026-12-23 as well: the
+    # stick direction (and other headings) came out wrong -- the left stick only walked forward. A scan of every
+    # CRT stub of the form `mov edx, <table>; jmp <dispatcher>` found no other unmapped one (fmod's pair is mapped).
+    # _CIsqrt (0x00f52d70, 595 call sites) was missing until 2026-12-23: the lifted call left st0 as it was, so every
+    # x87 square root returned its argument (bound radii came out squared: frustum culling and distances broken)
+elif not game.FNV:
+    # Fallout3.exe (Steam, 2021, VS2019): none of New Vegas's addresses apply. The statically linked runtime (the C++
+    # library, then the CRT) starts around 0xd78f00; a little early only costs register reloads after calls.
+    CRT_LO = 0x00d78000
+    INTRINSICS, RUNTIME_IMM = {}, {}
+    # identified by running the exe's own code on test values (32-bit harness, 2026-12-22)
+    CRT_MATH = {0x00d80de0: ('floor', 1), 0x00d81f20: ('ceil', 1)}
+    # VS2019's __libm_sse2_* (/arch:SSE2 code calls them): the argument and the result in xmm0's low double
+    LIBM_XMM = {0x00d7ed50: 'sqrt', 0x00d8a370: 'sin', 0x00d8a1b0: 'cos', 0x00d83340: 'tan', 0x00d878a0: 'atan',
+                0x00d87c50: 'exp', 0x00d8b4a0: 'log', 0x00d8b7b0: 'log10', 0x00d87350: 'asin', 0x00d89c90: 'acos'}
+    # helpers found by their code (the lifter handles these by name): the stack probe, x87-convention math
+    FO3_NAMES = {0x00d7a190: '_chkstk', 0x00d8db30: '_CIsqrt', 0x00d7a0e0: '_ftol2_sse'}
 
 
 def runtime_imm(lifted):
@@ -625,7 +712,7 @@ def unaligned_fp(src):
 
 
 def load_hooks():
-    return load_addr_list('fnv_hooks.txt')
+    return load_addr_list(game.HOOKS)
 
 
 def load_addr_list(name):
@@ -795,6 +882,39 @@ def saved_inputs(img, entries, sizes, text):
     return out
 
 
+class LazySavedInputs(dict):
+    """Fallout 3: saved_inputs computed per call target when a call is lifted. Its functions are found from the
+    relocations, immediates and calls, and ~30k of the 82k lifted ones are only discovered while lifting, so a scan of
+    the entry list missed them: a call to 0x445980 (Havok's per-island pool, edi is its input) kept the caller's
+    stale edi and Havok read a garbage pool (the new-game crash, 2026-12-22). Registers a callee passes through
+    unwritten to its own direct callees count as read when those read them."""
+
+    def __init__(self, img, sizes, text):
+        super().__init__()
+        tsec = next(s for s in img.sections if s['name'] == '.text')
+        self.si = (img.data[tsec['raw']:tsec['raw'] + tsec['rsize']], tsec['start'], sizes, text)
+        self.busy = set()
+        sys.setrecursionlimit(max(sys.getrecursionlimit(), 50000))
+
+    def get(self, f, default=None):
+        if f not in self:
+            self[f] = self._compute(f)
+        return dict.get(self, f) or default
+
+    def _compute(self, f):
+        if f in self.busy:                      # a call cycle: what is known so far
+            return 0
+        self.busy.add(f)
+        _W['si'] = self.si
+        o, ed = _saved_scan([f])
+        m = o.get(f, 0)
+        for tgt, pm in ed.get(f, []):
+            if m & pm != pm:
+                m |= (self.get(tgt) or 0) & pm
+        self.busy.discard(f)
+        return m
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--exe', required=True)
@@ -806,13 +926,16 @@ def main():
     img = Image(a.exe)
     tsec = next(s for s in img.sections if s['name'] == '.text')
     text = (tsec['start'], tsec['start'] + tsec['vsize'])
-    units = json.loads((Path(DECOMP_DIR) / 'build/units.json').read_text())['units']
+    # Fallout 3 has no decompilation: its functions are found from the relocations, immediates and calls alone
+    units = json.loads((Path(DECOMP_DIR) / 'build/units.json').read_text())['units'] if game.FNV else []
     names = {}
     for u in units:
         for f in u['functions']:
             names.setdefault(int(f['address'], 16), f['symbol'])
         for k, v in u.get('symbols', {}).items():
             names.setdefault(int(v, 0), k)
+    if not game.FNV:
+        names.update(FO3_NAMES)
     starts, sizes, ent, pe_entry, from_data = entries_of(img, units, text)
     if a.only:
         ent = {int(x, 16) for x in a.only.split(',')}
@@ -822,8 +945,9 @@ def main():
     pe = struct.unpack_from('<I', img.data, 0x3c)[0]
     iat_rva, iat_size = struct.unpack_from('<II', img.data, pe + 24 + 96 + 12 * 8)
     rc.iat = (img.base + iat_rva, img.base + iat_rva + iat_size)   # import address table (fnv_iat in the runtime)
-    rc.saved_in = saved_inputs(img, ent, sizes, text)
-    print('callee-saved inputs: %d functions read ebx/esi/edi/ebp as inputs' % len(rc.saved_in), flush=True)
+    rc.saved_in = saved_inputs(img, ent, sizes, text) if game.FNV else LazySavedInputs(img, sizes, text)
+    print('callee-saved inputs: %s' % ('%d functions read ebx/esi/edi/ebp as inputs' % len(rc.saved_in) if game.FNV
+                                       else 'per call target, while lifting'), flush=True)
     rc.run(sorted(ent), use_cache=not a.no_cache)
     OUT.mkdir(parents=True, exist_ok=True)
     for old in OUT.glob('recomp_*.cpp'):

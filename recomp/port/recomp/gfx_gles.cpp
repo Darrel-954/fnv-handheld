@@ -29,6 +29,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <cmath>
 #include <condition_variable>
 #include <deque>
 #include <unordered_set>
@@ -124,6 +125,10 @@ struct Fmt
     uint32_t bpp = 4;                   // bytes per pixel of the data the PAL sends (not blocks)
 };
 bool g_float_rt = false;
+// 32-bit float textures (R32F, RG32F, RGBA32F) are not filterable in GLES 3.0 without GL_OES_texture_float_linear (the
+// Mali-G31 blob lacks it): a linear sampler makes them incomplete and every fetch returns 0. Skyrim samples its R32F
+// depth texture linearly for soft particles and fog clouds, which then drew as hard-edged opaque boxes (2026-12-23).
+bool g_float_linear = false;
 Fmt format_of(uint32_t f, bool target)
 {
     Fmt m;
@@ -163,6 +168,23 @@ Fmt format_of(uint32_t f, bool target)
     return m;
 }
 
+
+// FNV_MALLOC_ATTR=1 (diagnosis): the glibc heap change (mallinfo2 in-use bytes, process-wide, so other threads add noise)
+// across the renderer's GL calls by kind, logged with the memory line: what the GL driver keeps on the CPU per object.
+#include <malloc.h>
+namespace mattr
+{
+enum { PROG, BUF_NEW, BUF_UP, TEX_NEW, TEX_UP, DESTROY, DRAW, N };
+static const char* const names[N] = {"programs", "buffer creates", "buffer uploads", "texture creates", "texture uploads", "destroys", "draws"};
+static const bool on = [] { const char* e = getenv("FNV_MALLOC_ATTR"); return e && atoi(e); }();
+static long long acc[N]; static unsigned long long cnt[N];
+struct Scope
+{
+    int k; size_t u0 = 0;
+    explicit Scope(int kind) : k(kind) { if (on) u0 = mallinfo2().uordblks; }
+    ~Scope() { if (on) { acc[k] += (long long)mallinfo2().uordblks - (long long)u0; ++cnt[k]; } }
+};
+}
 // ---- resources ------------------------------------------------------------------------------------------------------
 struct Tex
 {
@@ -188,6 +210,7 @@ struct Buf
     int arena = -1;                 // suballocated: index into Gles::arenas, data at [base, base + size)
     uint32_t base = 0;
     uint32_t vlo = ~0u, vhi = 0;    // suballocated: bytes written so far (a rewrite moves it to its own buffer)
+    uint32_t usage = 0;             // D3DUSAGE_* (FNV_BUF_LOG)
 };
 struct Elem { uint32_t stream, offset, type, usage, index; };
 struct Shader { uint32_t id, stage; D3dShaderInfo info; bool ok = false; uint32_t highp_logged = 0; std::string sha; };
@@ -204,10 +227,11 @@ struct Program
     bool ok = false;
     bool pending = false;           // FNV_SHADER_ASYNC: being compiled/loaded on the shader thread; its draws are skipped
     uint64_t serial = 0;
+    uint32_t used_frame = 0;        // the last frame a draw asked for it (eviction, FNV_PROG_EVICT)
     std::shared_ptr<Shader> vs, ps;
-    GLint vc = -1, pc = -1, vci = -1, pci = -1, vcb = -1, pcb = -1, bgra = -1, afunc = -1, aref = -1, fcs = -1, tint = -1;
+    GLint vc = -1, pc = -1, vci = -1, pci = -1, vcb = -1, pcb = -1, bgra = -1, afunc = -1, aref = -1, fcs = -1, tint = -1, hpx = -1;
     uint32_t tint_val = ~0u;
-    float fcs_val[2] = {0, 0};
+    float fcs_val[2] = {0, 0}, hpx_val[2] = {0, 0};
     uint32_t vver = ~0u, pver = ~0u, viver = ~0u, piver = ~0u, vbver = ~0u, pbver = ~0u;
     int bgra_val = -1, afunc_val = -1;
     float aref_val = -1;
@@ -359,6 +383,14 @@ struct Gles
     bool occ_count = false;
     int occ_lanes = 0;                   // binding points in use (min of kOccLanes and the driver's limits)
     GLuint occ_buf = 0;
+    // FNV_OCC_GPU=0/1: zero and read the counters through GPU copies (occ_zero, occ_rb) instead of CPU writes/maps of
+    // the busy counter buffer; Skyrim on by default
+#ifdef FNV_GAME_TES5
+    const bool occ_gpu = !(getenv("FNV_OCC_GPU") && !atoi(getenv("FNV_OCC_GPU")));
+#else
+    const bool occ_gpu = getenv("FNV_OCC_GPU") && atoi(getenv("FNV_OCC_GPU"));
+#endif
+    GLuint occ_zero = 0, occ_rb[kOccSlots] = {};
     uint32_t occ_next = 0;
     struct Lane { int32_t id = -1; uint32_t slot = 0; float scale = 0; };
     Lane lanes[kOccLanes];
@@ -388,6 +420,18 @@ struct Gles
             glBindBuffer(GL_ATOMIC_COUNTER_BUFFER, occ_buf);
             glBufferData(GL_ATOMIC_COUNTER_BUFFER, (kOccSlots + 1) * 4, z.data(), GL_DYNAMIC_READ);
             for (int i = 0; i < occ_lanes; ++i) glBindBufferRange(GL_ATOMIC_COUNTER_BUFFER, i, occ_buf, kOccScratch * 4, 4);
+            if (occ_gpu)
+            {
+                glGenBuffers(1, &occ_zero);
+                glBindBuffer(GL_COPY_READ_BUFFER, occ_zero);
+                glBufferData(GL_COPY_READ_BUFFER, 4, z.data(), GL_STATIC_DRAW);
+                glGenBuffers(kOccSlots, occ_rb);
+                for (uint32_t i = 0; i < kOccSlots; ++i)
+                {
+                    glBindBuffer(GL_COPY_WRITE_BUFFER, occ_rb[i]);
+                    glBufferData(GL_COPY_WRITE_BUFFER, 4, z.data(), GL_DYNAMIC_READ);
+                }
+            }
             occ_count = glGetError() == GL_NO_ERROR;
         }
         glog("[gfx] occlusion queries: %s (GLES %d.%d, fragment atomic counters %d in %d buffers, %d bindings; %d nested)\n",
@@ -407,9 +451,20 @@ struct Gles
             if (k < 0) { if (occ_log && occ_logged < 200) { ++occ_logged; glog("[gfx] occlusion query %u: begin dropped (%d open)\n", id, occ_lanes); } return; }
             Lane& l = lanes[k];
             l.id = (int32_t)id; l.slot = occ_next++ % kOccSlots; l.scale = 0;
-            const uint32_t zero = 0;
-            glBindBuffer(GL_ATOMIC_COUNTER_BUFFER, occ_buf);
-            glBufferSubData(GL_ATOMIC_COUNTER_BUFFER, l.slot * 4, 4, &zero);
+            if (occ_gpu)
+            {
+                // the slot is zeroed by a GPU copy: glBufferSubData into the counter buffer, which earlier queries'
+                // draws still use, made the Mali blob wait for the GPU (8-22 ms a frame in Skyrim, 2 queries)
+                glBindBuffer(GL_COPY_READ_BUFFER, occ_zero);
+                glBindBuffer(GL_COPY_WRITE_BUFFER, occ_buf);
+                glCopyBufferSubData(GL_COPY_READ_BUFFER, GL_COPY_WRITE_BUFFER, 0, l.slot * 4, 4);
+            }
+            else
+            {
+                const uint32_t zero = 0;
+                glBindBuffer(GL_ATOMIC_COUNTER_BUFFER, occ_buf);
+                glBufferSubData(GL_ATOMIC_COUNTER_BUFFER, l.slot * 4, 4, &zero);
+            }
             glBindBufferRange(GL_ATOMIC_COUNTER_BUFFER, k, occ_buf, l.slot * 4, 4);
             if (occ_log && occ_begin_logged < 8) { ++occ_begin_logged; glog("[gfx] occlusion query %u: begin (lane %d, frame %u)\n", id, k, frames); }
             return;
@@ -428,6 +483,14 @@ struct Gles
                 {
                     Lane& l = lanes[k];
                     p_memory_barrier(GL_ATOMIC_COUNTER_BARRIER_BIT | GL_BUFFER_UPDATE_BARRIER_BIT);
+                    if (occ_gpu)
+                    {
+                        // the count goes to the slot's own read-back buffer, so reading it (once its fence passed)
+                        // does not map the counter buffer the GPU is still using
+                        glBindBuffer(GL_COPY_READ_BUFFER, occ_buf);
+                        glBindBuffer(GL_COPY_WRITE_BUFFER, occ_rb[l.slot]);
+                        glCopyBufferSubData(GL_COPY_READ_BUFFER, GL_COPY_WRITE_BUFFER, l.slot * 4, 0, 4);
+                    }
                     qpending.push_back({id, 0, (int32_t)l.slot, l.scale > 0 ? l.scale : 1.f, glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0)});
                     glBindBufferRange(GL_ATOMIC_COUNTER_BUFFER, k, occ_buf, kOccScratch * 4, 4);
                     l.id = -1;
@@ -453,11 +516,23 @@ struct Gles
                 if (st != GL_SIGNALED) { ++i; continue; }
                 glDeleteSync(p.fence);
                 uint32_t v = 0;
-                glBindBuffer(GL_ATOMIC_COUNTER_BUFFER, occ_buf);
-                if (const void* m = glMapBufferRange(GL_ATOMIC_COUNTER_BUFFER, p.slot * 4, 4, GL_MAP_READ_BIT))
+                if (occ_gpu)
                 {
-                    memcpy(&v, m, 4);
-                    glUnmapBuffer(GL_ATOMIC_COUNTER_BUFFER);
+                    glBindBuffer(GL_COPY_READ_BUFFER, occ_rb[p.slot]);
+                    if (const void* m = glMapBufferRange(GL_COPY_READ_BUFFER, 0, 4, GL_MAP_READ_BIT))
+                    {
+                        memcpy(&v, m, 4);
+                        glUnmapBuffer(GL_COPY_READ_BUFFER);
+                    }
+                }
+                else
+                {
+                    glBindBuffer(GL_ATOMIC_COUNTER_BUFFER, occ_buf);
+                    if (const void* m = glMapBufferRange(GL_ATOMIC_COUNTER_BUFFER, p.slot * 4, 4, GL_MAP_READ_BIT))
+                    {
+                        memcpy(&v, m, 4);
+                        glUnmapBuffer(GL_ATOMIC_COUNTER_BUFFER);
+                    }
                 }
                 res = (uint32_t)((double)v * p.scale + 0.5);
                 if (occ_log && occ_logged < 120) { ++occ_logged; glog("[gfx] occlusion query %u: %u samples x %.2f = %u\n", p.id, v, p.scale, res); }
@@ -564,6 +639,7 @@ struct Gles
     {
         const char* ext = (const char*)glGetString(GL_EXTENSIONS);
         g_float_rt = ext && (strstr(ext, "GL_EXT_color_buffer_float") || strstr(ext, "GL_EXT_color_buffer_half_float"));
+        g_float_linear = ext && strstr(ext, "GL_OES_texture_float_linear");
         glog("[gfx] extensions: %s\n", ext ? ext : "(none)");
         glGetIntegerv(GL_MAX_COMBINED_TEXTURE_IMAGE_UNITS, &max_units);
         query_count_init();
@@ -603,8 +679,103 @@ struct Gles
         glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
         glFrontFace(GL_CCW);                             // D3D's clockwise front face, after the y flip
         default_states();
+        if (getenv("FNV_GLTEST") && atoi(getenv("FNV_GLTEST"))) gl_object_costs();
         glog("[gfx] backend up: %d texture units, float targets %s, top mips dropped: %u, textures %s\n", max_units,
              g_float_rt ? "yes" : "no", tex_skip, no_textures ? "off (FNV_GFX_NOTEX)" : "on");
+    }
+
+    // FNV_GLTEST=1 (diagnosis): what one GL object of each kind costs the driver, in glibc heap (mallinfo2) and in GPU
+    // pages (Mali: debugfs gpu_memory, every context), 500 made, then deleted; logged at start-up
+    static long mali_kb()
+    {
+        long kb = -1;
+        if (FILE* f = fopen("/sys/kernel/debug/mali0/gpu_memory", "r"))
+        {
+            char name[64]; long pages;
+            if (fscanf(f, "%63s %ld", name, &pages) == 2) kb = pages * 4;
+            fclose(f);
+        }
+        return kb;
+    }
+    void gl_object_costs()
+    {
+        const int N = 400;
+        struct K { const char* name; int tex, sz, lv, buf; GLenum fmt, usage; bool fbo; };   // buf < 0: no initial data
+        static const K kinds[] = {
+            {"1x1 RGBA8 texture", 1, 1, 1, 0, GL_RGBA8, 0, false},
+            {"64x64 ETC2 RGBA, 1 level", 1, 64, 1, 0, texpack::GL_ETC2_RGBA8_EAC, 0, false},
+            {"64x64 ETC2 RGBA, 7 levels", 1, 64, 7, 0, texpack::GL_ETC2_RGBA8_EAC, 0, false},
+            {"16x16 ETC2 RGBA, 5 levels", 1, 16, 5, 0, texpack::GL_ETC2_RGBA8_EAC, 0, false},
+            {"256x256 ETC2 RGBA, 9 levels", 1, 256, 9, 0, texpack::GL_ETC2_RGBA8_EAC, 0, false},
+            {"512x512 ETC2 RGBA, 10 levels", 1, 512, 10, 0, texpack::GL_ETC2_RGBA8_EAC, 0, false},
+            {"64x64 RGBA8 target + framebuffer, cleared", 1, 64, 1, 0, GL_RGBA8, 0, true},
+            {"4 KB buffer, DYNAMIC_DRAW", 0, 0, 0, 4096, 0, GL_DYNAMIC_DRAW, false},
+            {"4 KB buffer, STATIC_DRAW", 0, 0, 0, 4096, 0, GL_STATIC_DRAW, false},
+            {"64 KB buffer, DYNAMIC_DRAW", 0, 0, 0, 65536, 0, GL_DYNAMIC_DRAW, false},
+            {"64 KB buffer, STATIC_DRAW", 0, 0, 0, 65536, 0, GL_STATIC_DRAW, false},
+            {"24 KB buffer, STATIC_DRAW", 0, 0, 0, 24576, 0, GL_STATIC_DRAW, false},
+            {"16 KB buffer", 0, 0, 0, 16384, 0, GL_STATIC_DRAW, false},
+            {"32 KB buffer", 0, 0, 0, 32768, 0, GL_STATIC_DRAW, false},
+            {"48 KB buffer", 0, 0, 0, 49152, 0, GL_STATIC_DRAW, false},
+            {"60 KB buffer", 0, 0, 0, 61440, 0, GL_STATIC_DRAW, false},
+            {"68 KB buffer", 0, 0, 0, 69632, 0, GL_STATIC_DRAW, false},
+            {"128 KB buffer", 0, 0, 0, 131072, 0, GL_STATIC_DRAW, false},
+            {"256 KB buffer", 0, 0, 0, 262144, 0, GL_STATIC_DRAW, false},
+            {"1 MB buffer", 0, 0, 0, 1048576, 0, GL_STATIC_DRAW, false},
+            {"64 KB buffer, no data", 0, 0, 0, -65536, 0, GL_STATIC_DRAW, false},
+        };
+        static std::vector<uint8_t> data(1 << 20);
+        auto settle = [] { glFinish(); usleep(300000); glFinish(); };
+        const int only = atoi(getenv("FNV_GLTEST"));   // n > 0: only kind n (frees are deferred: one kind per run)
+        for (const K& k : kinds)
+        {
+            if (only > 0 && &k - kinds != only - 1) continue;
+            std::vector<GLuint> o(N), fb(N);
+            settle();
+            const long h0 = (long)mallinfo2().uordblks, g0 = mali_kb();
+            for (int i = 0; i < N; ++i)
+            {
+                if (k.tex)
+                {
+                    glGenTextures(1, &o[i]);
+                    glBindTexture(GL_TEXTURE_2D, o[i]);
+                    glTexStorage2D(GL_TEXTURE_2D, k.lv, k.fmt, k.sz, k.sz);
+                    for (int l = 0; l < k.lv; ++l)
+                    {
+                        const int w = std::max(k.sz >> l, 1), bw = (w + 3) / 4;
+                        if (k.fmt == GL_RGBA8) glTexSubImage2D(GL_TEXTURE_2D, l, 0, 0, w, w, GL_RGBA, GL_UNSIGNED_BYTE, data.data());
+                        else glCompressedTexSubImage2D(GL_TEXTURE_2D, l, 0, 0, w, w, k.fmt, bw * bw * 16, data.data());
+                    }
+                    if (k.fbo)
+                    {
+                        glGenFramebuffers(1, &fb[i]);
+                        glBindFramebuffer(GL_FRAMEBUFFER, fb[i]);
+                        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, o[i], 0);
+                        glClear(GL_COLOR_BUFFER_BIT);
+                    }
+                }
+                else
+                {
+                    glGenBuffers(1, &o[i]);
+                    glBindBuffer(GL_COPY_WRITE_BUFFER, o[i]);
+                    glBufferData(GL_COPY_WRITE_BUFFER, std::abs(k.buf), k.buf < 0 ? nullptr : data.data(), k.usage);
+                }
+            }
+            glBindFramebuffer(GL_FRAMEBUFFER, 0);
+            settle();
+            const long h1 = (long)mallinfo2().uordblks, g1 = mali_kb();
+            for (int i = 0; i < N; ++i)
+            {
+                if (fb[i]) glDeleteFramebuffers(1, &fb[i]);
+                if (k.tex) glDeleteTextures(1, &o[i]); else glDeleteBuffers(1, &o[i]);
+            }
+            settle();
+            const long h2 = (long)mallinfo2().uordblks, g2 = mali_kb();
+            glog("[gfx] GL object cost, %s: heap %+.1f KB, GPU %+.1f KB each; left after deleting all %d: heap %+.0f KB, GPU %+ld KB\n",
+                 k.name, (h1 - h0) / 1024.0 / N, (double)(g1 - g0) / N, N, (h2 - h0) / 1024.0, g2 - g0);
+        }
+        glBindTexture(GL_TEXTURE_2D, 0);
+        glBindBuffer(GL_COPY_WRITE_BUFFER, 0);
     }
 
     void default_states()
@@ -621,6 +792,7 @@ struct Gles
     // ---- textures -----------------------------------------------------------------------------------------------
     void create_texture(const uint32_t* w)
     {
+        mattr::Scope mattr_scope(mattr::TEX_NEW);
         auto t = std::make_unique<Tex>();
         t->id = w[0]; t->kind = w[1]; t->fmt = w[2]; t->w = w[3] ? w[3] : 1; t->h = w[4] ? w[4] : 1;
         t->depth = w[5] ? w[5] : 1; t->levels = w[6]; t->usage = w[7];
@@ -670,8 +842,18 @@ struct Gles
         tex[t->id] = std::move(t);
     }
 
+    // Arm's Mali blob gives every mip level its own page-aligned GPU allocation plus ~4 KB of driver heap (FNV_GLTEST):
+    // a 16x16 ETC2 texture's 5 levels hold 0.4 KB of data and cost 22 KB of GPU memory and 23 KB of heap. Levels whose
+    // larger side is under FNV_TEX_MIN_MIP (default 4: the 2x2 and 1x1 levels, one ETC2 block each) are left out; the
+    // sampler stops at the last level kept (GL_TEXTURE_MAX_LEVEL). 0/1 keeps every level. Render targets keep theirs.
+    const uint32_t min_mip = [] { const char* e = getenv("FNV_TEX_MIN_MIP"); return e ? (uint32_t)atoi(e) : 4u; }();
+    uint32_t st_mips_dropped = 0;
     void alloc(Tex* t, GLenum ifmt)
     {
+        if (!t->render && t->target != GL_TEXTURE_3D && min_mip > 1)
+            while (t->glevels > 1 && std::max(t->gw >> (t->glevels - 1), t->gh >> (t->glevels - 1)) < min_mip
+                   && std::max(t->gw, t->gh) >= min_mip)
+                --t->glevels, ++st_mips_dropped;
         glGenTextures(1, &t->gl);
         active_unit(0);
         glBindTexture(t->target, t->gl);
@@ -789,7 +971,8 @@ struct Gles
         for (uint32_t i = top; i < c.levels; ++i)
         {
             const texpack::Entry& e = pk.level(c, i);
-            glCompressedTexSubImage2D(GL_TEXTURE_2D, (GLint)(i - top), 0, 0, e.w, e.h, c.glfmt, e.size, data + at);
+            if (i - top < t->glevels)                       // (alloc may leave out the smallest levels)
+                glCompressedTexSubImage2D(GL_TEXTURE_2D, (GLint)(i - top), 0, 0, e.w, e.h, c.glfmt, e.size, data + at);
             at += e.size;
         }
         chain_bytes += at;
@@ -964,6 +1147,7 @@ struct Gles
             alloc(t, f);
             t->f.swz[0] = GL_RED;                       // (ETC2 data is RGBA already)
         }
+        if (gl_level >= t->glevels) return;             // a level alloc left out (FNV_TEX_MIN_MIP)
         active_unit(0);                                 // uploads go through unit 0
         bind_unit(0, t->target, t->gl);
         std::vector<uint8_t> enc;
@@ -1009,6 +1193,7 @@ struct Gles
 
     void upload_texture(const uint32_t* w, uint32_t bytes)
     {
+        mattr::Scope mattr_scope(mattr::TEX_UP);
         { auto it0 = tex.find(w[0]); if (it0 != tex.end()) it0->second->uploaded_frame = frames; }
         auto it = tex.find(w[0]);
         if (it == tex.end() || (!it->second->gl && !it->second->deferred) || it->second->chained) return;
@@ -1088,6 +1273,7 @@ struct Gles
 
     void destroy(uint32_t id)
     {
+        mattr::Scope mattr_scope(mattr::DESTROY);
         auto t = tex.find(id);
         if (t != tex.end())
         {
@@ -1135,12 +1321,21 @@ struct Gles
     }
 
     // ---- buffers ------------------------------------------------------------------------------------------------
+    // FNV_GLES_LOCKFLAGS=0/1: uploads follow the D3D lock flags (see upload_buffer); Skyrim on by default
+#ifdef FNV_GAME_TES5
+    const bool lock_flags = !(getenv("FNV_GLES_LOCKFLAGS") && !atoi(getenv("FNV_GLES_LOCKFLAGS")));
+#else
+    const bool lock_flags = getenv("FNV_GLES_LOCKFLAGS") && atoi(getenv("FNV_GLES_LOCKFLAGS"));
+#endif
+    uint64_t st_up_discard = 0, st_up_unsync = 0;
     void create_buffer(const uint32_t* w, uint32_t bytes)
     {
+        mattr::Scope mattr_scope(mattr::BUF_NEW);
         destroy(w[0]);
         auto b = std::make_unique<Buf>();
         b->id = w[0]; b->size = w[1]; b->kind = w[2];
         uint32_t usage = bytes >= 16 ? w[3] : 0x200;   // 0x200 D3DUSAGE_DYNAMIC
+        b->usage = usage;
         if (suballoc && b->size && b->size <= kSubMax && !(usage & 0x200) && sub_alloc(b->size, b->arena, b->base))
         {
             b->gl = arenas[b->arena].gl;
@@ -1154,16 +1349,31 @@ struct Gles
     }
     void upload_buffer(const uint32_t* w, uint32_t bytes)
     {
-        auto it = bufs.find(w[0]);
+        mattr::Scope mattr_scope(mattr::BUF_UP);
+        auto it = bufs.find(w[0] & kUpIdMask);
         if (it == bufs.end()) return;
         uint32_t off = w[1], size = w[2];
         if (off >= it->second->size) return;
         if (size > it->second->size - off) size = it->second->size - off;
         if (size + 12 > bytes) size = bytes > 12 ? bytes - 12 : 0;
         Buf& b = *it->second;
+        // FNV_BUF_LOG=<seconds>: every upload of the two frames after that much run time, with its path and time
+        static const double buf_log_s = getenv("FNV_BUF_LOG") ? atof(getenv("FNV_BUF_LOG")) : -1.0;
+        static const double buf_log_t0 = gfx_now_ms();
+        static uint32_t buf_log = 0;
+        if (buf_log_s >= 0 && !buf_log && gfx_now_ms() - buf_log_t0 >= buf_log_s * 1000.0) buf_log = frames + 1;
+        struct LogOne
+        {
+            Buf& b; uint32_t off, size; const char* path = "subdata"; double t0;
+            bool on;
+            LogOne(Buf& b, uint32_t off, uint32_t size, bool on) : b(b), off(off), size(size), t0(on ? gfx_now_ms() : 0), on(on) {}
+            ~LogOne() { if (on) glog("[buflog] buf %u size %u kind %u usage %x arena %d off %u len %u %s %.3f ms\n", b.id, b.size,
+                                     b.kind, b.usage, b.arena, off, size, path, gfx_now_ms() - t0); }
+        } lg(b, off, size, buf_log && frames >= buf_log && frames < buf_log + 2);
         if (b.arena >= 0 && size)
         {
-            if (off < b.vhi && off + size > b.vlo) sub_move_out(b);       // rewrite: the GPU may still read the old bytes
+            lg.path = "arena";
+            if (off < b.vhi && off + size > b.vlo) { sub_move_out(b); lg.path = "moveout"; }  // rewrite: the GPU may still read the old bytes
             else
             {
                 glBindBuffer(GL_COPY_WRITE_BUFFER, b.gl);
@@ -1178,6 +1388,31 @@ struct Gles
             }
         }
         glBindBuffer(GL_COPY_WRITE_BUFFER, b.gl);
+        if (lock_flags && size && b.arena < 0)
+        {
+            // the D3D lock flags (Skyrim: dynamic vertex/index rings appended with NOOVERWRITE, restarted with DISCARD):
+            // glBufferSubData into a buffer the GPU still reads made the Mali blob wait for it (up to 1.5 ms an upload,
+            // 18 ms a frame outdoors). DISCARD: a new store (orphan); NOOVERWRITE: the game vouches that the GPU does
+            // not read these bytes, so they are written unsynchronized.
+            if (w[0] & kUpDiscard)
+            {
+                glBufferData(GL_COPY_WRITE_BUFFER, b.size ? b.size : 4, nullptr, GL_DYNAMIC_DRAW);
+                lg.path = "discard";
+                ++st_up_discard;
+            }
+            else if (w[0] & kUpNoOverwrite)
+            {
+                if (void* p = glMapBufferRange(GL_COPY_WRITE_BUFFER, off, size,
+                                               GL_MAP_WRITE_BIT | GL_MAP_UNSYNCHRONIZED_BIT | GL_MAP_INVALIDATE_RANGE_BIT))
+                {
+                    memcpy(p, w + 3, size);
+                    glUnmapBuffer(GL_COPY_WRITE_BUFFER);
+                    lg.path = "nooverwrite";
+                    ++st_up_unsync;
+                    return;
+                }
+            }
+        }
         glBufferSubData(GL_COPY_WRITE_BUFFER, off, size, w + 3);
     }
 
@@ -1275,6 +1510,12 @@ struct Gles
         uint32_t W = (dt.gw + 3) / 4, H = (dt.gh + 3) / 4;
         if (dt.gw < 160 || W > PalHiZ::kMaxW || H > PalHiZ::kMaxH) return;
         occ_done = frames;
+        if (occ_log && frames % 300 == 0)
+        {
+            std::string o;
+            for (auto& kv : ds_draws) o += " " + std::to_string(kv.first) + ":" + std::to_string(kv.second);
+            glog("[gfx] occlusion map frame %u: depth %u (%ux%u, %u draws); depth surfaces (id:draws)%s\n", frames, ds, dt.gw, dt.gh, n->second, o.c_str());
+        }
         if (!occ_prog && !occ_init()) { g_pal_occlusion = false; return; }
         occ_collect();
         if (occ_w != W || occ_h != H)
@@ -1317,6 +1558,78 @@ struct Gles
         glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
         occ_fence[i] = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
         occ_pframe[i] = frames; occ_pw[i] = W; occ_ph[i] = H;
+    }
+    // OP_DEPTH_COPY (pal_d3d9.h): dst.r = src depth (Skyrim's R32F depth pass, replaced by this copy)
+    GLuint dc_prog = 0, dc_fbo = 0, dc_smp = 0, dc_vao = 0;
+    GLint dc_scale = -1;
+    bool dc_failed = false;
+    uint32_t dc_count = 0;
+    void depth_copy(const uint32_t* w)
+    {
+        auto dt = tex.find(w[0]), st = tex.find(w[1]);
+        if (dt == tex.end() || st == tex.end() || !dt->second->gl || !st->second->gl || !st->second->f.depth || dc_failed) return;
+        if (!dc_prog)
+        {
+            static const char* vsrc = "#version 300 es\nvoid main() { gl_Position = vec4(float(gl_VertexID == 1) * 4.0 - 1.0, "
+                                      "float(gl_VertexID == 2) * 4.0 - 1.0, 0.0, 1.0); }\n";
+            static const char* fsrc =
+                "#version 300 es\nprecision highp float; precision highp int;\nuniform highp sampler2D d;\nuniform highp vec2 sc;\nout vec4 o;\n"
+                "void main() { o = vec4(texelFetch(d, ivec2(gl_FragCoord.xy * sc), 0).r, 0.0, 0.0, 1.0); }\n";
+            GLuint vs = compile(GL_VERTEX_SHADER, vsrc), fs = compile(GL_FRAGMENT_SHADER, fsrc);
+            if (!vs || !fs) { dc_failed = true; return; }
+            dc_prog = glCreateProgram();
+            glAttachShader(dc_prog, vs); glAttachShader(dc_prog, fs);
+            glLinkProgram(dc_prog);
+            glDeleteShader(vs); glDeleteShader(fs);
+            GLint ok = 0;
+            glGetProgramiv(dc_prog, GL_LINK_STATUS, &ok);
+            if (!ok) { glog("[gfx] depth copy: program failed to link\n"); dc_failed = true; return; }
+            glUseProgram(dc_prog);
+            glUniform1i(glGetUniformLocation(dc_prog, "d"), 0);
+            dc_scale = glGetUniformLocation(dc_prog, "sc");
+            cur_prog = dc_prog;
+            glGenFramebuffers(1, &dc_fbo);
+            glGenVertexArrays(1, &dc_vao);
+            glGenSamplers(1, &dc_smp);
+            glSamplerParameteri(dc_smp, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+            glSamplerParameteri(dc_smp, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+            glSamplerParameteri(dc_smp, GL_TEXTURE_COMPARE_MODE, GL_NONE);
+            glog("[gfx] depth copy: Skyrim's R32F depth pass replaced by a copy of the main depth\n");
+        }
+        const Tex& D = *dt->second;
+        const Tex& S = *st->second;
+        glBindFramebuffer(GL_FRAMEBUFFER, dc_fbo);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, D.gl, 0);
+        cur_fbo = ~0u;
+        glViewport(0, 0, D.gw, D.gh);
+        gs.vp[0] = -1;
+        set_enable(GL_DEPTH_TEST, 0, gs.depth_test);
+        set_enable(GL_BLEND, 0, gs.blend);
+        set_enable(GL_SCISSOR_TEST, 0, gs.scissor);
+        set_enable(GL_CULL_FACE, 0, gs.cull);
+        set_enable(GL_STENCIL_TEST, 0, gs.stencil);
+        if (gs.cmask != 15) { glColorMask(1, 1, 1, 1); gs.cmask = 15; }
+        glUseProgram(dc_prog);
+        cur_prog = dc_prog;
+        glUniform2f(dc_scale, (float)S.gw / D.gw, (float)S.gh / D.gh);
+        active_unit(0);
+        glBindTexture(GL_TEXTURE_2D, S.gl);
+        glBindSampler(0, dc_smp);
+        unit_target[0] = GL_TEXTURE_2D; unit_tex[0] = S.gl; unit_smp[0] = dc_smp;
+        glBindVertexArray(dc_vao);
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+        glBindVertexArray(vao);
+        static const bool dclog = getenv("FNV_DC_LOG") != nullptr;
+        if (dclog && dc_count % 600 == 0)
+        {
+            float px[4 * 3] = {};
+            glReadPixels(D.gw / 2, 1, 1, 1, GL_RGBA, GL_FLOAT, px);
+            glReadPixels(D.gw / 2, D.gh / 2, 1, 1, GL_RGBA, GL_FLOAT, px + 4);
+            glReadPixels(D.gw / 2, D.gh - 2, 1, 1, GL_RGBA, GL_FLOAT, px + 8);
+            glog("[gfx] depth copy %u: %u -> %u (%ux%u <- %ux%u): rows 1 / mid / top %.5f %.5f %.5f, error %#x\n", dc_count, w[1], w[0], D.gw, D.gh, S.gw, S.gh,
+                 px[0], px[4], px[8], glGetError());
+        }
+        ++dc_count;
     }
     void occ_collect()
     {
@@ -1526,6 +1839,7 @@ struct Gles
     }
     GLuint cached_program(const std::string& vsrc, const std::string& fsrc)
     {
+        mattr::Scope mattr_scope(mattr::PROG);
         cache_setup();
         const std::string& ver = gl_version;
         uint64_t h = fnv1a(fsrc, fnv1a(vsrc + '\1', fnv1a(ver + '\1')));
@@ -1627,6 +1941,21 @@ struct Gles
                          std::string& fsrc)
     {
         vsrc = d3dbc_link_vs(vs_->info, ps_->info);
+        {   // FNV_SHADER_SRC=<id,id,...>: write the GLSL (/tmp/shader_vs<id>_ps<id>.glsl) of programs using these vertex / pixel shader ids (once each)
+            static const std::string want = getenv("FNV_SHADER_SRC") ? std::string(",") + getenv("FNV_SHADER_SRC") + "," : std::string();
+            static std::set<uint64_t> shown;
+            auto sha_hit = [&](const std::string& sh) {   // entries may also be a shader hash prefix (8 hex digits, as in the trace)
+                return sh.size() >= 8 && want.find("," + sh.substr(0, 8) + ",") != std::string::npos; };
+            if (!want.empty() && (want.find("," + std::to_string(vs_->id) + ",") != std::string::npos || want.find("," + std::to_string(ps_->id) + ",") != std::string::npos ||
+                                  sha_hit(vs_->sha) || sha_hit(ps_->sha))
+                && shown.insert((uint64_t)vs_->id << 32 | ps_->id).second)
+            {
+                char fn[96];
+                snprintf(fn, sizeof fn, "/tmp/shader_vs%u_ps%u.glsl", vs_->id, ps_->id);
+                if (FILE* f = fopen(fn, "w")) { fprintf(f, "%s\n//----- fragment\n%s", vsrc.c_str(), ps_->info.glsl.c_str()); fclose(f); }
+                glog("[gfx] program vs %u ps %u: GLSL in %s\n", vs_->id, ps_->id, fn);
+            }
+        }
         if (debug_mode & 8)                              // positions ignored: a full-screen triangle per draw
         {
             size_t a = vsrc.rfind("    gl_Position = ");
@@ -1745,9 +2074,10 @@ struct Gles
     {
         auto key = std::make_pair(vsid, (uint64_t)psid | (uint64_t)(alpha_test | count << 1 | drop << 2) << 32);
         auto it = programs.find(key);
-        if (it != programs.end()) return it->second.get();
+        if (it != programs.end()) { it->second->used_frame = frames; return it->second.get(); }
         auto p = std::make_unique<Program>();
         Program* pr = p.get();
+        pr->used_frame = frames;
         programs[key] = std::move(p);
         auto v = shaders.find(vsid), f = shaders.find(psid);
         if (v == shaders.end() || f == shaders.end() || !v->second->ok || !f->second->ok) return pr;
@@ -1878,6 +2208,34 @@ struct Gles
         }
     }
 
+    // Arm's Mali blob keeps ~60 KB of CPU heap per linked program (heap profile, Skyrim route: ~20 MB for 380 programs).
+    // Programs no draw asked for in FNV_PROG_EVICT frames (default 0 = never; Skyrim route with 3600: 96 deleted, heap
+    // -2 MB, Mali unchanged: not worth the pop-in risk) are deleted; the next
+    // draw that wants one again makes it anew (the binary cache: milliseconds, on the shader thread; its draws are
+    // skipped meanwhile, as for a new program).
+    const uint32_t prog_evict = [] { const char* e = getenv("FNV_PROG_EVICT"); return e ? (uint32_t)atoi(e) : 0u; }();
+    uint32_t st_prog_evicted = 0;
+    void evict_programs()
+    {
+        if (!prog_evict || frames < prog_evict) return;
+        uint32_t n = 0;
+        for (auto it = programs.begin(); it != programs.end();)
+        {
+            Program* pr = it->second.get();
+            if (!pr->pending && pr->prog && frames - pr->used_frame > prog_evict)
+            {
+                if (cur_prog == pr->prog) { glUseProgram(0); cur_prog = 0; }
+                glDeleteProgram(pr->prog);
+                it = programs.erase(it);
+                ++n;
+            }
+            else ++it;
+        }
+        st_prog_evicted += n;
+        static int nlog;
+        if (n && nlog++ < 20) glog("[gfx] programs: %u unused for %u frames deleted (%u so far), %zu left\n", n, prog_evict, st_prog_evicted, programs.size());
+    }
+
     void setup_program(Program* pr, GLuint prog)
     {
         pr->prog = prog;
@@ -1902,6 +2260,7 @@ struct Gles
         pr->afunc = glGetUniformLocation(prog, "u_alpha_func");
         pr->aref = glGetUniformLocation(prog, "u_alpha_ref");
         pr->fcs = glGetUniformLocation(prog, "u_fcs");
+        pr->hpx = glGetUniformLocation(prog, "u_hpx");
         pr->tint = glGetUniformLocation(prog, "u_dbg_tint");
         for (auto& s : pr->ps->info.samplers)
         {
@@ -2250,12 +2609,24 @@ struct Gles
 
     void draw(uint32_t op, const uint32_t* w, uint32_t bytes)
     {
+        mattr::Scope mattr_scope(mattr::DRAW);
         if (occ_log && occ_try_logged < 40 && open_queries() > 0)
         {
             ++occ_try_logged;
             glog("[gfx] occlusion draw attempt: frame %u vs %u ps %u fvf %x decl %u op %u target %u\n", frames, vs, ps, fvf, decl, op, rt[0].id);
         }
         if (!vs || !ps) { ++skipped_ff; return; }
+        {   // FNV_SKIP_PS=<sha prefix>,... (diagnostics): draws whose pixel shader's hash starts so (the trace's "ps N/<sha>") skipped
+            static const std::vector<std::string> skip_ps = [] { std::vector<std::string> v; const char* e = getenv("FNV_SKIP_PS");
+                std::string a = e ? e : ""; size_t i = 0;
+                while (i < a.size()) { size_t c = a.find(',', i); v.push_back(a.substr(i, c == std::string::npos ? std::string::npos : c - i)); i = c == std::string::npos ? a.size() : c + 1; }
+                return v; }();
+            if (!skip_ps.empty())
+            {
+                auto sh = shaders.find(ps);
+                if (sh != shaders.end()) for (const auto& pre : skip_ps) if (!pre.empty() && sh->second->sha.compare(0, pre.size(), pre) == 0) return;
+            }
+        }
         bool alpha_test = rs[RS_ALPHATESTENABLE] && rs[RS_ALPHAFUNC] != 8;
         const bool counting = occ_count && open_queries() > 0;
         int drop = 0;
@@ -2326,6 +2697,17 @@ struct Gles
                         (dbg_tint >> 24) / 255.f);
             pr->tint_val = dbg_tint;
         }
+        if (pr->hpx >= 0)   // Skyrim: half a pixel (gfx_d3dbc.cpp) of the viewport this draw will use: apply_states sets it
+        {                   // only below, and gs.vp still held the previous draw's (2026-12-23: after the 1x1 luminance step
+                            // the bloom bright pass was shifted by half its target -- the sky drawn as a box at the bottom right)
+            int32_t vp[4] = {viewport[0], viewport[1], viewport[2], viewport[3]};
+            if (cur_sx != 1.f || cur_sy != 1.f) scale_rect(vp, true);
+            if (vp[2] > 0 && vp[3] > 0 && (pr->hpx_val[0] != 1.f / vp[2] || pr->hpx_val[1] != 1.f / vp[3]))
+            {
+                pr->hpx_val[0] = 1.f / vp[2]; pr->hpx_val[1] = 1.f / vp[3];
+                glUniform2f(pr->hpx, pr->hpx_val[0], pr->hpx_val[1]);
+            }
+        }
         if (pr->fcs >= 0 && (pr->fcs_val[0] != 1.f / cur_sx || pr->fcs_val[1] != 1.f / cur_sy))
         {                                   // vPos in the target's D3D pixels (scaled world targets)
             pr->fcs_val[0] = 1.f / cur_sx; pr->fcs_val[1] = 1.f / cur_sy;
@@ -2349,7 +2731,7 @@ struct Gles
                     bool bound = false;
                     for (auto& r : rt) bound |= r.id == it->first;
                     bound |= ds == it->first;
-                    if (!bound) { g = it->second->gl; depth = it->second->f.depth; }
+                    if (!bound) { g = it->second->gl; depth = it->second->f.depth || (it->second->f.type == GL_FLOAT && !g_float_linear); }   // nearest only
                     texstream::State& st = it->second->st;
                     if (st.pk)
                     {
@@ -2825,6 +3207,24 @@ struct Gles
             bool half = t->f.type == GL_HALF_FLOAT;
             std::vector<uint16_t> hx;
             std::vector<uint8_t> bx;
+            if (t->f.type == GL_FLOAT)   // R32F etc.: RGBA floats
+            {
+                std::vector<float> fx((size_t)t->gw * t->gh * 4);
+                glReadPixels(0, 0, t->gw, t->gh, GL_RGBA, GL_FLOAT, fx.data());
+                char path[128];
+                snprintf(path, sizeof path, "/tmp/isdump_%u_%dx%d.bin", kv.first, t->gw, t->gh);
+                if (FILE* f = fopen(path, "wb"))
+                {
+                    uint32_t hdr[4] = {kv.first, t->gw, t->gh, 2u};
+                    fwrite(hdr, 4, 4, f);
+                    fwrite(fx.data(), 4, fx.size(), f);
+                    fclose(f);
+                }
+                glog("[isd] dumped %u: %dx%d float\n", kv.first, t->gw, t->gh);
+                cur_fbo = ~0u;
+                glDeleteFramebuffers(1, &fbo);
+                continue;
+            }
             if (half)
             {
                 hx.resize((size_t)t->gw * t->gh * 4);
@@ -2854,6 +3254,12 @@ struct Gles
     {
         static const int is_dump = getenv("FNV_IS_DUMP") ? atoi(getenv("FNV_IS_DUMP")) : -1;
         if (is_dump >= 0 && frames == is_dump) dump_is_targets();
+        // FNV_IS_DUMP_S=<seconds>: the same, once, at the first frame after that many seconds of run time (menus run at
+        // thousands of fps, so frame numbers do not say when a save has loaded)
+        static const double is_dump_s = getenv("FNV_IS_DUMP_S") ? atof(getenv("FNV_IS_DUMP_S")) : -1.0;
+        static double is_t0 = gfx_now_ms();
+        static bool is_done = false;
+        if (is_dump_s >= 0 && !is_done && gfx_now_ms() - is_t0 >= is_dump_s * 1000.0) { is_done = true; dump_is_targets(); }
         if (!occ_q.empty()) report_occlusion();
         query_poll();
         if (g_pal_occlusion) { occ_capture(); occ_collect(); ds_draws.clear(); }
@@ -2900,14 +3306,18 @@ struct Gles
             size_t sh_glsl = 0;
             for (auto& kv : by_sha) sh_glsl += kv.second->info.glsl.size();
             glog("[gfx] frame %u: %u draws, skipped %u fixed-function, %u no program, %u other; %zu textures, %zu programs; "
-                 "texture levels from packs %u, encoded here %u (%.0f ms), textures from mip chains %u (%.1f MB); programs from "
+                 "texture levels from packs %u, encoded here %u (%.0f ms), textures from mip chains %u (%.1f MB), tiny levels left out %u; programs from "
                  "cache %u, compiled %u (%.0f ms); shader cache %zu entries (%.2f MB GLSL)\n",
                  frames, draws, skipped_ff, skipped_prog, skipped_other, tex.size(), programs.size(), pack_hits, pack_misses, encode_ms,
-                 chain_textures, chain_bytes / 1e6,
+                 chain_textures, chain_bytes / 1e6, st_mips_dropped,
                  cache_hits, cache_misses, compile_ms, by_sha.size(), sh_glsl / 1048576.0);
         }
+        if (frames % 300 == 1 && (st_up_discard || st_up_unsync))
+            glog("[gfx] buffer uploads by lock flag: %llu discards (new store), %llu no-overwrite (unsynchronized)\n",
+                 (unsigned long long)st_up_discard, (unsigned long long)st_up_unsync);
         if (frames % 300 == 1 && blend_drop) glog("[gfx] blend drop: %llu draws with a drop rule\n", (unsigned long long)drop_draws);
         if (frames % 300 == 1) log_gpu_memory();
+        if (frames % 300 == 150) evict_programs();
         if (frames % 300 == 1 && bud.set.on && bud.next_uid > 1)
             glog("[gfx] texture streaming: %.1f of %.0f MB resident, %.1f MB in flight; %llu reads (%llu short of the wanted size), "
                  "%llu swaps (%.1f MB), %llu evictions, %llu shrinks, %llu dropped, %llu new; loader %.0f ms for %.1f MB\n",
@@ -2953,9 +3363,37 @@ struct Gles
             if (t.render) { rtb += b; ++nrt; } else { texb += b; ++ntex; if (t.cfmt) texc += b; }
         }
         uint32_t nsub = 0, nown = 0;
-        for (auto& kv : bufs) { bufb += kv.second->size; ++nbuf; nbig += kv.second->size >= 65536; (kv.second->arena >= 0 ? nsub : nown)++; }
+        double drv_est = 0, mid_b = 0, mid_est = 0;     // Arm's Mali blob (measured with FNV_GLTEST): < 32 KB page-rounded + ~1 KB,
+        auto drv_cost = [](double n) {                    // 32-256 KB the next power of two above, larger about exact
+            if (n < 32768) return std::ceil(n / 4096) * 4096 + 1024;
+            if (n < 262144) { double b = 65536; while (b <= n) b *= 2; return n < 49152 ? 49152.0 : b; }
+            return std::ceil(n / 4096) * 4096 + 4096; };
+        for (auto& kv : bufs)
+        {
+            bufb += kv.second->size; ++nbuf; nbig += kv.second->size >= 65536; (kv.second->arena >= 0 ? nsub : nown)++;
+            if (kv.second->arena < 0)
+            {
+                const double c = drv_cost(kv.second->size);
+                drv_est += c;
+                if (kv.second->size >= 32768 && kv.second->size < 262144) { mid_b += kv.second->size; mid_est += c; }
+            }
+        }
+        static const bool blob_est = getenv("FNV_BUF_EST") && atoi(getenv("FNV_BUF_EST"));
+        if (blob_est)
+            glog("[gfx] buffer driver cost estimate (Mali blob rules): %.0f MB for %.0f MB of data; 32-256 KB: %.0f MB for %.0f MB\n",
+                 drv_est / 1048576, bufb / 1048576, mid_est / 1048576, mid_b / 1048576);
         glog("[gfx] memory: textures %.0f MB (%.0f compressed, %u), render targets %.0f MB (%u), buffers %.0f MB (%u, %u >= 64 KB)\n",
              texb / 1048576, texc / 1048576, ntex, rtb / 1048576, nrt, bufb / 1048576, nbuf, nbig);
+        if (mattr::on)
+        {
+            std::string m = "[gfx] glibc heap change by GL call kind:";
+            for (int k = 0; k < mattr::N; ++k)
+            {
+                char b[96]; snprintf(b, sizeof b, " %s %+.1f MB (%llu)", mattr::names[k], mattr::acc[k] / 1048576.0, mattr::cnt[k]);
+                m += b;
+            }
+            glog("%s\n", m.c_str());
+        }
         if (!arenas.empty())
         {
             double live = 0, holes = 0;
@@ -3063,6 +3501,7 @@ struct Gles
         case OP_SET_TARGET: glog("[trace] target %u = %s face %u level %u\n", w[0], desc(w[1]).c_str(), w[2], w[3]); break;
         case OP_SET_DEPTH: glog("[trace] depth = %s\n", desc(w[0]).c_str()); break;
         case OP_CLEAR: glog("[trace] clear flags %#x color %08x (target %s)\n", w[0], w[1], desc(rt[0].id).c_str()); break;
+        case OP_DEPTH_COPY: glog("[trace] depth copy %s -> %s\n", desc(w[1]).c_str(), desc(w[0]).c_str()); break;
         case OP_STRETCH: glog("[trace] stretch %s [%d,%d,%d,%d] -> %s [%d,%d,%d,%d] filter %u\n", desc(w[0]).c_str(), (int)w[3], (int)w[4], (int)w[5], (int)w[6],
                               desc(w[7]).c_str(), (int)w[10], (int)w[11], (int)w[12], (int)w[13], w[14]); break;
         case OP_COLOR_FILL: glog("[trace] colorfill %s\n", desc(w[0]).c_str()); break;
@@ -3074,7 +3513,18 @@ struct Gles
             for (int st = 0; st < 20; ++st) if (stage_tex[st]) t += " s" + std::to_string(st) + "=" + desc(stage_tex[st]);
             auto psh = shaders.find(ps);
             if (psh != shaders.end()) { t += " | ps samples"; for (auto& sm : psh->second->info.samplers) t += " s" + std::to_string(sm.reg); }
-            glog("[trace] draw op %u vs %u ps %u -> %s blend %u%s\n", op, vs, ps, desc(rt[0].id).c_str(), rs[RS_ALPHABLENDENABLE], t.c_str());
+            // primitive count (and vertex count where the packet has one): DrawIndexedPrimitive {type, base, min, verts,
+            // start, count}, DrawPrimitive {type, start, count}, the UP forms {type, ..., count} at word 3 / 1
+            const uint32_t prims = op == OP_DRAW_INDEXED ? w[5] : op == OP_DRAW ? w[2] : op == OP_DRAW_INDEXED_UP ? w[3] : w[1];
+            const uint32_t nv = op == OP_DRAW_INDEXED ? w[3] : 0;
+            const std::string psha = psh != shaders.end() ? psh->second->sha.substr(0, 8) : std::string("?");
+            // render states (D3DRS numbers): blend src/dst (19/20), colour write mask (168), alpha test (15, ref 24, func 25),
+            // stencil (52 enable, 56 func, 57 ref, 55 pass, 59 write mask), z (7 enable, 14 write)
+            char st[160];
+            snprintf(st, sizeof st, " [sb %u db %u cw %x at %u/%u/%u st %u f%u r%u p%u wm%x z %u/%u]", rs[19], rs[20], rs[168], rs[15], rs[24],
+                     rs[25], rs[52], rs[56], rs[57], rs[55], rs[59], rs[7], rs[14]);
+            glog("[trace] draw op %u vs %u ps %u/%s -> %s blend %u%s prims %u verts %u%s\n", op, vs, ps, psha.c_str(), desc(rt[0].id).c_str(),
+                 rs[RS_ALPHABLENDENABLE], st, prims, nv, t.c_str());
             break;
         }
         default: break;
@@ -3097,24 +3547,25 @@ struct Gles
     // FNV_GFX_OPSTAT=1: renderer time per command type (packet_ incl. the driver calls it makes), logged every 300
     // frames: which D3D9 commands cost the renderer thread (the driver keeps no frame pointers, so perf cannot say)
     const bool opstat = getenv("FNV_GFX_OPSTAT") && atoi(getenv("FNV_GFX_OPSTAT"));
-    double op_ms[40] = {};
-    uint64_t op_n[40] = {};
+    double op_ms[48] = {};
+    uint64_t op_n[48] = {};
     uint32_t op_frames = 0;
     void opstat_add(uint32_t op, double dt)
     {
-        uint32_t i = op < 40 ? op : 39;
+        uint32_t i = op < 47 ? op : 47;
         op_ms[i] += dt; ++op_n[i];
         if (op != OP_PRESENT || ++op_frames < 300) return;
-        static const char* const names[40] = {"wrap", "create_texture", "destroy", "upload_texture", "create_buffer", "upload_buffer",
+        static const char* const names[48] = {"wrap", "create_texture", "destroy", "upload_texture", "create_buffer", "upload_buffer",
             "create_shader", "create_decl", "render_state", "sampler_state", "set_texture", "set_shader", "shader_const", "set_stream",
             "set_indices", "set_decl", "set_fvf", "set_target", "set_depth", "viewport", "scissor", "clear", "draw", "draw_indexed",
             "draw_up", "draw_indexed_up", "stretch", "present", "stream_freq", "color_fill", "tex_stage_state", "resize",
-            "set_transform", "shader_const_i", "shader_const_b", "read_buffer", "occ_mark", "?", "?", "other"};
-        int idx[40];
-        for (int k = 0; k < 40; ++k) idx[k] = k;
-        std::sort(idx, idx + 40, [&](int a, int b) { return op_ms[a] > op_ms[b]; });
+            "set_transform", "shader_const_i", "shader_const_b", "read_buffer", "occ_mark", "ui_begin", "dbg_tint", "tex_need",
+            "query_begin", "query_end", "depth_copy", "?", "?", "?", "?", "other"};
+        int idx[48];
+        for (int k = 0; k < 48; ++k) idx[k] = k;
+        std::sort(idx, idx + 48, [&](int a, int b) { return op_ms[a] > op_ms[b]; });
         double tot = 0;
-        for (int k = 0; k < 40; ++k) tot += op_ms[k];
+        for (int k = 0; k < 48; ++k) tot += op_ms[k];
         char b[600];
         int len = snprintf(b, sizeof b, "[gfx] per frame by command (%.1f ms total):", tot / op_frames);
         for (int k = 0; k < 12 && op_ms[idx[k]] > 0 && len < (int)sizeof b - 60; ++k)
@@ -3125,7 +3576,13 @@ struct Gles
     }
     void packet(uint32_t op, const uint32_t* w, uint32_t bytes)
     {
-        bool tracing = (debug_mode & 512) && (frames == dbg_frame || (dbg_last && frames >= dbg_frame && frames <= dbg_last));
+        // FNV_TRACE_S=<seconds>: trace the first whole frame after that much run time (menus run at thousands of fps)
+        static const double trace_s = getenv("FNV_TRACE_S") ? atof(getenv("FNV_TRACE_S")) : -1.0;
+        static double trace_t0 = gfx_now_ms();
+        static uint32_t trace_frame = ~0u;
+        if (trace_s >= 0 && trace_frame == ~0u && gfx_now_ms() - trace_t0 >= trace_s * 1000.0) trace_frame = frames + 1;
+        bool tracing = ((debug_mode & 512) && (frames == dbg_frame || (dbg_last && frames >= dbg_frame && frames <= dbg_last))) ||
+                       frames == trace_frame;
         if (tracing && op == OP_PRESENT) glog("[trace] ---- present (frame %u)\n", frames);
         if (tracing) trace_op(op, w, bytes);
         if (tracing && (debug_mode & 1024)) glFinish();          // 1024: each operation's own GPU time in the trace
@@ -3294,6 +3751,7 @@ struct Gles
         case OP_CLEAR: if (g_pal_occlusion) occ_on_clear(w); clear(w); break;
         case OP_DRAW: case OP_DRAW_INDEXED: case OP_DRAW_UP: case OP_DRAW_INDEXED_UP: draw(op, w, bytes); break;
         case OP_STRETCH: stretch(w); break;
+        case OP_DEPTH_COPY: depth_copy(w); break;
         case OP_COLOR_FILL: color_fill(w); break;
         case OP_OCC_MARK:   // the main view's opaque geometry is done: take the occlusion map before the transparent
             {               // passes, so depth-writing glass does not occlude what is behind it (FNV_OCC_MARK=0: off)

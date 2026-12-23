@@ -17,17 +17,23 @@ import argparse
 import hashlib
 import os
 import subprocess
+import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-OUT = ROOT / 'out/recomp'
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import game  # noqa: E402  (FNV_GAME: fnv, or fo3 with its own shards, import table and hooks)
+OUT = game.OUT
+SHARED = ROOT / 'out/recomp'   # game-independent generated tables (COM, D3D9 caps)
 # FNV_TARGET: armhf (default, the device's 32-bit userland), aarch64 (the device's 64-bit userland), or i686 (the bench
 # PC, for debugging). The Arm GNU toolchain folder and triple follow the target.
 FNV_TARGET = os.environ.get('FNV_TARGET', 'armhf')
 I686 = FNV_TARGET == 'i686'
 AARCH64 = FNV_TARGET == 'aarch64'
+# x86_64: a PC graphics build for on-screen tests (the 64-bit host layout of aarch64, the PC's own SDL2/EGL/GLES)
+X64 = FNV_TARGET == 'x86_64'
 TRIPLE = 'aarch64-none-linux-gnu' if AARCH64 else 'arm-none-linux-gnueabihf'
 TC = Path(os.environ.get('FNV_ARM_TC', ROOT.parent / ('toolchains/arm-gnu-toolchain-15.2.rel1-x86_64-' + TRIPLE)))
 SYSROOT = TC / TRIPLE / 'libc'
@@ -39,11 +45,11 @@ GFX = os.environ.get('FNV_GFX') == '1'
 # linked with -lmali) still works as FNV_GFX_SYSROOT but then needs the blob.
 GFX_SYSROOT = Path(os.environ.get('FNV_GFX_SYSROOT', ROOT.parent / ('sysroot-aarch64-panfrost' if FNV_TARGET == 'aarch64' else 'sysroot-armhf')))
 HEADERS = [ROOT / 'port/recomp/fnv_recomp.h', ROOT / 'port/recomp/fnv_recomp_host.h', ROOT / 'port/runtime/fnv_lift_ops.h',
-           ROOT / 'port/recomp/pal.h', ROOT / 'port/recomp/pal_com.h', OUT / 'import_table.inc', OUT / 'com_tables.inc',
-           ROOT / 'port/recomp/pal_d3d9.h', ROOT / 'port/recomp/pal_sound.h', OUT / 'd3d9_caps.inc']
+           ROOT / 'port/recomp/pal.h', ROOT / 'port/recomp/pal_com.h', OUT / 'import_table.inc', SHARED / 'com_tables.inc',
+           ROOT / 'port/recomp/pal_d3d9.h', ROOT / 'port/recomp/pal_sound.h', SHARED / 'd3d9_caps.inc']
 PORT = ['fnv_recomp_rt.cpp', 'fnv_intrinsics.cpp', 'pal_kernel.cpp', 'pal_fs_std.cpp', 'pal_com.cpp', 'pal_user.cpp',
         'pal_input.cpp', 'pal_start.cpp', 'pal_dsound.cpp', 'pal_d3d9.cpp', 'pal_d3dx.cpp', 'pal_dshow.cpp', 'host_linux.cpp',
-        'fnv_hooks.cpp']
+        game.GAME + '_hooks.cpp']    # fnv_hooks.cpp: New Vegas's engine hooks; fo3_hooks.cpp: Fallout 3's (few so far)
 if GFX:
     PORT += ['host_linux_gfx.cpp', 'gfx_gles.cpp', 'gfx_d3dbc.cpp', 'gfx_vk.cpp', 'gfx_vk_glsl.cpp']
 # the ETC2 encoder for textures missing from the pack (gfx_texpack.h): etcpak (BSD-3) in dl/etcpak, if present
@@ -55,6 +61,8 @@ EXTRA_SRCS = [ETCPAK / f for f in ('ProcessRGB.cpp', 'Tables.cpp', 'Dither.cpp')
 # brk heap stay below 4 GB and the guest u32 pointers the PAL stores stay lossless; NEON is baseline on aarch64.
 if I686:
     TARGET = ['--target=i686-pc-linux-gnu', '-march=pentium4', '-msse2', '-mfpmath=sse']
+elif X64:
+    TARGET = ['--target=x86_64-pc-linux-gnu', '-march=x86-64-v2']
 elif AARCH64:
     # FNV_MCPU: the core to tune for (default cortex-a53: the H700; the RK3326 clone is cortex-a35, same ISA)
     TARGET = ['--target=aarch64-none-linux-gnu', '--sysroot=' + str(SYSROOT), '--gcc-toolchain=' + str(TC),
@@ -74,8 +82,12 @@ if GCC:
 CFLAGS = TARGET + [os.environ.get('FNV_OPT', '-O2'), '-fno-strict-aliasing', '-fwrapv', '-fno-delete-null-pointer-checks',
                    ] + ([] if GCC else ['-fno-strict-float-cast-overflow']) + ['-ffp-contract=off', '-fno-pie', '-fno-stack-protector', '-fno-stack-protector', '-c', '-w', '-pthread',
                    '-std=c++17', '-g1', '-I' + str(ROOT / 'port/recomp')]
+CFLAGS += [] if game.FNV else ['-DFNV_GAME_FO3=1'] if game.FO3 else ['-DFNV_GAME_TES5=1']
 CFLAGS += os.environ.get('FNV_CFLAGS', '').split()       # experiments, e.g. FNV_CFLAGS=-mthumb FNV_VARIANT=thumb
-if GFX:
+if GFX and X64:
+    CFLAGS += ['-DFNV_GFX=1', '-isystem', '/usr/include/SDL2']   # (not -isystem /usr/include: breaks libstdc++'s include_next)
+    CFLAGS += ['-isystem', str(Path(os.environ.get('FNV_VULKAN_HEADERS', ROOT.parent / 'dl/Vulkan-Headers/include')))]
+elif GFX:
     CFLAGS += ['-DFNV_GFX=1', '-isystem', str(GFX_SYSROOT / 'include'), '-isystem', str(GFX_SYSROOT / 'include/SDL2')]
     # Vulkan renderer (gfx_vk.cpp): Khronos headers only; libvulkan.so.1 is loaded at run time through SDL
     VK_HEADERS = Path(os.environ.get('FNV_VULKAN_HEADERS', ROOT.parent / 'dl/Vulkan-Headers/include'))
@@ -131,7 +143,9 @@ if PGO:
         CFLAGS += ['-fprofile-use=' + prof, '-fprofile-correction']
     else:
         raise SystemExit('FNV_PGO: use "generate" or "use[=/path/merged.profdata]"')
-if GFX:
+if GFX and X64:
+    LDFLAGS += ['-lSDL2', '-lEGL', '-lGLESv2']
+elif GFX:
     LDFLAGS += ['-L' + str(GFX_SYSROOT / 'lib'), '-Wl,-rpath-link,' + str(GFX_SYSROOT / 'lib'),
                 '-Wl,--allow-shlib-undefined', '-lSDL2', '-lEGL', '-lGLESv2']
     # the device's aarch64 GLES is the Mali blob behind a thin libGLESv2 (libGLESv2 -> libmali-hook -> libmali): the gl*
@@ -160,7 +174,7 @@ def compile_one(args):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--jobs', type=int, default=int(os.environ.get('FNV_JOBS', os.cpu_count())))
-    ap.add_argument('--out', type=Path, default=OUT / (('linux_i686' if I686 else ('linux_aarch64' if AARCH64 else 'linux_armhf')) +
+    ap.add_argument('--out', type=Path, default=OUT / (('linux_i686' if I686 else 'linux_x86_64' if X64 else ('linux_aarch64' if AARCH64 else 'linux_armhf')) +
                                                        ('_' + os.environ['FNV_VARIANT'] if os.environ.get('FNV_VARIANT') else '')))
     ap.add_argument('--only-port', action='store_true', help='compile the runtime/PAL/host only (no shards, no link)')
     a = ap.parse_args()
