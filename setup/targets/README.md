@@ -19,7 +19,7 @@ assignments only (no bash features, no commands run at load time).
 | `T_DETACH_FALLBACK`, `T_DETACH_FALLBACK_RESET` | Used when `T_DETACH` fails, such as a `systemd-run --user` with no user systemd manager (no login session). Optional. |
 | `T_VIDEO_ENV` | Environment for SDL's display: `SDL_VIDEODRIVER=wayland` with the compositor's `XDG_RUNTIME_DIR`/`WAYLAND_DISPLAY`, or `SDL_VIDEODRIVER=kmsdrm` on a console. Expanded on the device, so `$(id -u)` works. |
 | `T_GFX_API` | Default renderer: `gles` or `vulkan` (`FNV_GFX_API` set by the user wins). |
-| `T_VK_LIBPATH` | Extra library folders added after `T_GLIBC` when the renderer is Vulkan (where the Vulkan driver lives). |
+| `T_VK_LIBPATH` | Extra library folders added after `T_GLIBC` (where the system GPU driver lives: the Vulkan ICD and the GLES/EGL libraries). Used for both renderers. |
 | `T_PAD_DBS` | SDL game-controller databases tried in order; the first that exists is used. Empty: the built-in mapping. |
 
 ## Starting settings

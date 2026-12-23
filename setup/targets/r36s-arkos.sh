@@ -16,6 +16,6 @@ T_DETACH_FALLBACK='sudo systemd-run --unit=fnv-play --collect --uid=$(id -u) --g
 T_DETACH_FALLBACK_RESET="sudo systemctl reset-failed fnv-play.service"
 T_VIDEO_ENV='XDG_RUNTIME_DIR=/run/user/$(id -u) SDL_VIDEODRIVER=kmsdrm'   # DRM/KMS console, no Wayland
 T_GFX_API=vulkan                            # +3..32% over GLES here (GLES is renderer-bound on the RK3326, 2026-12-16)
-T_VK_LIBPATH="/usr/lib/aarch64-linux-gnu:/lib/aarch64-linux-gnu"   # the Vulkan ICD, not on the /opt loader's path
+T_VK_LIBPATH="/usr/lib/aarch64-linux-gnu:/lib/aarch64-linux-gnu"   # the GPU driver (Vulkan ICD, EGL/GLES), not on the /opt loader's path
 # the "GO-Super Gamepad" mapping (A/B, Start/Select) comes from PortMaster's database
 T_PAD_DBS="/opt/system/Tools/PortMaster/gamecontrollerdb.txt /opt/system/Tools/PortMaster/knulli/gamecontrollerdb.txt /opt/system/Tools/PortMaster/batocera/gamecontrollerdb.txt"

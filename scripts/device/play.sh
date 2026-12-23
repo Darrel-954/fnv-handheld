@@ -25,7 +25,8 @@ chmod +x ./fnv_a64gfx 2>/dev/null   # in case the copy (network share, exFAT) dr
 # linked against; Vulkan also needs the folders of the system's Vulkan driver. For the game only: the system's own
 # programs (systemctl, sudo, ...) cannot run with that glibc.
 LP=$T_GLIBC
-[ "$FNV_GFX_API" = vulkan ] && [ -n "$T_VK_LIBPATH" ] && LP=${LP:+$LP:}$T_VK_LIBPATH
+# both renderers: the system folders hold the GPU driver (Vulkan ICD, or the blob's libEGL/libGLESv2 for GLES)
+[ -n "$T_VK_LIBPATH" ] && LP=${LP:+$LP:}$T_VK_LIBPATH
 if [ -d "$D/glibc/lib64" ]; then
   # the bundled 2.42 runtime goes first: system libraries (SDL/EGL) pull in libpthread and friends from the system
   # glibc, and a 2.30 libpthread against a 2.42 libc dies on GLIBC_PRIVATE symbols
