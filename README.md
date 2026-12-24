@@ -3,7 +3,8 @@
 **This port was vibecoded: it was written with AI assistance, mainly by Claude (Anthropic), with some secondary work
 by Qwen 4 A3B.**
 
-A native port of Fallout: New Vegas to ARM Linux handhelds running ROCKNIX, ArkOS or ZyperOS. It runs as a **static
+A native port of Fallout: New Vegas to ARM Linux handhelds running ROCKNIX, ArkOS, ZyperOS or andr36oid's
+dArkOS session. It runs as a **static
 recompilation**: your copy of `FalloutNV.exe` is translated to C++ on your PC and compiled for the handheld. Windows,
 Direct3D 9, DirectSound and the rest are replaced by a small platform layer (SDL2, OpenGL ES 3 or Vulkan, the system's
 audio). It uses no emulator and no Wine on the device.
@@ -258,6 +259,17 @@ runs ports as root in a session of their own with its launcher stopped (no sudo 
 with Mesa's Panfrost, so the renderer is GLES (its SDL2 has no Vulkan). The controller mapping comes from PortMaster's
 database (`/roms/ports/PortMaster/gamecontrollerdb.txt`). This profile is new and not yet confirmed on a unit by us
 (issue #2: the game reached the world on ZyperOS 1.1.2 with the equivalent changes).
+
+### andr36oid (DarkOs) on the R36S
+
+andr36oid, the Android (LineageOS) build for the R36S, can start a dArkOS session (Debian 13 with EmulationStation)
+at runtime; the game runs in that session. This is not a native Android version. Choose **R36S clone** and
+**andr36oid (DarkOs)** (`./build.sh --device r36s --distro andr36oid-darkos`); copy `output/` to the card's `ports`
+folder and start **Fallout New Vegas** from Ports in the dArkOS session (if it is not listed, restart the session: it
+reads the ports folder when it starts). The game carries its own glibc 2.42 (Debian 13 has 2.41). It asks for Vulkan
+and falls back to GLES, which is what the session offers today (its SDL2 has no Vulkan and its Mali driver is
+GLES-only); a session update with Vulkan is picked up without a rebuild. The session's controller mapping has no
+guide button, so quit from the game's menu.
 
 ## Fallout 3
 
