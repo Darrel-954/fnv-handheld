@@ -25,6 +25,7 @@
 #define VK_NO_PROTOTYPES
 #include "gfx_vk.h"
 #include "gfx_d3dbc.h"
+#include "gfx_shsrc.h"
 #include "gfx_texpack.h"
 #include "gfx_stream.h"
 #include "gfx_vk_glsl.h"
@@ -41,6 +42,9 @@ bool fnv_fxaa();   // fnv_hooks.cpp: Settings > Display "Anti-aliasing"
 #endif
 #include <SDL.h>
 #include <SDL_vulkan.h>
+#ifdef FNV_ANDROID
+#include <poll.h>
+#endif
 #include <sys/stat.h>
 #ifdef __linux__
 #include <sys/resource.h>
@@ -399,6 +403,15 @@ struct Vk
     VkFormat swap_fmt = VK_FORMAT_UNDEFINED;
     VkExtent2D swap_ext{};
     std::vector<VkImage> swap_images;
+#ifdef FNV_ANDROID
+    // the frame link's AHardwareBuffers as images (android_sdl::link_connect); without a link (adb test runs) plain
+    // images nobody shows
+    bool an_link = false, an_foreign = false;
+    uint32_t an_next = 0;
+    std::vector<VkDeviceMemory> an_mem;
+    PFN_vkGetSemaphoreFdKHR an_sem_fd = nullptr;
+    PFN_vkGetAndroidHardwareBufferPropertiesANDROID an_ahb_props = nullptr;
+#endif
     VkCommandPool pool = VK_NULL_HANDLE;
     Frame fr[kFrames];
     uint64_t serial = 0, frames_done = 0;
@@ -532,6 +545,7 @@ struct Vk
     uint32_t cur_bias[2] = {~0u, ~0u}, cur_bf = ~0u, cur_st[3] = {~0u, ~0u, ~0u};
     // text overlay
     std::string ov_text, ov_drawn;
+    bool ov_left = false;                      // overlay in the top-left corner (text flag \x02)
     std::unique_ptr<Tex> ov;
     // occlusion depth map (stage 5)
     std::unordered_map<uint32_t, uint32_t> ds_draws;      // draws into each depth surface since its last clear
@@ -1848,24 +1862,44 @@ struct Vk
     {
         uint32_t id = w[0], stage = w[1] & 0xff, n = w[7];
         const bool water = (w[1] & 0x100) != 0;          // a water surface pixel shader (pal_d3d9_shader_package)
+        const bool flat = (w[1] & 0x400) != 0;           // shader quality Low: the s1 normal map becomes the flat normal
         char sha[48];
         snprintf(sha, sizeof sha, "%08x%08x%08x%08x%08x", w[2], w[3], w[4], w[5], w[6]);
+        if (flat) strcat(sha, "f");
         shaders.erase(id);
         auto found = by_sha.find(sha);
         if (found != by_sha.end()) { shaders[id] = found->second; return; }
+        if (n + 32 > bytes) n = bytes > 32 ? bytes - 32 : 0;
+        shaders[id] = make_shader(id, stage, water, flat, sha, w + 8, n / 4);
+    }
+    // a shader of the warm-up list the game has not created yet, from its shader files (gfx_shsrc.h); kept in by_sha
+    // like the game's, which then finds it there
+    uint64_t src_used = 0;
+    Shader* src_shader(const std::string& sha)
+    {
+        uint32_t stage = 0;
+        const std::vector<uint32_t>* c = shsrc_find(sha, &stage);
+        if (!c) return nullptr;
+        ++src_used;
+        return make_shader(0, stage, false, false, sha.c_str(), c->data(), (uint32_t)c->size()).get();
+    }
+    std::shared_ptr<Shader> make_shader(uint32_t id, uint32_t stage, bool water, bool flat, const char* sha, const uint32_t* code, uint32_t nwords)
+    {
         auto s = std::make_shared<Shader>();
         s->id = id; s->stage = stage; s->sha = sha;
-        if (n + 32 > bytes) n = bytes > 32 ? bytes - 32 : 0;
-        s->ok = d3dbc_translate(w + 8, n / 4, s->info);
+        s->ok = d3dbc_translate(code, nwords, s->info);
         // FNV_WATER_OPAQUE (default on): the water surface hides what is under it (with refractions off, the low
         // preset's, the see-through water showed distant LOD and streaks beneath it). =0: the game's transparency.
         static const bool opaque = !getenv("FNV_WATER_OPAQUE") || atoi(getenv("FNV_WATER_OPAQUE"));
         if (s->ok && water && opaque) d3dbc_force_opaque(s->info);
         // water PS take the eye distance of interpolated positions; fp16 overflows past ~256 units and draws a hard
         // disc around the player (the wants_highp() pattern misses this shader's form). Keep them highp.
+        if (s->ok && flat)                               // as gfx_gles.cpp: one fetch and a normalize less per pixel
+            for (size_t k; (k = s->info.glsl.find("texture(s1, (t0).xy)")) != std::string::npos;)
+                s->info.glsl.replace(k, 20, "vec4(0.5, 0.5, 1.0, 1.0)");
         if (!s->ok) vlog("[vk] shader %s (%s) not translated: %s\n", sha, stage ? "ps" : "vs", s->info.error.c_str());
         by_sha[sha] = s;
-        shaders[id] = s;
+        return s;
     }
     // SPIR-V for a Vulkan GLSL source: the disk cache (cache_dir/<hash>.spv), else glslang (and stored)
     VkShaderModule module(int stage, const std::string& src)
@@ -2047,11 +2081,11 @@ struct Vk
         if ((w[0] & 2) && !(w[0] & 1)) occ_capture();      // depth-only: the first-person pass starts over the scene
         if (w[0] & 2) ds_draws.erase(ds);
     }
-    void occ_capture()
+    void occ_capture(bool main_known = false)
     {
         if (occ_done == serial || !ds || occ_state < 0) return;
         auto n = ds_draws.find(ds);
-        if (n == ds_draws.end() || n->second < 100) return;   // not the main view
+        if (n == ds_draws.end() || (!main_known && n->second < 100)) return;   // not the main view
         Tex* d = find_tex(ds);
         if (!d || !d->f.depth) return;
         uint32_t W = (d->gw + 3) / 4, H = (d->gh + 3) / 4;
@@ -3170,8 +3204,9 @@ struct Vk
         {
             warm_t1 = SDL_GetTicks() / 1000.0;
             vlog("[vk] pipeline warm-up done at %.1f s: %llu built (%.0f ms on the worker), %llu already present, %llu dropped (shaders "
-                 "not loaded)\n", warm_t1, (unsigned long long)warm_built, warm_ms, (unsigned long long)warm_hit,
-                 (unsigned long long)warm_dropped);
+                 "not loaded), %llu shaders from the game files\n", warm_t1, (unsigned long long)warm_built, warm_ms,
+                 (unsigned long long)warm_hit, (unsigned long long)warm_dropped, (unsigned long long)src_used);
+            shsrc_release();
         }
     }
     // the text record of a pipeline (one line)
@@ -3260,6 +3295,13 @@ struct Vk
             }
         }
         warm_total = warm.size();
+        {   // the listed shaders not created yet: looked for in the game's shader files on a thread
+            std::unordered_set<std::string> need;
+            for (const WarmRec& w : warm)
+                for (const std::string* k : {&w.vs, &w.ps})
+                    if (!by_sha.count(*k)) need.insert(*k);
+            shsrc_start(need);
+        }
         vlog("[vk] pipeline list: %zu records (%d local, %d from FNV_VK_PIPELIST) to warm, mode %d\n", warm.size(), local, extra, prewarm);
     }
     void record_pipeline(const Shader* vsh, const Shader* psh, const PipeDesc& d)
@@ -3285,8 +3327,10 @@ struct Vk
             ++looked;
             if (w.retry > serial) { ++warm_cur; continue; }
             auto v = by_sha.find(w.vs), p = by_sha.find(w.ps);
+            Shader* vsh = v != by_sha.end() ? v->second.get() : src_shader(w.vs);
+            Shader* psh = p != by_sha.end() ? p->second.get() : src_shader(w.ps);
             Program* pr = nullptr;
-            if (v != by_sha.end() && p != by_sha.end()) pr = program_sh(v->second.get(), p->second.get());
+            if (vsh && psh) pr = program_sh(vsh, psh);
             if (!pr)
             {
                 // shaders not created yet, or modules still compiling: retry later; give up after ~10 minutes of frames
@@ -3591,6 +3635,16 @@ struct Vk
             return;
         }
         close_pass();
+        {   // Skyrim: the main view's depth before the transparent effects: the occlusion map is taken here (see gfx_gles.cpp)
+            static const bool mark = !getenv("FNV_OCC_MARK") || atoi(getenv("FNV_OCC_MARK"));
+            if (mark && g_pal_occlusion && occ_done != serial)
+            {
+                const uint32_t ds0 = ds;
+                ds = w[1];
+                occ_capture(true);
+                ds = ds0;
+            }
+        }
         if (!dc_state) dc_state = dc_init(d) ? 1 : -1;
         if (dc_state < 0 || d->format != dc_fmt) { if (why++ < 3) vlog("[vk] depth copy unavailable (state %d)\n", dc_state); return; }
         VkCommandBuffer cb = touch(s);
@@ -3713,23 +3767,32 @@ struct Vk
         if (ov_text.empty()) return nullptr;
         if (ov_text == ov_drawn && ov && ov->img) return ov.get();
         ov_drawn = ov_text;
-        bool hot = ov_text[0] == '\x01';                                   // thermal throttling: red text
-        const char* txt = ov_text.c_str() + hot;
-        int scale = swap_ext.height >= 400 ? 2 : 1, n = (int)ov_text.size() - hot;
-        uint32_t ink = hot ? 0xffff3030u : 0xffffffffu;                           // BGRA bytes (A8R8G8B8)
-        uint32_t w = (uint32_t)((n * 6 + 3) * scale), h = (uint32_t)(11 * scale);
+        // leading flags: \x01 thermal throttling (red text), \x03 a lowered clock ceiling (amber), \x02 top-left corner (else top centre); '\n' lines
+        size_t k = 0;
+        bool hot = false, capped = false;
+        ov_left = false;
+        for (; k < ov_text.size() && (ov_text[k] == '\x01' || ov_text[k] == '\x02' || ov_text[k] == '\x03'); ++k)
+            (ov_text[k] == '\x01' ? hot : ov_text[k] == '\x03' ? capped : ov_left) = true;
+        std::vector<std::string> lines(1);
+        for (; k < ov_text.size(); ++k) if (ov_text[k] == '\n') lines.emplace_back(); else lines.back() += ov_text[k];
+        size_t n = 0;
+        for (auto& l : lines) n = std::max(n, l.size());
+        int scale = swap_ext.height >= 400 ? 2 : 1;
+        uint32_t ink = hot ? 0xffff3030u : capped ? 0xffffb000u : 0xffffffffu;                           // BGRA bytes (A8R8G8B8)
+        uint32_t w = (uint32_t)(((int)n * 6 + 3) * scale), h = (uint32_t)(((int)lines.size() * 9 + 2) * scale);
         std::vector<uint32_t> px((size_t)w * h, 0xff000000u);              // opaque black box, white (or red) text
-        for (int i = 0; i < n; ++i)
-        {
-            const uint8_t* g = glyph(txt[i]);
-            for (int y = 0; y < 7; ++y)
-                for (int x = 0; x < 5; ++x)
-                    if (g[y] >> (4 - x) & 1)
-                        for (int sy = 0; sy < scale; ++sy)
-                            for (int sx = 0; sx < scale; ++sx)
-                                px[(size_t)((2 + y) * scale + sy) * w + (2 + i * 6 + x) * scale + sx] = ink;
-        }
-        if (!ov || ov->gw != w)
+        for (size_t ln = 0; ln < lines.size(); ++ln)
+            for (size_t i = 0; i < lines[ln].size(); ++i)
+            {
+                const uint8_t* g = glyph(lines[ln][i]);
+                for (int y = 0; y < 7; ++y)
+                    for (int x = 0; x < 5; ++x)
+                        if (g[y] >> (4 - x) & 1)
+                            for (int sy = 0; sy < scale; ++sy)
+                                for (int sx = 0; sx < scale; ++sx)
+                                    px[(size_t)((2 + (int)ln * 9 + y) * scale + sy) * w + (2 + (int)i * 6 + x) * scale + sx] = ink;
+            }
+        if (!ov || ov->gw != w || ov->gh != h)
         {
             if (ov) retire(ov.get());
             ov = std::make_unique<Tex>();
@@ -3745,6 +3808,54 @@ struct Vk
     void present();
 };
 
+#ifdef FNV_ANDROID
+bool Vk::make_swapchain()
+{
+    if (!swap_images.empty()) return true;
+    int w = 0, h = 0;
+    SDL_Vulkan_GetDrawableSize(win, &w, &h);
+    an_link = an_ahb_props && android_sdl::link_connect(w, h);
+    swap_fmt = VK_FORMAT_R8G8B8A8_UNORM;
+    swap_ext = {(uint32_t)w, (uint32_t)h};
+    for (int i = 0; i < android_sdl::kRing; ++i)
+    {
+        VkAndroidHardwareBufferFormatPropertiesANDROID fp{VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_FORMAT_PROPERTIES_ANDROID};
+        VkAndroidHardwareBufferPropertiesANDROID pp{VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_PROPERTIES_ANDROID, &fp};
+        if (an_link && !ok(an_ahb_props(dev, android_sdl::link.ahb[i], &pp), "vkGetAndroidHardwareBufferPropertiesANDROID")) return false;
+        VkExternalMemoryImageCreateInfo ei{VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO, nullptr,
+                                           VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID};
+        VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, an_link ? &ei : nullptr};
+        ci.imageType = VK_IMAGE_TYPE_2D;
+        ci.format = swap_fmt;
+        ci.extent = {(uint32_t)w, (uint32_t)h, 1};
+        ci.mipLevels = ci.arrayLayers = 1;
+        ci.samples = VK_SAMPLE_COUNT_1_BIT;
+        ci.tiling = VK_IMAGE_TILING_OPTIMAL;
+        ci.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+        ci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        VkImage img;
+        if (!ok(vkCreateImage(dev, &ci, nullptr, &img), "vkCreateImage (frame)")) return false;
+        VkMemoryRequirements mr;
+        vkGetImageMemoryRequirements(dev, img, &mr);
+        VkImportAndroidHardwareBufferInfoANDROID imp{VK_STRUCTURE_TYPE_IMPORT_ANDROID_HARDWARE_BUFFER_INFO_ANDROID, nullptr,
+                                                     an_link ? android_sdl::link.ahb[i] : nullptr};
+        VkMemoryDedicatedAllocateInfo ded{VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO, &imp, img, VK_NULL_HANDLE};
+        const uint32_t bits = an_link ? pp.memoryTypeBits : mr.memoryTypeBits;
+        uint32_t type = 0;
+        while (type < 32 && !(bits & (1u << type))) ++type;
+        VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, an_link ? &ded : nullptr,
+                                an_link ? pp.allocationSize : mr.size, type};
+        VkDeviceMemory mem;
+        if (!ok(vkAllocateMemory(dev, &ai, nullptr, &mem), "vkAllocateMemory (frame)")) return false;
+        if (!ok(vkBindImageMemory(dev, img, mem, 0), "vkBindImageMemory (frame)")) return false;
+        swap_images.push_back(img);
+        an_mem.push_back(mem);
+    }
+    vlog("[vk] frames: %dx%d, %d images %s\n", w, h, android_sdl::kRing,
+         an_link ? "imported from the app link's AHardwareBuffers" : "offscreen (no app link)");
+    return true;
+}
+#else
 bool Vk::make_swapchain()
 {
     VkSurfaceCapabilitiesKHR caps;
@@ -3799,6 +3910,7 @@ bool Vk::make_swapchain()
          ni, (int)mode, supports(f.format, VK_FORMAT_FEATURE_BLIT_DST_BIT) ? "yes" : "NO");
     return true;
 }
+#endif
 
 void Vk::present()
 {
@@ -3809,8 +3921,23 @@ void Vk::present()
     Frame& f = cur();
     VkCommandBuffer cb = main_cb();
     uint32_t idx = 0;
+#ifdef FNV_ANDROID
+    // the next frame buffer, once the compositor has let go of it (its release fence waited here, at most 100 ms)
+    idx = an_next;
+    an_next = (an_next + 1) % (uint32_t)swap_images.size();
+    if (an_link)
+        if (int rf = android_sdl::link_take_release((int)idx); rf >= 0)
+        {
+            pollfd pf{rf, POLLIN, 0};
+            poll(&pf, 1, 100);
+            close(rf);
+        }
+    VkResult r = VK_SUCCESS;
+    bool have_image = true;
+#else
     VkResult r = vkAcquireNextImageKHR(dev, swapchain, UINT64_MAX, f.acquired, VK_NULL_HANDLE, &idx);
     bool have_image = r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR;
+#endif
     Tex* back = find_tex(1);
     if (have_image)
     {
@@ -3822,7 +3949,16 @@ void Vk::present()
         b.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
         b.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
         b.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+#ifdef FNV_ANDROID
+        if (an_foreign) { b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_FOREIGN_EXT; b.dstQueueFamilyIndex = family; }   // back from the compositor
+#endif
         vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
+#ifdef FNV_ANDROID
+        {   // the bars beside a picture of another shape: black (the buffer's old contents are undefined)
+            VkClearColorValue black{};
+            vkCmdClearColorImage(cb, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &b.subresourceRange);
+        }
+#endif
         if (back)
         {
             touch(back);
@@ -3845,7 +3981,7 @@ void Vk::present()
             // its upload (if new) is in this frame's upload or main command buffer, before this
             o->used = serial;
             barrier(cb, o, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
-            int32_t ow = (int32_t)o->gw, oh = (int32_t)o->gh, x0 = ((int32_t)swap_ext.width - ow) / 2;
+            int32_t ow = (int32_t)o->gw, oh = (int32_t)o->gh, x0 = ov_left ? 0 : ((int32_t)swap_ext.width - ow) / 2;
             if (x0 >= 0 && oh <= (int32_t)swap_ext.height)
             {
                 VkImageBlit bl{};
@@ -3861,6 +3997,11 @@ void Vk::present()
         b.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
         b.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
         b.dstAccessMask = 0;
+#ifdef FNV_ANDROID
+        b.newLayout = VK_IMAGE_LAYOUT_GENERAL;                      // to the compositor (another API, another process)
+        b.srcQueueFamilyIndex = an_foreign ? family : VK_QUEUE_FAMILY_IGNORED;
+        b.dstQueueFamilyIndex = an_foreign ? VK_QUEUE_FAMILY_FOREIGN_EXT : VK_QUEUE_FAMILY_IGNORED;
+#endif
         vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
     }
     tstamp(cb, "present: blit to swapchain + overlay");
@@ -3872,6 +4013,26 @@ void Vk::present()
     cbs[ncb++] = cb;
     vkResetFences(dev, 1, &f.fence);
     VkPipelineStageFlags wait = VK_PIPELINE_STAGE_TRANSFER_BIT;
+#ifdef FNV_ANDROID
+    // no acquire to wait for; the frame's completion goes to the app as a sync fence (the semaphore exported as a fd)
+    VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 0, nullptr, nullptr, ncb, cbs, an_link ? 1u : 0u, &f.rendered};
+    ok(vkQueueSubmit(queue, 1, &si, f.fence), "vkQueueSubmit");
+    query_poll();
+    f.submitted = true;
+    if (an_link)
+    {
+        int fd = -1;
+        VkSemaphoreGetFdInfoKHR gi{VK_STRUCTURE_TYPE_SEMAPHORE_GET_FD_INFO_KHR, nullptr, f.rendered,
+                                   VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT};
+        if (!an_sem_fd || an_sem_fd(dev, &gi, &fd) != VK_SUCCESS)
+        {
+            fd = -1;
+            vkWaitForFences(dev, 1, &f.fence, VK_TRUE, UINT64_MAX);   // no fence for the app: finish here
+        }
+        android_sdl::link_post((int)idx, fd);
+    }
+    (void)r;
+#else
     VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, have_image ? 1u : 0u, &f.acquired, &wait, ncb, cbs,
                     have_image ? 1u : 0u, &f.rendered};
     ok(vkQueueSubmit(queue, 1, &si, f.fence), "vkQueueSubmit");
@@ -3883,6 +4044,7 @@ void Vk::present()
         r = vkQueuePresentKHR(queue, &pi);
     }
     if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR) make_swapchain();
+#endif
     ++serial;
     static const int stat_every = g_vk_attr ? 60 : 300;
     if (serial % stat_every == 0)
@@ -4010,7 +4172,11 @@ Vk* vk_create(SDL_Window* win, int window_w, int window_h)
     VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO, nullptr, "Fallout: New Vegas", 1, "fnv-handheld", 1, VK_API_VERSION_1_1};
     VkInstanceCreateInfo ici{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, nullptr, 0, &app, 0, nullptr, next, exts.data()};
     if (!ok(pvkCreateInstance(&ici, nullptr, &v->inst), "vkCreateInstance")) return nullptr;
+#ifdef FNV_ANDROID   // no surface / swapchain extensions there (frames go to the app as AHardwareBuffers)
+#define VK_LOAD(f) f = (PFN_##f)gipa(v->inst, #f); if (!f && !strstr(#f, "KHR")) { vlog("[vk] missing %s\n", #f); return nullptr; }
+#else
 #define VK_LOAD(f) f = (PFN_##f)gipa(v->inst, #f); if (!f) { vlog("[vk] missing %s\n", #f); return nullptr; }
+#endif
     VK_FUNCS(VK_LOAD)
     if (!SDL_Vulkan_CreateSurface(win, v->inst, &v->surface)) { vlog("[vk] SDL_Vulkan_CreateSurface: %s\n", SDL_GetError()); return nullptr; }
     uint32_t n = 1;
@@ -4034,14 +4200,44 @@ Vk* vk_create(SDL_Window* win, int window_w, int window_h)
     for (v->family = 0; v->family < nq; ++v->family)
     {
         VkBool32 present = VK_FALSE;
+#ifdef FNV_ANDROID
+        present = VK_TRUE;                 // the app presents
+#else
         vkGetPhysicalDeviceSurfaceSupportKHR(v->pd, v->family, v->surface, &present);
+#endif
         if ((qf[v->family].queueFlags & VK_QUEUE_GRAPHICS_BIT) && present) break;
     }
     if (v->family == nq) { vlog("[vk] no graphics queue that can present\n"); return nullptr; }
     float prio = 1;
     VkDeviceQueueCreateInfo qci{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, nullptr, 0, v->family, 1, &prio};
-    const char* dext[3] = {VK_KHR_SWAPCHAIN_EXTENSION_NAME};
+    const char* dext[16] = {VK_KHR_SWAPCHAIN_EXTENSION_NAME};
     uint32_t ndext = 1;
+#ifdef FNV_ANDROID
+    {   // AHardwareBuffer import, the foreign queue family (hand-over to the compositor), sync-fd export, and what the
+        // driver lists of their dependencies (core in 1.1, some drivers still want the names)
+        ndext = 0;
+        auto enum_ext = (PFN_vkEnumerateDeviceExtensionProperties)gipa(v->inst, "vkEnumerateDeviceExtensionProperties");
+        uint32_t n = 0;
+        if (enum_ext) enum_ext(v->pd, nullptr, &n, nullptr);
+        std::vector<VkExtensionProperties> e(n);
+        if (enum_ext) enum_ext(v->pd, nullptr, &n, e.data());
+        auto has = [&](const char* x) { for (auto& p : e) if (!strcmp(p.extensionName, x)) return true; return false; };
+        static const char* const want[] = {
+            VK_ANDROID_EXTERNAL_MEMORY_ANDROID_HARDWARE_BUFFER_EXTENSION_NAME, VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME,
+            VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME, VK_KHR_EXTERNAL_MEMORY_EXTENSION_NAME,
+            VK_KHR_EXTERNAL_SEMAPHORE_EXTENSION_NAME, VK_KHR_SAMPLER_YCBCR_CONVERSION_EXTENSION_NAME,
+            VK_KHR_DEDICATED_ALLOCATION_EXTENSION_NAME, VK_KHR_GET_MEMORY_REQUIREMENTS_2_EXTENSION_NAME,
+            VK_KHR_BIND_MEMORY_2_EXTENSION_NAME, VK_KHR_MAINTENANCE1_EXTENSION_NAME};
+        std::string got;
+        for (const char* x : want)
+            if (has(x)) { dext[ndext++] = x; got += std::string(" ") + x; }
+        v->an_foreign = has(VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME);
+        vlog("[vk] Android: %s %u.%u.%u, extensions:%s\n", v->props.deviceName, VK_VERSION_MAJOR(v->props.apiVersion),
+             VK_VERSION_MINOR(v->props.apiVersion), VK_VERSION_PATCH(v->props.apiVersion), got.c_str());
+        if (!has(VK_ANDROID_EXTERNAL_MEMORY_ANDROID_HARDWARE_BUFFER_EXTENSION_NAME))
+            vlog("[vk] no AHardwareBuffer import: frames cannot reach the app\n");
+    }
+#endif
     // extended dynamic state (1 and, for the depth-bias enable, 2) where the driver has both extension and feature
     VkPhysicalDeviceExtendedDynamicStateFeaturesEXT f_eds{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_FEATURES_EXT};
     VkPhysicalDeviceExtendedDynamicState2FeaturesEXT f_eds2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_2_FEATURES_EXT};
@@ -4108,6 +4304,13 @@ Vk* vk_create(SDL_Window* win, int window_w, int window_h)
         if (!v->p_cull || !v->p_topo || !v->p_zt || !v->p_zw || !v->p_zop || !v->p_st || !v->p_sop) v->eds = v->eds2 = false;
         if (v->eds2 && !v->p_bias) v->eds2 = false;
     }
+#ifdef FNV_ANDROID
+    {
+        auto gdpa = (PFN_vkGetDeviceProcAddr)gipa(v->inst, "vkGetDeviceProcAddr");
+        v->an_sem_fd = (PFN_vkGetSemaphoreFdKHR)gdpa(v->dev, "vkGetSemaphoreFdKHR");
+        v->an_ahb_props = (PFN_vkGetAndroidHardwareBufferPropertiesANDROID)gdpa(v->dev, "vkGetAndroidHardwareBufferPropertiesANDROID");
+    }
+#endif
     v->dyn_reset();
     vlog("[vk] extended dynamic state: %s\n", v->eds ? (v->eds2 ? "on (with depth-bias enable)" : "on") : "off");
     vkGetDeviceQueue(v->dev, v->family, 0, &v->queue);
@@ -4142,6 +4345,10 @@ Vk* vk_create(SDL_Window* win, int window_w, int window_h)
         vkCreateFence(v->dev, &fci, nullptr, &f.fence);
         VkSemaphoreCreateInfo sci{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
         vkCreateSemaphore(v->dev, &sci, nullptr, &f.acquired);
+#ifdef FNV_ANDROID
+        VkExportSemaphoreCreateInfo xsi{VK_STRUCTURE_TYPE_EXPORT_SEMAPHORE_CREATE_INFO, nullptr, VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT};
+        if (v->an_sem_fd) sci.pNext = &xsi;     // the frame's completion as a sync fd for the app
+#endif
         vkCreateSemaphore(v->dev, &sci, nullptr, &f.rendered);
     }
     // memory pools: images in 16 MB device-local blocks; buffers (and upload staging) in host-visible blocks.
@@ -4329,7 +4536,13 @@ void vk_packet(Vk* v, uint32_t op, const uint32_t* w, uint32_t bytes)
     case OP_SCISSOR: for (int i = 0; i < 4; ++i) v->scissor[i] = (int32_t)w[i]; break;
     case OP_CLEAR: if (g_pal_occlusion) v->occ_on_clear(w); v->clear(w); break;
     case OP_COLOR_FILL: v->color_fill(w); break;
-    case OP_OCC_MARK: break;   // GLES only for now (capturing here would end the render pass mid-frame)
+    case OP_OCC_MARK:   // the main view's opaque geometry is done: take the occlusion map before the transparent passes,
+        {               // so depth-writing effects (smoke, fire glow, glass) do not hide what is behind them (FNV_OCC_MARK=0:
+                        // off; it ends the render pass there: in Skyrim the game switches targets at that point anyway)
+            static const bool on = !getenv("FNV_OCC_MARK") || atoi(getenv("FNV_OCC_MARK"));
+            if (on && g_pal_occlusion) v->occ_capture();
+        }
+        break;
     case OP_QUERY_BEGIN: v->query_begin(w[0]); break;
     case OP_QUERY_END: v->query_end(w[0]); break;
     case OP_STRETCH: v->stretch(w); break;

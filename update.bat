@@ -1,7 +1,7 @@
 @echo off
 rem Windows version of setup/update.sh: pulls the latest changes and rebuilds in WSL.
 rem
-rem usage: update.bat ["<game folder>"] ["<out folder>"] [--game fnv^|fo3] [--device NAME --distro NAME]
+rem usage: update.bat ["<game folder>"] ["<out folder>"] [--game fnv^|fo3^|tes5] [--device NAME --distro NAME]
 rem   It first asks which game (unless --game, FNV_BUILD_GAME or the folder given says it), then, without a
 rem   folder, where the game is (and suggests the one it found). First run needs --device/--distro
 rem   (./build.sh --list shows them); later runs reuse the saved choices.
@@ -28,21 +28,26 @@ set "ASKED="
 rem ---- which game: --game / FNV_BUILD_GAME, else the folder given, else ask (the first question)
 if not defined GID if defined GAME if exist "%GAME%\Fallout3.exe" set "GID=fo3"
 if not defined GID if defined GAME if exist "%GAME%\FalloutNV.exe" set "GID=fnv"
+if not defined GID if defined GAME if exist "%GAME%\TESV.exe" set "GID=tes5"
 if defined GID goto :havegid
 set "ASKED=1"
 echo Which game are you updating?
 echo   1) Fallout: New Vegas
 echo   2) Fallout 3 (Game of the Year Edition)
+echo   3) The Elder Scrolls V: Skyrim (the 2011 edition, not Special Edition)
 :askgid
 set "A="
-set /p "A=Game [1-2]: "
+set /p "A=Game [1-3]: "
 if "%A%"=="1" set "GID=fnv"
 if "%A%"=="2" set "GID=fo3"
+if "%A%"=="3" set "GID=tes5"
 if not defined GID goto :askgid
 :havegid
 if /i "%GID%"=="fnv" goto :gfnv
 if /i "%GID%"=="fo3" goto :gfo3
-echo error: unknown game "%GID%" (fnv or fo3)
+if /i "%GID%"=="tes5" goto :gtes5
+if /i "%GID%"=="skyrim" goto :gtes5
+echo error: unknown game "%GID%" (fnv, fo3 or tes5)
 goto :fail
 :gfnv
 set "GID=fnv"
@@ -61,6 +66,15 @@ set "GEXE=Fallout3.exe"
 set "GDIR1=Fallout 3 goty"
 set "GDIR2=Fallout 3"
 set "GOUT=fo3"
+goto :gset
+:gtes5
+set "GID=tes5"
+set "GNAME=The Elder Scrolls V: Skyrim"
+set "GFOLDER=Skyrim"
+set "GEXE=TESV.exe"
+set "GDIR1=Skyrim"
+set "GDIR2=Skyrim"
+set "GOUT=skyrim"
 :gset
 set "FNV_BUILD_GAME=%GID%"
 
@@ -114,7 +128,7 @@ if defined ASKED pause
 exit /b 0
 
 :usage
-echo usage: update.bat ["<game folder>"] ["<out folder>"] [--game fnv^|fo3] [--device NAME --distro NAME]
+echo usage: update.bat ["<game folder>"] ["<out folder>"] [--game fnv^|fo3^|tes5] [--device NAME --distro NAME]
 goto :fail
 
 :nowsl

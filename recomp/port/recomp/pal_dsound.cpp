@@ -53,6 +53,7 @@ float g_listener[3] = {0, 0, 0};
 float g_front[3] = {0, 0, 1}, g_top[3] = {0, 1, 0};   // listener orientation (DirectSound defaults: +z ahead, +y up)
 PalAudioRing g_audio;             // the sink ring (pal_sound.h)
 void (*g_music_mix)(float*, uint32_t);   // pal_sound_set_music
+void (*volatile g_extra_mix)(float*, uint32_t);   // pal_sound_set_extra
 
 Buffer* buf(FnvCpu& s) { return (Buffer*)com_host(A(0)); }
 
@@ -437,6 +438,7 @@ void mixer_thread()
         }
         mix_chunk(tmp.data(), chunk);
         if (g_music_mix) g_music_mix(tmp.data(), chunk);
+        if (g_extra_mix) g_extra_mix(tmp.data(), chunk);
         float* ring = (float*)(uintptr_t)g_audio.data;
         for (uint32_t i = 0; i < chunk; ++i)
         {
@@ -457,6 +459,7 @@ const PalEntry* pal_sound_entries() { return kSound; }
 
 PalAudioRing* pal_sound_ring() { return &g_audio; }
 void pal_sound_set_music(void (*mix)(float* out, uint32_t n)) { g_music_mix = mix; }
+void pal_sound_set_extra(void (*mix)(float* out, uint32_t n)) { g_extra_mix = mix; }
 void pal_sound_enable(uint32_t frames, uint32_t target)
 {
     g_audio.frames = frames;

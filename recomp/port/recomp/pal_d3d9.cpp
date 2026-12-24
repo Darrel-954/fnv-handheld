@@ -15,12 +15,18 @@
 #include <atomic>
 #include <chrono>
 #include <map>
-#include <execinfo.h>
+#include "pal_compat.h"
 #include <unordered_map>
 #include <unordered_set>
 #include <mutex>
 #include <thread>
 #include <vector>
+#ifdef FNV_MESHOPT
+#include "meshoptimizer.h"   // FNV_DECIMATE
+#include <cmath>
+#include <condition_variable>
+#include <deque>
+#endif
 
 #ifdef __EMSCRIPTEN__
 #include <emscripten/threading.h>
@@ -208,7 +214,8 @@ struct Tex                                  // textures, and standalone surfaces
 };
 struct Surf { Tex* tex; uint32_t face, level; };
 struct Buf { uint32_t id, size, kind, usage, pool, fvf, fmt, mem; bool locked = false; uint32_t lo = 0, lsize = 0; uint32_t obj; Device* dev; bool keep = false;
-             uint32_t lflags = 0; };   // the last Lock's flags (D3DLOCK_DISCARD 0x2000 / NOOVERWRITE 0x1000: OP_UPLOAD_BUFFER id bits)
+             uint32_t lflags = 0; uint32_t ver = 0; };   // ver: Unlocks so far (FNV_DECIMATE keys its copies by it)   // the last Lock's flags (D3DLOCK_DISCARD 0x2000 / NOOVERWRITE 0x1000: OP_UPLOAD_BUFFER id bits)
+void dec_forget(uint32_t buf_id);   // FNV_DECIMATE: a released buffer's simplified copies go too
 struct Shader { uint32_t id, stage, tokens, bytes; uint32_t obj; Device* dev; const std::string* name = nullptr; };
 // Shader quality Low (FNV_PS_FLAT=1 / port.ini shaders=low; default off): the lit-object pixel shaders below sample s1
 // only as a tangent-space normal map (rgb * 2 - 1, normalised, dotted with the light vectors; alpha never read: checked
@@ -233,6 +240,7 @@ const bool g_ps_stats = getenv("FNV_PS_STATS") && atoi(getenv("FNV_PS_STATS"));
 std::map<std::string, uint64_t> g_ps_draws;
 void ps_stat(Device* d);
 void batch_frame();   // FNV_BATCH_STATS
+void dec_frame();     // FNV_DECIMATE
 struct Decl { uint32_t id, count, mem; uint32_t obj; Device* dev; bool skinned = false; };   // skinned: BLENDWEIGHT/BLENDINDICES (FNV_BATCH_STATS)
 struct Query { uint32_t type; uint32_t obj; Device* dev; uint32_t id = 0, last_seq = 0; bool pending = false; };
 struct Block { uint32_t obj; Device* dev; };
@@ -563,10 +571,10 @@ bool buf_drops(const Buf* b)
     static const bool keep = getenv("FNV_BUF_SHADOW") && atoi(getenv("FNV_BUF_SHADOW"));
     return !keep && g_pal_buf_readback && !b->keep && b->mem && (b->usage & 0x8) && !(b->usage & 0x200);
 }
+std::atomic<uint32_t> g_rb_seq{0};   // OP_READ_BUFFER sequence numbers (g_pal_readback_done follows them in order)
 void buf_read_back(Buf* b)
 {
-    static std::atomic<uint32_t> seq{0};
-    uint32_t n = ++seq;
+    uint32_t n = ++g_rb_seq;
     emit(OP_READ_BUFFER, {b->id, 0, b->size, b->mem, n});
     auto t0 = std::chrono::steady_clock::now();
     while ((int32_t)(g_pal_readback_done.load(std::memory_order_acquire) - n) < 0)
@@ -588,6 +596,7 @@ void bf_Release(FnvCpu& s)
     uint32_t r = release(A(0));
     if (!r)
     {
+        dec_forget(b->id);
         emit(OP_DESTROY, {b->id});
         if (b->mem) { low_free((void*)(uintptr_t)b->mem); pal_mem_add(PAL_MEM_BUF, -(int64_t)b->size); }
         b->mem = 0;
@@ -627,6 +636,7 @@ void bf_Unlock(FnvCpu& s)
     if (b->locked && b->lsize)
         emit(OP_UPLOAD_BUFFER, {b->id | (b->lflags & 0x2000 ? kUpDiscard : 0u) | (b->lflags & 0x1000 ? kUpNoOverwrite : 0u), b->lo, b->lsize},
              (const void*)(uintptr_t)(b->mem + b->lo), b->lsize);
+    if (b->locked && b->lsize) ++b->ver;
     b->locked = false;
     if (buf_drops(b))
     {
@@ -864,6 +874,7 @@ void dv_Present(FnvCpu& s)
     texpool_present();
     __atomic_add_fetch(&g_present_count, 1u, __ATOMIC_RELAXED);
     batch_frame();
+    dec_frame();
     if (g_ps_stats && g_present_count % 300 == 0)
     {
         std::vector<std::pair<uint64_t, std::string>> v;
@@ -1011,6 +1022,27 @@ void d3dx_load_surface_from_memory(FnvCpu& s)
     if (drect) { dx = M32(drect); dy = M32(drect + 4); dw = M32(drect + 8) - dx; dh = M32(drect + 12) - dy; }
     const uint32_t sx = M32(srect), sy = M32(srect + 4), sw = M32(srect + 8) - sx, sh = M32(srect + 12) - sy;
     uint32_t bb;
+    // block-compressed, same format and size, 4-aligned (Scaleform's DDS images, e.g. the HUD meters' DXT3 overlays:
+    // left empty they drew the health / magicka / stamina bars black): rows of blocks copied as they are
+    if (sfmt == dfmt && is_block(dfmt, &bb) && !key && sw == dw && sh == dh && sw && sh && dx + dw <= lw && dy + dh <= lh &&
+        !((dx | dy | sx | sy) & 3))
+    {
+        const uint32_t mem = level_mem(t, d->face, d->level);
+        Level& L = t->lv[d->face * t->levels + d->level];
+        const uint32_t cols = (dw + 3) / 4, rows = (dh + 3) / 4;
+        for (uint32_t k = 0; k < rows; ++k)
+            memcpy((void*)(uintptr_t)(mem + (dy / 4 + k) * L.pitch + (dx / 4) * bb),
+                   (const void*)(uintptr_t)(src + (sy / 4 + k) * spitch + (sx / 4) * bb), (size_t)cols * bb);
+        upload_level(t, d->face, d->level, dx, dy, dw, dh);
+        if (tex_log_on() && logged++ < 40)
+        {
+            char m[160];
+            snprintf(m, sizeof m, "[d3dx] LoadSurfaceFromMemory tex %u %ux%u block format %#x (copied)\n", t->id, dw, dh, dfmt);
+            fnv_host_log(m);
+        }
+        RET(0, 10);
+        return;
+    }
     const bool ok_fmt = !is_block(dfmt, &bb) && !is_block(sfmt, &bb) &&
                         (sfmt == dfmt || ((sfmt == 21 || sfmt == 22 || sfmt == 32) && (dfmt == 21 || dfmt == 22 || dfmt == 28)) ||
                          (sfmt == 28 && (dfmt == 21 || dfmt == 22)));
@@ -1228,7 +1260,14 @@ void dv_GetLight(FnvCpu& s)
 }
 void dv_LightEnable(FnvCpu& s) { D(s)->light_enable[A(1)] = A(2); RET(0, 3); }
 void dv_GetLightEnable(FnvCpu& s) { M32(A(2)) = D(s)->light_enable[A(1)]; RET(0, 3); }
-void dv_SetClipPlane(FnvCpu& s) { if (A(1) < 6) memcpy(D(s)->clip[A(1)], gbuf(A(2)), 16); RET(0, 3); }
+// user clip planes are stored, not applied by the renderers: say once when a game first sets or enables one
+void dv_SetClipPlane(FnvCpu& s)
+{
+    static std::atomic<bool> said{false};
+    if (!said.exchange(true)) { char b[96]; snprintf(b, sizeof b, "[d3d9] SetClipPlane %u first called (clip planes are not applied)\n", A(1)); fnv_host_log(b); }
+    if (A(1) < 6) memcpy(D(s)->clip[A(1)], gbuf(A(2)), 16);
+    RET(0, 3);
+}
 void dv_GetClipPlane(FnvCpu& s) { if (A(1) < 6) memcpy(gbuf(A(2)), D(s)->clip[A(1)], 16); RET(0, 3); }
 void dv_SetRenderState(FnvCpu& s)
 {
@@ -1236,6 +1275,11 @@ void dv_SetRenderState(FnvCpu& s)
     uint32_t st = A(1);
     if (st < 256)
     {
+        if (st == 152 && A(2))                         // D3DRS_CLIPPLANEENABLE
+        {
+            static std::atomic<bool> said{false};
+            if (!said.exchange(true)) { char b[96]; snprintf(b, sizeof b, "[d3d9] clip planes enabled (mask %x): not applied\n", A(2)); fnv_host_log(b); }
+        }
         if (d->rs[st] != A(2) || true) emit(OP_RENDER_STATE, {st, A(2)});
         d->rs[st] = A(2);
     }
@@ -1431,6 +1475,266 @@ void count_draw(uint32_t prims)
 // renderer has, so draws outside passes go back to 0 (unknown)
 uint32_t g_tex_need = 0, g_tex_need_sent = 0;
 inline void sync_tex_need() { if (g_tex_need != g_tex_need_sent) { emit(OP_TEX_NEED, {g_tex_need}); g_tex_need_sent = g_tex_need; } }
+// ---- decimated draws (FNV_DECIMATE=<pixels>; off by default) ---------------------------------------------------------
+// A renderer-side LOD for static indexed meshes. The first draw of a mesh (index range + vertex range of static
+// buffers, >= FNV_DECIMATE_MIN triangles) reads its indices and positions back from the renderer (OP_READ_BUFFER, in
+// ring order, no wait); a worker thread simplifies the triangles with meshoptimizer (positions only, open borders
+// locked so neighbouring pieces do not crack) to ~1/2, 1/4 and 1/8 of the triangles and records each level's error
+// relative to the mesh size. The levels go into one index buffer of their own (same index values, so the draw's base
+// vertex and vertex range still apply). A later draw of the mesh uses the coarsest level whose error, times the
+// object's projected diameter (the OP_TEX_NEED hook's sphere), is at most FNV_DECIMATE pixels; strips come back as
+// lists. Draws with an unknown size, dynamic buffers, instancing or position formats other than float3/4 are untouched.
+// FNV_DECIMATE_FORCE=<level 1-3>: that level everywhere (an A/B ceiling, ignores the size).
+float g_obj_px = 0.f;                       // pal_d3d9_tex_need: the current object's projected diameter, world pixels
+const float g_dec_px = [] { const char* e = getenv("FNV_DECIMATE"); return e ? (float)atof(e) : 0.f; }();
+const int g_dec_force = [] { const char* e = getenv("FNV_DECIMATE_FORCE"); return e ? atoi(e) : 0; }();
+const uint32_t g_dec_min = [] { const char* e = getenv("FNV_DECIMATE_MIN"); return e ? (uint32_t)atoi(e) : 96u; }();
+#ifdef FNV_MESHOPT
+struct DecKey
+{
+    uint32_t ib, ibver, vb, vbver, type, base, minidx, nverts, start, prims, voff, stride;
+    bool operator==(const DecKey& o) const { return !memcmp(this, &o, sizeof *this); }
+};
+struct DecKeyHash { size_t operator()(const DecKey& k) const { uint64_t h = 1469598103934665603ull; const uint32_t* p = &k.ib;
+    for (size_t i = 0; i < sizeof k / 4; ++i) h = (h ^ p[i]) * 1099511628211ull; return (size_t)h; } };
+struct DecEntry
+{
+    uint8_t state = 0;                      // 0 reading back, 1 simplifying, 2 ready, 3 nothing useful
+    uint32_t seq = 0, stage = 0, ibytes = 0, isz = 2, posoff = 0, posfmt = 2;
+    uint32_t buf = 0;                       // the levels' index buffer
+    uint32_t lstart[3] = {}, lprims[3] = {}; float lerr[3] = {}; uint32_t levels = 0;
+};
+struct DecJob { DecKey k; std::vector<uint8_t> data; uint32_t ibytes, isz, posoff, posfmt; };
+struct DecResult { DecKey k; std::vector<uint8_t> idx; uint32_t isz, levels, lstart[3], lprims[3]; float lerr[3]; };
+std::unordered_map<DecKey, DecEntry, DecKeyHash> g_dec;
+std::unordered_map<uint32_t, std::vector<DecKey>> g_dec_by_buf;
+std::vector<DecKey> g_dec_pending;           // reading back
+std::mutex g_dec_mx; std::condition_variable g_dec_cv;
+std::deque<DecJob> g_dec_jobs; std::vector<DecResult> g_dec_done;
+uint32_t g_dec_rb_frame = 0;                 // read-backs started this frame (capped)
+uint64_t g_dec_st[6];                        // draws: decimated, full (size), full (not ready); meshes ready, useless; tris saved
+bool g_dec_ib_swapped = false;               // the renderer's index buffer may be one of ours
+
+static inline float half_to_float(uint16_t h)
+{
+    uint32_t s = (h & 0x8000u) << 16, e = (h >> 10) & 31, m = h & 1023, f;
+    if (!e) { if (!m) f = s; else { e = 113; while (!(m & 1024)) { m <<= 1; --e; } f = s | (e << 23) | ((m & 1023) << 13); } }
+    else if (e == 31) f = s | 0x7f800000u | (m << 13);
+    else f = s | ((e + 112) << 23) | (m << 13);
+    float r; memcpy(&r, &f, 4); return r;
+}
+void dec_worker()
+{
+    for (;;)
+    {
+        DecJob j;
+        {
+            std::unique_lock<std::mutex> lk(g_dec_mx);
+            g_dec_cv.wait(lk, [] { return !g_dec_jobs.empty(); });
+            j = std::move(g_dec_jobs.front()); g_dec_jobs.pop_front();
+        }
+        const DecKey& k = j.k;
+        // triangles as a list of local vertex numbers (index - minidx)
+        const uint32_t nidx = k.type == 5 ? k.prims + 2 : k.prims * 3;
+        auto idx_at = [&](uint32_t i) -> uint32_t { return j.isz == 4 ? ((const uint32_t*)j.data.data())[i] : ((const uint16_t*)j.data.data())[i]; };
+        std::vector<uint32_t> tri; tri.reserve(k.prims * 3);
+        bool bad = false;
+        for (uint32_t t = 0; t < k.prims && !bad; ++t)
+        {
+            uint32_t a, b, c;
+            if (k.type == 5) { a = idx_at(t); b = idx_at(t + 1); c = idx_at(t + 2); if (t & 1) std::swap(a, b); }
+            else { a = idx_at(t * 3); b = idx_at(t * 3 + 1); c = idx_at(t * 3 + 2); }
+            if (a == b || b == c || a == c) continue;               // strip joins
+            if (a < k.minidx || b < k.minidx || c < k.minidx) { bad = true; break; }
+            a -= k.minidx; b -= k.minidx; c -= k.minidx;
+            if (a >= k.nverts || b >= k.nverts || c >= k.nverts) { bad = true; break; }
+            tri.push_back(a); tri.push_back(b); tri.push_back(c);
+        }
+        (void)nidx;
+        std::vector<float> pos((size_t)k.nverts * 3);
+        const uint8_t* vb = j.data.data() + ((j.ibytes + 3) & ~3u);
+        for (uint32_t v = 0; v < k.nverts; ++v)
+        {
+            const uint8_t* p = vb + (size_t)v * k.stride + j.posoff;
+            if (j.posfmt == 16) { uint16_t h[3]; memcpy(h, p, 6); for (int c = 0; c < 3; ++c) pos[v * 3 + c] = half_to_float(h[c]); }
+            else memcpy(&pos[v * 3], p, 12);
+            for (int c = 0; c < 3; ++c) if (!std::isfinite(pos[v * 3 + c]) || fabsf(pos[v * 3 + c]) > 1e7f) bad = true;
+        }
+        DecResult r; r.k = k; r.isz = j.isz; r.levels = 0;
+        if (!bad && tri.size() >= 3 * 32)
+        {
+            std::vector<uint32_t> out(tri.size());
+            static const float frac[3] = {0.5f, 0.25f, 0.125f};
+            size_t prev = tri.size();
+            for (int l = 0; l < 3; ++l)
+            {
+                float err = 0.f;
+                size_t target = (size_t)(tri.size() * frac[l]) / 3 * 3;
+                size_t n = meshopt_simplify(out.data(), tri.data(), tri.size(), pos.data(), k.nverts, 12, target, 1.f,
+                                            meshopt_SimplifyLockBorder, &err);
+                if (n < 3 || n * 10 > prev * 9) break;          // < 10% fewer than the level before: stop
+                r.lstart[r.levels] = (uint32_t)(r.idx.size() / j.isz);
+                r.lprims[r.levels] = (uint32_t)(n / 3);
+                r.lerr[r.levels] = err;
+                for (size_t i = 0; i < n; ++i)
+                {
+                    uint32_t v = out[i] + k.minidx;
+                    if (j.isz == 4) r.idx.insert(r.idx.end(), (uint8_t*)&v, (uint8_t*)&v + 4);
+                    else { uint16_t v16 = (uint16_t)v; r.idx.insert(r.idx.end(), (uint8_t*)&v16, (uint8_t*)&v16 + 2); }
+                }
+                ++r.levels; prev = n;
+            }
+        }
+        std::lock_guard<std::mutex> lk(g_dec_mx);
+        g_dec_done.push_back(std::move(r));
+    }
+}
+// position element of stream 0: offset and type (2 FLOAT3, 3 FLOAT4, 16 FLOAT16_4); false = not usable
+bool dec_position(Device* d, uint32_t* off, uint32_t* fmt)
+{
+    if (d->decl)
+    {
+        const Decl* dc = (const Decl*)com_host(d->decl);
+        for (uint32_t i = 0; i < dc->count; ++i)
+        {
+            const uint32_t e = dc->mem + i * 8;
+            if (M8(e + 6) == 0 && M8(e + 7) == 0)                        // POSITION0
+            {
+                if (M16(e) != 0) return false;
+                uint32_t t = M8(e + 4);
+                if (t != 2 && t != 3 && t != 16) return false;
+                *off = M16(e + 2); *fmt = t == 16 ? 16 : 2; return true;
+            }
+        }
+        return false;
+    }
+    if ((d->fvf & 0xe) != 0x2) return false;                            // D3DFVF_XYZ (not XYZRHW, not with weights)
+    *off = 0; *fmt = 2; return true;
+}
+void dec_forget(uint32_t id)
+{
+    if (!g_dec_px && !g_dec_force) return;
+    auto it = g_dec_by_buf.find(id);
+    if (it == g_dec_by_buf.end()) return;
+    for (const DecKey& k : it->second)
+    {
+        auto e = g_dec.find(k);
+        if (e == g_dec.end()) continue;
+        if (e->second.state == 0) continue;                             // read-back in flight: frame() frees it
+        if (e->second.buf) emit(OP_DESTROY, {e->second.buf});
+        g_dec.erase(e);
+    }
+    g_dec_by_buf.erase(it);
+}
+// once per Present: finished read-backs to the worker, finished simplifications to the renderer
+void dec_frame()
+{
+    if (!g_dec_px && !g_dec_force) return;
+    g_dec_rb_frame = 0;
+    const uint32_t done = g_pal_readback_done.load(std::memory_order_acquire);
+    for (size_t i = 0; i < g_dec_pending.size();)
+    {
+        auto e = g_dec.find(g_dec_pending[i]);
+        if (e == g_dec.end()) { g_dec_pending[i] = g_dec_pending.back(); g_dec_pending.pop_back(); continue; }
+        DecEntry& d = e->second;
+        if ((int32_t)(done - d.seq) < 0) { ++i; continue; }
+        const DecKey& k = e->first;
+        DecJob j{k, {}, d.ibytes, d.isz, d.posoff, d.posfmt};
+        const uint32_t vbytes = k.nverts * k.stride;
+        j.data.assign((const uint8_t*)(uintptr_t)d.stage, (const uint8_t*)(uintptr_t)d.stage + ((d.ibytes + 3) & ~3u) + vbytes);
+        low_free((void*)(uintptr_t)d.stage); d.stage = 0;
+        const bool alive = g_dec_by_buf.count(k.ib) && g_dec_by_buf.count(k.vb);
+        if (alive) { d.state = 1; std::lock_guard<std::mutex> lk(g_dec_mx); g_dec_jobs.push_back(std::move(j)); g_dec_cv.notify_one(); }
+        else g_dec.erase(e);
+        g_dec_pending[i] = g_dec_pending.back(); g_dec_pending.pop_back();
+    }
+    std::vector<DecResult> res;
+    { std::lock_guard<std::mutex> lk(g_dec_mx); res.swap(g_dec_done); }
+    for (DecResult& r : res)
+    {
+        auto e = g_dec.find(r.k);
+        if (e == g_dec.end()) continue;                                 // released meanwhile
+        DecEntry& d = e->second;
+        if (!r.levels) { d.state = 3; ++g_dec_st[4]; continue; }
+        d.buf = g_next_id.fetch_add(1);
+        const uint32_t bytes = (uint32_t)r.idx.size();
+        emit(OP_CREATE_BUFFER, {d.buf, bytes, r.isz == 4 ? 2u : 1u, 0x8u});
+        emit(OP_UPLOAD_BUFFER, {d.buf, 0, bytes}, r.idx.data(), bytes);
+        d.levels = r.levels;
+        for (uint32_t l = 0; l < r.levels; ++l) { d.lstart[l] = r.lstart[l]; d.lprims[l] = r.lprims[l]; d.lerr[l] = r.lerr[l]; }
+        d.state = 2; ++g_dec_st[3];
+    }
+    static uint32_t n;
+    if (++n % 300 == 0)
+    {
+        char m[256];
+        snprintf(m, sizeof m, "[dec] per 300 frames: %llu draws decimated, %llu full (size), %llu full (not ready); meshes %llu ready, %llu not reducible, %zu known; %llu triangles saved\n",
+                 (unsigned long long)g_dec_st[0], (unsigned long long)g_dec_st[1], (unsigned long long)g_dec_st[2],
+                 (unsigned long long)g_dec_st[3], (unsigned long long)g_dec_st[4], g_dec.size(), (unsigned long long)g_dec_st[5]);
+        fnv_host_log(m);
+        g_dec_st[0] = g_dec_st[1] = g_dec_st[2] = g_dec_st[5] = 0;
+    }
+}
+// true: the draw went out decimated
+bool dec_draw(Device* d, uint32_t type, uint32_t base, uint32_t minidx, uint32_t nverts, uint32_t start, uint32_t prims)
+{
+    if ((type != 4 && type != 5) || prims < g_dec_min || !d->ib || !d->stream[0] || (d->stream_freq[0] & 0xc0000000u)) return false;
+    Buf* ib = (Buf*)com_host(d->ib);
+    Buf* vb = (Buf*)com_host(d->stream[0]);
+    if ((ib->usage | vb->usage) & 0x200) return false;                  // dynamic
+    if (!g_pal_buf_readback) return false;
+    if (!g_dec_force && !(g_obj_px > 0.f)) return false;               // size unknown
+    DecKey k{ib->id, ib->ver, vb->id, vb->ver, type, base, minidx, nverts, start, prims, d->stream_off[0], d->stream_stride[0]};
+    auto it = g_dec.find(k);
+    if (it == g_dec.end())
+    {
+        static std::once_flag once;
+        std::call_once(once, [] { std::thread(dec_worker).detach(); });
+        uint32_t posoff, posfmt;
+        const uint32_t isz = ib->kind == 2 ? 4 : 2, nidx = type == 5 ? prims + 2 : prims * 3, ibytes = nidx * isz;
+        const uint64_t voff = (uint64_t)d->stream_off[0] + (uint64_t)(base + minidx) * k.stride, vbytes = (uint64_t)nverts * k.stride;
+        DecEntry e;
+        if (!k.stride || !dec_position(d, &posoff, &posfmt) || posoff + (posfmt == 16 ? 6 : 12) > k.stride ||
+            (uint64_t)start * isz + ibytes > ib->size || voff + vbytes > vb->size || nverts > 65535 * 4)
+        { e.state = 3; g_dec.emplace(k, e); g_dec_by_buf[ib->id].push_back(k); g_dec_by_buf[vb->id].push_back(k); return false; }
+        if (g_dec_rb_frame >= 16) { ++g_dec_st[2]; return false; }      // a few new meshes per frame
+        ++g_dec_rb_frame;
+        e.ibytes = ibytes; e.isz = isz; e.posoff = posoff; e.posfmt = posfmt;
+        e.stage = low_u32(low_calloc(1, ((ibytes + 3) & ~3u) + vbytes));   // zeros if a read-back has nothing
+        emit(OP_READ_BUFFER, {ib->id, start * isz, ibytes, e.stage, ++g_rb_seq});
+        e.seq = ++g_rb_seq;
+        emit(OP_READ_BUFFER, {vb->id, (uint32_t)voff, (uint32_t)vbytes, e.stage + ((ibytes + 3) & ~3u), e.seq});
+        g_dec.emplace(k, e); g_dec_by_buf[ib->id].push_back(k); g_dec_by_buf[vb->id].push_back(k); g_dec_pending.push_back(k);
+        ++g_dec_st[2];
+        return false;
+    }
+    DecEntry& e = it->second;
+    if (e.state != 2) { if (e.state < 2) ++g_dec_st[2]; return false; }
+    int l = -1;
+    if (g_dec_force) l = std::min<int>(g_dec_force, (int)e.levels) - 1;
+    else for (int i = (int)e.levels - 1; i >= 0; --i) if (e.lerr[i] * g_obj_px <= g_dec_px) { l = i; break; }
+    if (l < 0) { ++g_dec_st[1]; return false; }
+    emit(OP_SET_INDICES, {e.buf});
+    d->sent_ib = e.buf; g_dec_ib_swapped = true;
+    count_draw(e.lprims[l]);
+    emit(OP_DRAW_INDEXED, {4, base, minidx, nverts, e.lstart[l], e.lprims[l]});
+    ++g_dec_st[0]; g_dec_st[5] += prims - e.lprims[l];
+    return true;
+}
+// a full draw after a decimated one: the game's index buffer back
+inline void dec_restore_ib(Device* d)
+{
+    if (!g_dec_ib_swapped) return;
+    const uint32_t id = d->ib ? ((Buf*)com_host(d->ib))->id : 0;
+    if (d->sent_ib != id) { emit(OP_SET_INDICES, {id}); d->sent_ib = id; }
+    g_dec_ib_swapped = false;
+}
+#else
+void dec_forget(uint32_t) {}
+void dec_frame() {}
+inline bool dec_draw(Device*, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) { return false; }
+inline void dec_restore_ib(Device*) {}
+#endif
 void dv_DrawPrimitive(FnvCpu& s) { if (g_pal_skip_draws || g_pal_skip_rt) { g_pal_dropped_rt += g_pal_skip_rt; RET(0, 4); return; } sync_tex_need(); if (g_ps_stats) ps_stat(D(s)); count_draw(A(3)); emit(OP_DRAW, {A(1), A(2), A(3)}); RET(0, 4); }
 // FNV_DRAW_BT=<texture ids>: the host call chain of the first draws into those render targets (symbolize offline)
 static void draw_bt(Device* d)
@@ -1448,7 +1752,7 @@ static void draw_bt(Device* d)
     m += "\n";
     fnv_host_log(m.c_str());
 }
-void dv_DrawIndexedPrimitive(FnvCpu& s) { if (g_pal_skip_draws || g_pal_skip_rt) { g_pal_dropped_rt += g_pal_skip_rt; RET(0, 7); return; } draw_bt(D(s)); if (g_batch_sim && batch_skip(D(s), A(1))) { RET(0, 7); return; } sync_tex_need(); if (g_ps_stats) ps_stat(D(s)); if (g_batch_stats) batch_stat(D(s), A(1), A(2), A(3), A(4), A(5), A(6)); count_draw(A(6)); emit(OP_DRAW_INDEXED, {A(1), A(2), A(3), A(4), A(5), A(6)}); RET(0, 7); }
+void dv_DrawIndexedPrimitive(FnvCpu& s) { if (g_pal_skip_draws || g_pal_skip_rt) { g_pal_dropped_rt += g_pal_skip_rt; RET(0, 7); return; } draw_bt(D(s)); if (g_batch_sim && batch_skip(D(s), A(1))) { RET(0, 7); return; } sync_tex_need(); if (g_ps_stats) ps_stat(D(s)); if (g_batch_stats) batch_stat(D(s), A(1), A(2), A(3), A(4), A(5), A(6)); if ((g_dec_px || g_dec_force) && dec_draw(D(s), A(1), A(2), A(3), A(4), A(5), A(6))) { RET(0, 7); return; } dec_restore_ib(D(s)); count_draw(A(6)); emit(OP_DRAW_INDEXED, {A(1), A(2), A(3), A(4), A(5), A(6)}); RET(0, 7); }
 void dv_DrawPrimitiveUP(FnvCpu& s)
 {
     if (g_pal_skip_draws || g_pal_skip_rt) { g_pal_dropped_rt += g_pal_skip_rt; RET(0, 5); return; }
@@ -1980,6 +2284,8 @@ void pal_d3d9_shader_package(const char* path)
 
 // OP_OCC_MARK: see pal_d3d9.h; the occlusion depth map is taken here instead of after the transparent passes (glass)
 uint32_t g_pal_world_w, g_pal_world_h;
+#include "pal_display.h"
+PalDisplay g_pal_display;   // pal_display.h: filled by the front end when its window opens
 void pal_d3d9_dbg_tint(uint32_t rgba)
 {
 #ifndef __EMSCRIPTEN__
@@ -1990,6 +2296,11 @@ void pal_d3d9_tex_need(float rx, float ry)
 {
     static const float bias = [] { const char* e = getenv("FNV_TEX_NEED_BIAS"); return e ? (float)atof(e) : 2.f; }();
     static const bool on = [] { const char* e = getenv("FNV_TEX_NEED"); return !e || atoi(e) != 0; }();
+    {   // FNV_DECIMATE: the object's projected diameter in world pixels (0 = unknown)
+        float w = (float)(g_pal_world_w ? g_pal_world_w : 640), h = (float)(g_pal_world_h ? g_pal_world_h : 480);
+        float px = rx < 0 || ry < 0 ? 0.f : (rx * w > ry * h ? rx * w : ry * h);   // NDC radius * size = diameter
+        g_obj_px = px >= 65535.f ? 0.f : px;
+    }
     if (!on || rx < 0 || ry < 0) { g_tex_need = 0; return; }
     // the world's render size (lower than the back buffer with a world resolution set): what textures are sampled at
     float w = (float)(g_pal_world_w ? g_pal_world_w : 640), h = (float)(g_pal_world_h ? g_pal_world_h : 480);
@@ -2010,3 +2321,6 @@ void pal_d3d9_occ_mark()
 }
 
 void pal_d3dx_load_surface_from_memory(FnvCpu& s) { d3dx_load_surface_from_memory(s); }   // pal_d3dx.cpp table
+
+// the OP_CREATE_SHADER key, for the warm-up's scan of the game's shader files (gfx_shsrc.cpp)
+void pal_sha1(const uint8_t* p, uint32_t n, uint32_t out[5]) { sha1(p, n, out); }

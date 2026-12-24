@@ -1,18 +1,18 @@
 #!/usr/bin/env bash
-# Turns YOUR Steam copy of Fallout: New Vegas or Fallout 3 into the files for the handheld, on an x86-64 Linux PC
+# Turns YOUR Steam copy of Fallout: New Vegas, Fallout 3 or Skyrim (the 2011 edition) into the files for the handheld, on an x86-64 Linux PC
 # (on Windows, build.bat runs this script in WSL). Steps:
 #   0. asks which game, then which device and distribution the files are for (setup/targets/<device>-<distro>.sh)
 #   1. downloads the tools (Arm GNU toolchain, Steamless, fnv_decomp, etcpak, capstone, Debian arm64 SDL2/GLES libraries)
-#   2. New Vegas: removes the Steam DRM wrapper from a copy of FalloutNV.exe (Steamless, under Wine; natively on
-#      Windows/WSL). Fallout 3 (Steam GOTY) has no wrapper: its exe is copied.
+#   2. New Vegas and Skyrim: remove the Steam DRM wrapper from a copy of FalloutNV.exe / TESV.exe (Steamless, under
+#      Wine; natively on Windows/WSL). Fallout 3 (Steam GOTY) has no wrapper: its exe is copied.
 #   3. recompiles the exe to C++ and builds the aarch64 binary for that device and distribution
 #   4. makes the ETC2 texture pack and the shrunk texture/sound archives
-#   5. writes output/: "Fallout New Vegas.sh" and fnv/ (or "Fallout 3.sh" and fo3/), which you copy to the ports
+#   5. writes output/: "Fallout New Vegas.sh" and fnv/ (or "Fallout 3.sh" and fo3/, "Skyrim.sh" and skyrim/), which you copy to the ports
 #      folder on the SD card yourself (or --deploy copies them over ssh)
 #
 # usage: ./build.sh [options] ["<game folder>"] [<out folder, default ./output>]
 #        Without a folder it looks in your Steam libraries, then asks.
-#   --game NAME          fnv (Fallout: New Vegas) or fo3 (Fallout 3)   (default: ask; env FNV_BUILD_GAME)
+#   --game NAME          fnv (Fallout: New Vegas), fo3 (Fallout 3) or tes5 (Skyrim)   (default: ask; env FNV_BUILD_GAME)
 #   --device NAME        device, e.g. rg35xxpro or r36s     (default: ask; env FNV_DEVICE)
 #   --distro NAME        distribution, e.g. rocknix or arkos (default: ask; env FNV_DISTRO)
 #   --list               list the supported devices and distributions, then exit
@@ -20,7 +20,7 @@
 #                        exists; --deploy-path DIR overrides it) instead of by hand
 # env:   FNV_JOBS (compile jobs; default: cores, limited to one per ~1.5 GB of RAM), FNV_SKIP_DATA=1 (binary only), FNV_NO_PGO=1 (ignore profiles/a64gfx.proftext)
 # The game data is the same for every device: building for another device or distribution later only rebuilds the
-# binary and rewrites the launcher in the same output folder. Both games can share one output folder.
+# binary and rewrites the launcher in the same output folder. All three games can share one output folder.
 # Nothing from the game ever leaves your machine (except to your own device with --deploy); everything generated stays
 # in git-ignored folders.
 set -euo pipefail
@@ -31,7 +31,7 @@ R=$(cd "$(dirname "$0")" && pwd)
 GID=${FNV_BUILD_GAME:-}; DEV=${FNV_DEVICE:-}; DISTRO=${FNV_DISTRO:-}; DEPLOY=; DEPLOY_PATH=; LIST=0; POS=()
 while [ $# -gt 0 ]; do
   case "$1" in
-    --game)        GID=${2:?--game needs fnv or fo3}; shift 2 ;;
+    --game)        GID=${2:?--game needs fnv, fo3 or tes5}; shift 2 ;;
     --device)      DEV=${2:?--device needs a name}; shift 2 ;;
     --distro)      DISTRO=${2:?--distro needs a name}; shift 2 ;;
     --deploy)      DEPLOY=${2:?--deploy needs USER@HOST}; shift 2 ;;
@@ -52,20 +52,23 @@ pick_game() {   # the first question: which game (unless --game, FNV_BUILD_GAME 
   if [ -n "$GID" ]; then return; fi
   if [ -n "${1:-}" ] && [ -f "$1/Fallout3.exe" ]; then GID=fo3; return; fi
   if [ -n "${1:-}" ] && [ -f "$1/FalloutNV.exe" ]; then GID=fnv; return; fi
+  if [ -n "${1:-}" ] && [ -f "$1/TESV.exe" ]; then GID=tes5; return; fi
   if [ $LIST = 1 ] || [ ! -t 0 ]; then GID=fnv; return; fi
   echo "Which game are you building?"
   echo "  1) Fallout: New Vegas"
   echo "  2) Fallout 3 (Game of the Year Edition)"
+  echo "  3) The Elder Scrolls V: Skyrim (the 2011 edition with its three DLC, not Special Edition)"
   while :; do
-    read -r -p "Game [1-2]: " a || exit 1
-    case "$a" in 1) GID=fnv; return ;; 2) GID=fo3; return ;; esac
+    read -r -p "Game [1-3]: " a || exit 1
+    case "$a" in 1) GID=fnv; return ;; 2) GID=fo3; return ;; 3) GID=tes5; return ;; esac
   done
 }
 pick_game "${1:-}"
 case "$GID" in
   fnv|nv|newvegas|"new vegas") GID=fnv ;;
   fo3|fallout3|"fallout 3") GID=fo3 ;;
-  *) echo "error: unknown game '$GID' (fnv or fo3)" >&2; exit 1 ;;
+  tes5|skyrim|tesv) GID=tes5 ;;
+  *) echo "error: unknown game '$GID' (fnv, fo3 or tes5)" >&2; exit 1 ;;
 esac
 # everything game-specific (the recompiler's FNV_GAME switch selects the hooks, the lifted output and the caches)
 if [ $GID = fnv ]; then
@@ -78,7 +81,21 @@ if [ $GID = fnv ]; then
   G_TEXBSAS=("Fallout - Textures.bsa" "Fallout - Textures2.bsa" "Update.bsa" "DeadMoney - Main.bsa" "HonestHearts - Main.bsa"
              "OldWorldBlues - Main.bsa" "LonesomeRoad - Main.bsa" "GunRunnersArsenal - Main.bsa" "CaravanPack - Main.bsa"
              "ClassicPack - Main.bsa" "MercenaryPack - Main.bsa" "TribalPack - Main.bsa")
-  G_STREAMED="Fallout - Textures.bsa,Fallout - Textures2.bsa"; G_SOUND="Fallout - Sound.bsa"
+  G_STREAMED="Fallout - Textures.bsa,Fallout - Textures2.bsa"; G_SOUND="Fallout - Sound.bsa"; G_INI=Fallout_default.ini
+elif [ $GID = tes5 ]; then
+  # Skyrim: the 2011 edition (TESV.exe 1.9.32.0.8, the final patch) with Dawnguard, Hearthfire and Dragonborn
+  G_NAME="The Elder Scrolls V: Skyrim"; G_FOLDER_NAME="Skyrim"; G_EXE=TESV.exe; G_ESM=Skyrim.esm
+  G_STEAM_DIRS=("Skyrim")
+  G_DIR=skyrim; G_LAUNCHER="Skyrim.sh"; G_BIN=tes5_a64gfx; G_SCRIPTS=scripts/device/tes5
+  G_RECOMP=out/recomp_tes5; G_GAMEDIR=game/tes5; G_WORK=work/tes5; G_SETTINGS=tes5.settings
+  G_DOCS="My Games/Skyrim"; G_LOCAL=Skyrim
+  G_PLUGINS="Skyrim Update Dawnguard HearthFires Dragonborn"
+  # the pack takes the textures of these archives; Skyrim - Textures and the DLC archives are cut to their small levels
+  # (installed as "Skyrim - Textures_s.bsa", named in the archive list by play.sh; the DLC archives keep their names:
+  # the game loads them by plugin name)
+  G_TEXBSAS=("Skyrim - Textures.bsa" "Skyrim - Interface.bsa" "Skyrim - Misc.bsa" "Update.bsa" "Dawnguard.bsa"
+             "HearthFires.bsa" "Dragonborn.bsa")
+  G_STREAMED="Skyrim - Textures.bsa,Dawnguard.bsa,HearthFires.bsa,Dragonborn.bsa"; G_SOUND=; G_INI=Skyrim_default.ini
 else
   G_NAME="Fallout 3"; G_FOLDER_NAME="Fallout 3"; G_EXE=Fallout3.exe; G_ESM=Fallout3.esm
   G_STEAM_DIRS=("Fallout 3 goty" "Fallout 3")
@@ -88,7 +105,7 @@ else
   G_PLUGINS="Fallout3 Anchorage ThePitt BrokenSteel PointLookout Zeta"   # the official load order
   G_TEXBSAS=("Fallout - Textures.bsa" "Anchorage - Main.bsa" "ThePitt - Main.bsa" "BrokenSteel - Main.bsa"
              "PointLookout - Main.bsa" "Zeta - Main.bsa")
-  G_STREAMED="Fallout - Textures.bsa"; G_SOUND=   # the sound archive is copied unchanged (as tested)
+  G_STREAMED="Fallout - Textures.bsa"; G_SOUND=; G_INI=Fallout_default.ini   # the sound archive is copied unchanged (as tested)
 fi
 [ $LIST = 1 ] || echo "game: $G_NAME"
 
@@ -179,7 +196,7 @@ if [ -z "$GAME" ]; then
     GAME=${GAME%\"}; GAME=${GAME#\"}; GAME=${GAME%\'}; GAME=${GAME#\'}   # pasted with quotes
   fi
 fi
-[ -n "$GAME" ] || { echo "usage: ./build.sh [--game fnv|fo3] \"<game folder>\" [out folder]" >&2; exit 1; }
+[ -n "$GAME" ] || { echo "usage: ./build.sh [--game fnv|fo3|tes5] \"<game folder>\" [out folder]" >&2; exit 1; }
 [ -d "$GAME" ] || { echo "error: no such folder: $GAME" >&2; exit 1; }
 GAME=$(cd "$GAME" && pwd)
 OUT=$(mkdir -p "${2:-$R/output}" && cd "${2:-$R/output}" && pwd)
@@ -195,6 +212,8 @@ FO3_EXE_SHA=c3f97c2255fa041a851c17cf372d69aaadd8694e2dc4230ba556001bbfbd2f3e    
 STEAM_EXE_SHA=3a87f92f011e5dc9179ddf733cf08be2b39ea6e5b7a8a9e3a9a72dafcc1b104d     # Steam FalloutNV.exe 1.4.0.525
 UNPACKED_EXE_SHA=84503f801595d4413b7ea0770e9aa372afdb8b02538448bbba050914d889869f  # the same after Steamless
 GOG_EXE_SHA=89e7020487e80f20ddc92ea641c4433b2c6839a82f45a076e414d167d11dd0fe  # GOG FalloutNV.exe 1.4.0.525 (already unpacked; .text identical to the Steamless output except 16 padding bytes)
+TES5_STEAM_SHA=69362f77bc56bf17570a33106d020b6c67fd8f32a294b82f8b687b9cf71efc72      # Steam TESV.exe 1.9.32.0.8 (SteamStub 2.1)
+TES5_UNPACKED_SHA=124306c7ea4aa8c655e8d9b7b093ea30afa579e40ac0c56dee579a978f87899f   # the same after Steamless
 TC_URL=https://developer.arm.com/-/media/Files/downloads/gnu/15.2.rel1/binrel/arm-gnu-toolchain-15.2.rel1-x86_64-aarch64-none-linux-gnu.tar.xz
 TC_DIR=toolchains/arm-gnu-toolchain-15.2.rel1-x86_64-aarch64-none-linux-gnu
 STEAMLESS_URL=https://github.com/atom0s/Steamless/releases/download/v3.1.0.5/Steamless.v3.1.0.5.-.by.atom0s.zip
@@ -250,7 +269,52 @@ git -C dl/Vulkan-Headers checkout -q "$VKHEADERS_REV"
 
 # ---- 2. the exe without the Steam wrapper ---------------------------------------------------------------------------
 step "$G_EXE"
-if [ $GID = fo3 ]; then
+run_steamless() {   # run_steamless <exe under $R>: Steamless writes <exe>.unpacked.exe next to it (or nothing on failure)
+  local in=$1 base
+  base=$(basename "$in")
+  if [ $IN_WSL = 1 ]; then
+    # Windows runs Steamless (.NET Framework 4, part of Windows) from its temp folder: .NET does not load plugins from
+    # the \\wsl$ network path the Linux files would have
+    local WT SL
+    WT=${FNV_WINTMP:-$(cd /mnt/c 2>/dev/null; cmd.exe /c 'echo %TEMP%' 2>/dev/null | tr -d '\r')}
+    [ -n "$WT" ] || die "cannot find the Windows temp folder (is WSL interop enabled?)"
+    SL="$(wslpath -a "$WT")/fnv-steamless"
+    rm -rf "$SL" && mkdir -p "$SL" && cp -r dl/steamless/. "$SL/" && cp "$in" "$SL/" && chmod +x "$SL/Steamless.CLI.exe"
+    ( cd "$SL" && cp -f Plugins/Steamless.API.dll Plugins/SharpDisasm.dll . 2>/dev/null || true
+      echo "running Steamless on Windows"
+      ./Steamless.CLI.exe "$(wslpath -w "$SL/$base")" ) || true
+    [ -f "$SL/$base.unpacked.exe" ] && mv "$SL/$base.unpacked.exe" "$in.unpacked.exe"
+    rm -rf "$SL"
+  else
+    ( cd dl/steamless && cp -f Plugins/Steamless.API.dll Plugins/SharpDisasm.dll . 2>/dev/null || true
+      export WINEPREFIX="$R/wineprefix" WINEDEBUG=-all
+      echo "running Steamless under Wine (a first run creates the Wine prefix; accept the Wine Mono install if asked)"
+      wine Steamless.CLI.exe "$(winepath -w "$R/$in" 2>/dev/null)" ) || true
+  fi
+}
+if [ $GID = tes5 ]; then
+  # Skyrim: the Steam TESV.exe 1.9.32.0.8 (the final patch of the 2011 edition) carries SteamStub; the port's hooks are
+  # at that build's addresses, so another exe (Special Edition, an older patch, a modified exe) would not work
+  TEXE=$G_GAMEDIR/TESV.exe
+  if [ ! -f "$TEXE" ] || [ "$(sha256sum < "$TEXE" | cut -d' ' -f1)" != $TES5_UNPACKED_SHA ]; then
+    SSHA=$(sha256sum < "$GAME/TESV.exe" | cut -d' ' -f1)
+    if [ "$SSHA" != $TES5_STEAM_SHA ]; then
+      echo "error: $GAME/TESV.exe hashes to $SSHA," >&2
+      echo "       not the supported Steam Skyrim 1.9.32.0.8 exe ($TES5_STEAM_SHA)." >&2
+      echo "       In Steam: right-click Skyrim > Properties > Installed Files > Verify integrity, then build again." >&2
+      [ "${FNV_ANY_EXE:-0}" = 1 ] || exit 1
+      echo "       FNV_ANY_EXE=1: continuing anyway (expect crashes)" >&2
+    fi
+    cp -f "$GAME/TESV.exe" "$G_GAMEDIR/TESV.steam.exe"
+    rm -f "$G_GAMEDIR/TESV.steam.exe.unpacked.exe"
+    run_steamless "$G_GAMEDIR/TESV.steam.exe"
+    [ -f "$G_GAMEDIR/TESV.steam.exe.unpacked.exe" ] || die "Steamless could not unpack TESV.exe"
+    mv -f "$G_GAMEDIR/TESV.steam.exe.unpacked.exe" "$TEXE"
+    TSHA=$(sha256sum < "$TEXE" | cut -d' ' -f1)
+    [ "$TSHA" = $TES5_UNPACKED_SHA ] ||
+      echo "warning: the unpacked TESV.exe hashes to $TSHA, not the pinned $TES5_UNPACKED_SHA (a different Steamless build?); continuing" >&2
+  fi
+elif [ $GID = fo3 ]; then
   # Fallout 3 (Steam GOTY, the 2021 build) has no Steam DRM wrapper: the exe is used as it is. The port's hooks are at
   # that build's addresses, so another Fallout3.exe (an older patch, a modified or cracked exe) would not work.
   FSHA=$(sha256sum < "$GAME/Fallout3.exe" | cut -d' ' -f1)
@@ -340,19 +404,21 @@ step "building the aarch64 binary ($JOBS jobs)"
 # combat): +2-4% on the Strip and casino over the older porch-only profile, which gave ~8% over no PGO. It is LLVM's
 # text format, so any clang/llvm-profdata reads it; file-local functions are keyed by source path, written as @ROOT@.
 # If the conversion or clang's check fails, the build goes on without PGO (FNV_NO_PGO=1 forces that).
+# Skyrim: profiles/tes5.proftext, from Skyrim play on the RG35XX Pro (+7.6% outdoors, +10% in an inn, 2026-12-23).
 PGO_ENV=; OPT=-O3
-# (the profile was recorded with New Vegas; Fallout 3 builds without PGO, at -O2 as tested on the devices)
-[ $GID = fo3 ] && OPT=-O2
-if [ $GID = fnv ] && [ "${FNV_NO_PGO:-0}" != 1 ] && [ -f "$R/profiles/a64gfx.proftext" ]; then
-  PROF="$R/work/a64gfx.profdata"
+# (Fallout 3 builds without PGO; Fallout 3 and Skyrim at -O2, as tested on the devices)
+[ $GID != fnv ] && OPT=-O2
+PNAME=; [ $GID = fnv ] && PNAME=a64gfx; [ $GID = tes5 ] && PNAME=tes5
+if [ -n "$PNAME" ] && [ "${FNV_NO_PGO:-0}" != 1 ] && [ -f "$R/profiles/$PNAME.proftext" ]; then
+  PROF="$R/work/$PNAME.profdata"
   mkdir -p "$R/work"
-  if sed "s|^@ROOT@/|$(cd "$R" && pwd -P)/|" "$R/profiles/a64gfx.proftext" > "$PROF.txt" &&
+  if sed "s|^@ROOT@/|$(cd "$R" && pwd -P)/|" "$R/profiles/$PNAME.proftext" > "$PROF.txt" &&
      llvm-profdata merge -o "$PROF" "$PROF.txt" &&
      echo 'int main(void){return 0;}' | clang -x c - -c -o /dev/null -fprofile-use="$PROF" 2>/dev/null; then
     PGO_ENV="FNV_PGO=use=$PROF"
-    echo "PGO: using profiles/a64gfx.proftext"
+    echo "PGO: using profiles/$PNAME.proftext"
   else
-    echo "note: could not convert profiles/a64gfx.proftext with this llvm-profdata/clang; building without PGO" >&2
+    echo "note: could not convert profiles/$PNAME.proftext with this llvm-profdata/clang; building without PGO" >&2
   fi
   rm -f "$PROF.txt"
 fi
@@ -400,8 +466,11 @@ step "assembling $OUT"
 F="$OUT/$G_DIR"
 mkdir -p "$F/Data" "$F/docs/$G_DOCS" "$F/docs/$G_LOCAL"
 llvm-objcopy --strip-debug "$BIN" "$F/$G_BIN"
-cp -f "$G_GAMEDIR/$G_EXE" "$GAME/Fallout_default.ini" "$F/"
+cp -f "$G_GAMEDIR/$G_EXE" "$GAME/$G_INI" "$F/"
 cp -f "$G_SCRIPTS/play.sh" "$F/play.sh"
+# shader warm-up list (the game's shader hashes found by a tour of every cell; no game data): the GLES renderer
+# compiles these at the main menu instead of mid-play
+rm -f "$F/glprograms.txt"; [ -f "$R/profiles/$GID.glprograms.txt" ] && cp -f "$R/profiles/$GID.glprograms.txt" "$F/glprograms.txt"
 cp -f "$TD/$TARGET.sh" "$F/target.conf"   # read by play.sh and the ports entry on the device
 cp -f "$G_SCRIPTS/$G_LAUNCHER" "$OUT/$G_LAUNCHER"
 chmod +x "$F/$G_BIN" "$F/play.sh" "$OUT/$G_LAUNCHER"
@@ -415,7 +484,10 @@ fi
 copy() { cp -f --reflink=auto "$1" "$2"; }
 for f in "$GAME"/Data/*; do
   n=$(basename "$f")
-  if [ -f "$W/mobile_s/$n" ]; then copy "$W/mobile_s/$n" "$F/Data/$n"       # streamed texture archives (same names)
+  if [ $GID = tes5 ] && [ "$n" = "Skyrim - Textures.bsa" ]; then
+    copy "$W/mobile_s/$n" "$F/Data/Skyrim - Textures_s.bsa"              # named in the archive list by play.sh
+    rm -f "$F/Data/$n"
+  elif [ -f "$W/mobile_s/$n" ]; then copy "$W/mobile_s/$n" "$F/Data/$n"       # streamed texture archives (same names)
   elif [ -n "$G_SOUND" ] && [ "$n" = "$G_SOUND" ]; then copy "$W/mobile/$n" "$F/Data/$n"
   else
     case "$n" in
@@ -425,10 +497,17 @@ for f in "$GAME"/Data/*; do
   fi
 done
 copy $W/textures2.etc2pack "$F/textures.etc2pack"
+if [ $GID = tes5 ]; then
+  # the port's Display options (Resolution, Interface Size, FPS Limit, FPS Counter, Draw Distance) added to the Journal
+  # movie from your Interface archive: Data/Interface/quest_journal.swf, loaded ahead of the archived one
+  mkdir -p "$F/Data/Interface"
+  python3 -I scripts/tes5/patch_journal.py "$GAME/Data/Skyrim - Interface.bsa" "$F/Data/Interface/quest_journal.swf"
+fi
 # the target's starting settings (the game's saved settings and the port's options, as on the tested device): a new
 # install starts with them; an installed game keeps its own (--deploy never overwrites docs/, a manual update
 # restores the backed-up docs/)
-# (New Vegas: setup/targets/<target>.settings/; Fallout 3: <target>.fo3.settings/, port.ini only so far)
+# (New Vegas: setup/targets/<target>.settings/; Fallout 3: <target>.fo3.settings/, Skyrim: <target>.tes5.settings/,
+# port.ini only so far; Skyrim's INI files come from Skyrim_default.ini and the port's low preset on the first start)
 if [ -d "$TD/$TARGET.$G_SETTINGS" ]; then
   for s in FalloutPrefs.ini.port port.ini; do
     [ -f "$TD/$TARGET.$G_SETTINGS/$s" ] && cp -f "$TD/$TARGET.$G_SETTINGS/$s" "$F/docs/$G_DOCS/"
@@ -457,10 +536,11 @@ if [ -n "$DEPLOY" ]; then
   RS="rsync -rt --no-perms --no-o --no-g --partial -e"
   # binary and launcher first (small), then the bulk data; --partial so an interrupted copy resumes
   GLIB=; [ -d "$F/glibc" ] && GLIB="$F/glibc/"
-  $RS "$SSH" "$F/$G_BIN" "$F/play.sh" "$F/target.conf" $GLIB "$DEPLOY:$DEPLOY_PATH/$G_DIR/"
+  GLP=; [ -f "$F/glprograms.txt" ] && GLP="$F/glprograms.txt"
+  $RS "$SSH" "$F/$G_BIN" "$F/play.sh" "$F/target.conf" $GLIB $GLP "$DEPLOY:$DEPLOY_PATH/$G_DIR/"
   $RS "$SSH" "$OUT/$G_LAUNCHER" "$DEPLOY:$DEPLOY_PATH/"
   $RS "$SSH" --ignore-existing "$F/docs" "$DEPLOY:$DEPLOY_PATH/$G_DIR/"   # never overwrites saves or settings
-  $RS "$SSH" "$F/Data" "$F/textures.etc2pack" "$F/$G_EXE" "$F/Fallout_default.ini" "$DEPLOY:$DEPLOY_PATH/$G_DIR/"
+  $RS "$SSH" "$F/Data" "$F/textures.etc2pack" "$F/$G_EXE" "$F/$G_INI" "$DEPLOY:$DEPLOY_PATH/$G_DIR/"
   $SSH "$DEPLOY" "chmod +x '$DEPLOY_PATH/$G_DIR/$G_BIN' '$DEPLOY_PATH/$G_DIR/play.sh' '$DEPLOY_PATH/$G_LAUNCHER' 2>/dev/null; true"
   echo
   echo "Done. On the device, refresh the game list (or restart it) and start \"${G_LAUNCHER%.sh}\" from Ports."

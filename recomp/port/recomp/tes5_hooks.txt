@@ -1,0 +1,37 @@
+# Lifted Skyrim (TESV.exe) functions wrapped by hand-written hooks in tes5_hooks.cpp (none yet: feasibility test).
+0069a9f0   # shadow map + shadow-mask passes: their draws dropped unless FNV_SHADOWS=1
+00692290   # full-size R32F depth pass after the main pass: draws dropped with FNV_DEPTHPASS=0 (test)
+00b07e70   # BSCullingProcess::Process(camera, scene, set): culling passes (main camera: occlusion + draw distance)
+00b07c80   # BSCullingProcess::Process(object): per-object occlusion / draw-distance test
+00cafd70   # render-pass sorted list insert: native sorted mirror + binary search (FNV_SORT_FAST=0: original)
+00c95070   # accumulator sub-pass (the R32F depth pass from 0x00c95344): diagnostics FNV_SUBPASS_LOG
+00cb0090   # one render pass: skipped while the R32F depth pass's draws are dropped (FNV_PASS_SKIP=0: run)
+00472580   # NiBound::WhichSide(plane): native (FNV_FAST_CULL=0: lifted; FNV_FAST_CULL_CHECK=1 compares)
+00ace100   # the culler's frustum test + OnVisible: native
+00b07f40   # the culler's non-virtual Process twin: shadow skip + draw distance / occlusion as 0x00b07c80
+00b1f790   # geometry list -> accumulator: skipped inside the shadow function (shadows off)
+00ac42f0   # NiBound::LoadBinary: diagnostics (FNV_BOUND_LOG)
+0086f010   # LoadingMenu constructor: remembers the menu (no memory reclaim while it is open)
+0086f0a0   # LoadingMenu destructor: forgets it
+00846f50   # Console constructor: remembers the console menu (tests: typed teleports, tele_tick)
+006f3ea0   # AI job phase start (sets the phase, wakes the AI linear task threads): timing (FNV_JOB_LOG)
+006f3f00   # AI job phase wait (the main thread blocks on each worker): timing (FNV_JOB_LOG), main-thread help (FNV_JOB_HELP)
+006f3a10   # AI worker job loop (phase 1): native, waits before a synchronization entry for a main-thread job (FNV_JOB_HELP)
+00a5c9c0   # UI render (menus and HUD, Scaleform): the interface starts (OP_UI_BEGIN: world at a lower resolution)
+00a59070   # job event wait (group, n): blocked time per thread and event (FNV_JOB_LOG=2)
+00a58ff0   # job event signal (n, in the caller's group): time since the phase start (FNV_JOB_LOG=2)
+00a5d370   # UI per-frame step 1 (from the AI job 0x006f40e0): timing (FNV_JOB_LOG=3)
+00a5cd90   # UI per-frame step 2: every open menu's movie advance (vtable +0x14): timing (FNV_JOB_LOG=3)
+00aadb00   # NiNode::UpdateSelectedDownwardPass (slot 42): animation throttle discovery (FNV_ANIM_LOG=2)
+00c6c140   # BSFadeNode::UpdateSelectedDownwardPass: animation throttle (FNV_ANIM_LOG=2 discovery)
+004cddd0   # TESObjectCELL per-frame update (animated refs + static node passes): animation throttle scope
+006aec80   # per-actor 3D update when marked (AI job 63): actor update throttle (FNV_ACTOR_THROTTLE)
+004587e0   # animation-event sink for SoundPlay / SoundPlayAt / SoundStop: diagnostics (FNV_SOUNDEV_LOG)
+004e8d90   # actor animation-event sink: sound events forwarded to the SoundPlay handler: diagnostics (FNV_SOUNDEV_LOG)
+00b9cb60   # BSAudioManager::BuildSoundDataFromDescriptor(handle, descriptor, flags): diagnostics (FNV_SOUNDEV_LOG=2)
+00653af0   # sound audibility box test (descriptor, position): diagnostics (FNV_SOUNDEV_LOG=2)
+00653a60   # play a sound descriptor once (descriptor, flags, position, follow node): diagnostics (FNV_SOUNDEV_LOG=2)
+00ba3a70   # XAudio2 game sound: create its source voice from the data source at +0x94 (format +0x14): diagnostics (FNV_SOUNDEV_LOG=2)
+00a60c80   # BSScaleformManager::LoadMovie(menu, view&, name, scale mode, alpha): bigger menus on 4:3 (FNV_UI_SCALEMODE)
+008a9a00   # Journal settings: RequestDisplayOptions handler: fill the port's entries (ID 1000..) from port.ini
+008aa940   # Journal settings: OptionChange handler: the port's entries (ID 1000..) to port.ini

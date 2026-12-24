@@ -46,6 +46,7 @@ extern "C" void fnv_gamepad(int connected, uint32_t buttons, uint32_t left, uint
 extern void (*g_pal_gamepad_rumble)(uint32_t left, uint32_t right);
 extern std::atomic<int> g_pad_probe;   // host pad probe: 0 none (headless, browser), 1 running, 2 done
 extern std::atomic<uint32_t> g_pad_script_buttons;                  // FNV_INPUT_SCRIPT "p<hex>" steps, OR-ed into pad 0   // XInputSetState motor speeds (0-65535); host sets
+extern std::atomic<uint32_t> g_pad_script_left, g_pad_script_right;   // FNV_INPUT_SCRIPT "L/S<x>/<y>/<ms>" steps: sThumbX | sThumbY << 16 while held
 // pal_start.cpp: FNV_START=quick begins a new game outside Doc Mitchell's house with the default character
 void pal_start_quick();
 void pal_start_house();
@@ -68,6 +69,7 @@ struct PalBoot { volatile uint32_t stage, fetches, kb, retries; char file[112]; 
 extern PalBoot g_pal_boot;
 void pal_boot_stage(uint32_t stage);   // raises g_pal_boot.stage to `stage` (never lowers it)
 const PalEntry* pal_sound_entries();
+const PalEntry* pal_xaudio2_entries();   // pal_xaudio2.cpp: X3DAudio (Skyrim; empty elsewhere)
 // music: the last .mp3 this thread opened through CreateFileA (pal_kernel.cpp). The game's music thread opens the
 // track with its own reader right before it builds the DirectShow graph (pal_dshow.cpp), which plays that file.
 const char* pal_media_last_open();

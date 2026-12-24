@@ -18,3 +18,5 @@ void pal_sound_enable(uint32_t frames, uint32_t target);
 // Extra sources the mixer adds after the DirectSound buffers (native music player, pal_dshow.cpp): adds n frames of
 // 48 kHz stereo float into out. Called on the mixer thread.
 void pal_sound_set_music(void (*mix)(float* out, uint32_t n));
+// A second extra source (XAudio2, pal_xaudio2.cpp), added after the music.
+void pal_sound_set_extra(void (*mix)(float* out, uint32_t n));

@@ -43,6 +43,7 @@
 #include <vector>
 
 #include "gfx_d3dbc.h"
+#include "gfx_shsrc.h"
 #include "gfx_texpack.h"
 #include "gfx_stream.h"
 #ifdef FNV_ETCPAK
@@ -383,13 +384,9 @@ struct Gles
     bool occ_count = false;
     int occ_lanes = 0;                   // binding points in use (min of kOccLanes and the driver's limits)
     GLuint occ_buf = 0;
-    // FNV_OCC_GPU=0/1: zero and read the counters through GPU copies (occ_zero, occ_rb) instead of CPU writes/maps of
-    // the busy counter buffer; Skyrim on by default
-#ifdef FNV_GAME_TES5
+    // FNV_OCC_GPU=0 turns it off: zero and read the counters through GPU copies (occ_zero, occ_rb) instead of CPU
+    // writes/maps of the busy counter buffer. On by default in every game since 2026-12-23 (see lock_flags)
     const bool occ_gpu = !(getenv("FNV_OCC_GPU") && !atoi(getenv("FNV_OCC_GPU")));
-#else
-    const bool occ_gpu = getenv("FNV_OCC_GPU") && atoi(getenv("FNV_OCC_GPU"));
-#endif
     GLuint occ_zero = 0, occ_rb[kOccSlots] = {};
     uint32_t occ_next = 0;
     struct Lane { int32_t id = -1; uint32_t slot = 0; float scale = 0; };
@@ -1274,6 +1271,7 @@ struct Gles
     void destroy(uint32_t id)
     {
         mattr::Scope mattr_scope(mattr::DESTROY);
+        lum_targets.erase(id); lum_ps.erase(id);       // FNV_LUM_EVERY: an id may come back as something else
         auto t = tex.find(id);
         if (t != tex.end())
         {
@@ -1321,12 +1319,9 @@ struct Gles
     }
 
     // ---- buffers ------------------------------------------------------------------------------------------------
-    // FNV_GLES_LOCKFLAGS=0/1: uploads follow the D3D lock flags (see upload_buffer); Skyrim on by default
-#ifdef FNV_GAME_TES5
+    // FNV_GLES_LOCKFLAGS=0 turns it off: uploads follow the D3D lock flags (see upload_buffer). On by default in every game
+    // since 2026-12-23 (H700 GLES: Skyrim outdoors 20.6 vs 16.5 fps with the query fix, New Vegas porch +7.5%)
     const bool lock_flags = !(getenv("FNV_GLES_LOCKFLAGS") && !atoi(getenv("FNV_GLES_LOCKFLAGS")));
-#else
-    const bool lock_flags = getenv("FNV_GLES_LOCKFLAGS") && atoi(getenv("FNV_GLES_LOCKFLAGS"));
-#endif
     uint64_t st_up_discard = 0, st_up_unsync = 0;
     void create_buffer(const uint32_t* w, uint32_t bytes)
     {
@@ -1417,23 +1412,17 @@ struct Gles
     }
 
     // ---- shaders ------------------------------------------------------------------------------------------------
-    void create_shader(const uint32_t* w, uint32_t bytes)
+    // A shader from the game's D3D bytecode: w1 = stage | flags (water 0x100, trivial 0x200, flat 0x400), sha = the
+    // bytecode hash (with the "t"/"f" suffixes of those flags), code / nwords = the bytecode
+    std::shared_ptr<Shader> make_shader(uint32_t id, uint32_t w1, const std::string& sha, const uint32_t* code, uint32_t nwords)
     {
-        uint32_t id = w[0], stage = w[1] & 0xff, n = w[7];
-        const bool water = (w[1] & 0x100) != 0;          // a water surface pixel shader (pal_d3d9_shader_package)
-        const bool trivial = (w[1] & 0x200) != 0;        // FNV_PS_TRIV: draw this pixel shader's family trivially
-        const bool flat = (w[1] & 0x400) != 0;           // shader quality Low: the s1 normal map becomes the flat normal
-        char sha[48];
-        snprintf(sha, sizeof sha, "%08x%08x%08x%08x%08x", w[2], w[3], w[4], w[5], w[6]);
-        destroy(id);
-        if (trivial) strcat(sha, "t");
-        if (flat) strcat(sha, "f");
-        auto found = by_sha.find(sha);
-        if (found != by_sha.end()) { shaders[id] = found->second; return; }
+        const uint32_t stage = w1 & 0xff;
+        const bool water = (w1 & 0x100) != 0;          // a water surface pixel shader (pal_d3d9_shader_package)
+        const bool trivial = (w1 & 0x200) != 0;        // FNV_PS_TRIV: draw this pixel shader's family trivially
+        const bool flat = (w1 & 0x400) != 0;           // shader quality Low: the s1 normal map becomes the flat normal
         auto s = std::make_shared<Shader>();
         s->id = id; s->stage = stage; s->sha = sha;
-        if (n + 32 > bytes) n = bytes > 32 ? bytes - 32 : 0;
-        s->ok = d3dbc_translate(w + 8, n / 4, s->info);
+        s->ok = d3dbc_translate(code, nwords, s->info);
         // FNV_WATER_OPAQUE (default on): the water surface hides what is under it (with refractions off, the low
         // preset's, the see-through water showed distant LOD and streaks beneath it). =0: the game's transparency.
         static const bool opaque = !getenv("FNV_WATER_OPAQUE") || atoi(getenv("FNV_WATER_OPAQUE"));
@@ -1446,9 +1435,132 @@ struct Gles
                 s->info.glsl.replace(k, 20, "vec4(0.5, 0.5, 1.0, 1.0)");
         if (s->ok && trivial)
             s->info.glsl = "#version 300 es\nprecision mediump float;\nlayout(location = 0) out vec4 frag_0;\nvoid main() { frag_0 = vec4(0.5); }\n";
-        if (!s->ok) glog("[gfx] shader %s (%s) not translated: %s\n", sha, stage ? "ps" : "vs", s->info.error.c_str());
+        if (!s->ok) glog("[gfx] shader %s (%s) not translated: %s\n", sha.c_str(), stage ? "ps" : "vs", s->info.error.c_str());
+        return s;
+    }
+    static std::string shader_key(uint32_t w1, const uint32_t* h)
+    {
+        char sha[48];
+        snprintf(sha, sizeof sha, "%08x%08x%08x%08x%08x", h[0], h[1], h[2], h[3], h[4]);
+        std::string k = sha;
+        if (w1 & 0x200) k += "t";
+        if (w1 & 0x400) k += "f";
+        return k;
+    }
+    void create_shader(const uint32_t* w, uint32_t bytes)
+    {
+        uint32_t id = w[0], n = w[7];
+        const std::string sha = shader_key(w[1], w + 2);
+        destroy(id);
+        auto found = by_sha.find(sha);
+        if (found != by_sha.end()) { shaders[id] = found->second; return; }
+        if (n + 32 > bytes) n = bytes > 32 ? bytes - 32 : 0;
+        auto s = make_shader(id, w[1], sha, w + 8, n / 4);
+        shader_dump(w, n);
         by_sha[sha] = s;
+        {   // FNV_SHADER_COUNT_LOG=1: how many distinct shaders the game has created, every 100 (warm-up coverage)
+            static const bool cl = getenv("FNV_SHADER_COUNT_LOG") && atoi(getenv("FNV_SHADER_COUNT_LOG"));
+            if (cl && by_sha.size() % 100 == 0) glog("[gfx] shaders created: %zu (frame %u)\n", by_sha.size(), frames);
+        }
         shaders[id] = s;
+    }
+
+    // ---- shader pack (FNV_SHADER_DUMP / FNV_SHADER_PACK) -----------------------------------------------------------
+    // Skyrim creates its shaders as areas first need them, so a program list alone cannot be warmed ahead: the
+    // bytecode is not known yet. FNV_SHADER_DUMP=<file> appends every shader the game creates to a pack (a teleport
+    // tour on the PC; records already in the file are skipped). The pack holds the game's own shader bytecode: it is
+    // built from the user's game files for their device, like the texture pack, never shipped in the repository.
+    // FNV_SHADER_PACK=<file> (default shaders.pack in the game folder, if there is one) lets the program warm-up build
+    // listed programs from the pack's bytecode before the game creates those shaders.
+    // File: "FNVSHPK1", then records {u32 w1, u32 sha[5], u32 nbytes, bytecode}.
+    std::unordered_set<std::string> dump_seen;
+    FILE* dump_f = nullptr;
+    bool dump_init = false;
+    void shader_dump(const uint32_t* w, uint32_t n)
+    {
+        static const char* path = getenv("FNV_SHADER_DUMP");
+        if (!path || !*path) return;
+        if (!dump_init)
+        {
+            dump_init = true;
+            if (FILE* f = fopen(path, "rb"))
+            {
+                char magic[8];
+                if (fread(magic, 1, 8, f) == 8 && !memcmp(magic, "FNVSHPK1", 8))
+                {
+                    uint32_t hdr[7];
+                    while (fread(hdr, 4, 7, f) == 7)
+                    {
+                        dump_seen.insert(shader_key(hdr[0], hdr + 1));
+                        if (fseek(f, (long)hdr[6], SEEK_CUR)) break;
+                    }
+                }
+                fclose(f);
+            }
+            dump_f = fopen(path, "ab");
+            if (dump_f && ftell(dump_f) == 0) fwrite("FNVSHPK1", 1, 8, dump_f);
+            glog("[gfx] shader dump: %s, %zu already there\n", path, dump_seen.size());
+        }
+        if (!dump_f || !dump_seen.insert(shader_key(w[1], w + 2)).second) return;
+        uint32_t hdr[7] = {w[1], w[2], w[3], w[4], w[5], w[6], n & ~3u};
+        fwrite(hdr, 4, 7, dump_f);
+        fwrite(w + 8, 1, n & ~3u, dump_f);
+        fflush(dump_f);
+    }
+    struct PackRec { long off; uint32_t w1, nbytes; };
+    std::unordered_map<std::string, PackRec> pack_index;
+    std::string pack_path;
+    std::unordered_map<std::string, std::shared_ptr<Shader>> pack_made;   // made from the pack for the warm-up only
+    uint64_t pack_used = 0, src_used = 0;
+    void load_pack()
+    {
+        const char* e = getenv("FNV_SHADER_PACK");
+        if (e) pack_path = e;
+        else { struct stat st; if (stat("shaders.pack", &st) == 0) pack_path = "shaders.pack"; }
+        if (pack_path.empty()) return;
+        FILE* f = fopen(pack_path.c_str(), "rb");
+        if (!f) return;
+        char magic[8];
+        if (fread(magic, 1, 8, f) == 8 && !memcmp(magic, "FNVSHPK1", 8))
+        {
+            uint32_t hdr[7];
+            while (fread(hdr, 4, 7, f) == 7)
+            {
+                pack_index[shader_key(hdr[0], hdr + 1)] = PackRec{ftell(f), hdr[0], hdr[6]};
+                if (fseek(f, (long)hdr[6], SEEK_CUR)) break;
+            }
+        }
+        fclose(f);
+        glog("[gfx] shader pack %s: %zu shaders\n", pack_path.c_str(), pack_index.size());
+    }
+    // the game's shader, else one made from the pack (kept until the warm-up ends), else null
+    Shader* warm_shader(const std::string& sha)
+    {
+        auto g = by_sha.find(sha);
+        if (g != by_sha.end()) return g->second.get();
+        auto m = pack_made.find(sha);
+        if (m != pack_made.end()) return m->second.get();
+        auto r = pack_index.find(sha);
+        if (r == pack_index.end())
+        {   // the game's shader files (gfx_shsrc.h: Skyrim's Shaders.bsa and executable), once their scan is done
+            uint32_t stage = 0;
+            const std::vector<uint32_t>* c = shsrc_find(sha, &stage);
+            if (!c) return nullptr;
+            ++src_used;
+            auto s = make_shader(0, stage, sha, c->data(), (uint32_t)c->size());
+            pack_made[sha] = s;
+            return s.get();
+        }
+        std::vector<uint32_t> code(r->second.nbytes / 4);
+        FILE* f = fopen(pack_path.c_str(), "rb");
+        if (!f) return nullptr;
+        const bool got = !fseek(f, r->second.off, SEEK_SET) && fread(code.data(), 4, code.size(), f) == code.size();
+        fclose(f);
+        if (!got) return nullptr;
+        ++pack_used;
+        auto s = make_shader(0, r->second.w1, sha, code.data(), (uint32_t)code.size());
+        pack_made[sha] = s;
+        return s.get();
     }
 
     // ---- occlusion culling depth map (pal_occlusion.h) -------------------------------------------------------------
@@ -1499,11 +1611,11 @@ struct Gles
         glSamplerParameteri(occ_smp, GL_TEXTURE_COMPARE_MODE, GL_NONE);
         return true;
     }
-    void occ_capture()
+    void occ_capture(bool main_known = false)
     {
         if (occ_done == frames || !ds) return;
         auto n = ds_draws.find(ds);
-        if (n == ds_draws.end() || n->second < 100) return;   // not the main view
+        if (n == ds_draws.end() || (!main_known && n->second < 100)) return;   // not the main view
         auto d = tex.find(ds);
         if (d == tex.end() || !d->second->gl || !d->second->f.depth) return;
         const Tex& dt = *d->second;
@@ -1568,6 +1680,18 @@ struct Gles
     {
         auto dt = tex.find(w[0]), st = tex.find(w[1]);
         if (dt == tex.end() || st == tex.end() || !dt->second->gl || !st->second->gl || !st->second->f.depth || dc_failed) return;
+        // Skyrim: the copy's source is the main view's depth with every opaque draw in it and no effect yet (the
+        // transparent effects, some of them depth-writing like a hearth's smoke and glow, follow): the occlusion map is
+        // taken here, so those effects do not hide what is behind them (user, clone, 2026-12-24). FNV_OCC_MARK=0: at present.
+        static const bool mark = !getenv("FNV_OCC_MARK") || atoi(getenv("FNV_OCC_MARK"));
+        if (mark && g_pal_occlusion && occ_done != frames)
+        {
+            const uint32_t ds0 = ds, before = occ_done;
+            ds = w[1];
+            occ_capture(true);
+            ds = ds0;
+            if (occ_done != before) ++st_occ_mark;
+        }
         if (!dc_prog)
         {
             static const char* vsrc = "#version 300 es\nvoid main() { gl_Position = vec4(float(gl_VertexID == 1) * 4.0 - 1.0, "
@@ -1754,27 +1878,56 @@ struct Gles
     uint64_t gwarm_queued = 0, gwarm_cached = 0, gwarm_dropped = 0, gwarm_total = 0, gwarm_frames = 0;
     bool gwarm_logged = false;
     const bool gprewarm = !getenv("FNV_SHADER_PREWARM") || atoi(getenv("FNV_SHADER_PREWARM"));
+    // FNV_GL_PROGLIST names more list files (comma-separated) to warm from; default: glprograms.txt in the game folder
+    // if there is one (a list shipped with the install, e.g. from a teleport tour of every cell; the records are the
+    // game's shader hashes, so one list serves every device and driver). Shipped records are not copied to the local list.
     void load_program_list()
     {
         glist_loaded = true;
         cache_setup();
         if (!cache_on) return;
-        FILE* f = fopen((cache_dir + "/programs.txt").c_str(), "r");
-        if (!f) { glog("[gfx] program list: none\n"); return; }
-        char buf[256];
-        while (fgets(buf, sizeof buf, f))
+        auto read = [this](const std::string& path) {
+            FILE* f = fopen(path.c_str(), "r");
+            if (!f) return -1;
+            char buf[256]; int n = 0;
+            while (fgets(buf, sizeof buf, f))
+            {
+                char v[64], p_[64];
+                unsigned fl = 0;
+                if (sscanf(buf, "G1 %63s %63s %u", v, p_, &fl) != 3) continue;
+                std::string line(buf);
+                while (!line.empty() && (line.back() == '\n' || line.back() == '\r')) line.pop_back();
+                if (!grec_seen.insert(line).second) continue;
+                ++n;
+                if (gprewarm) gwarm.push_back(WarmRec{v, p_, fl});
+            }
+            fclose(f);
+            return n;
+        };
+        load_pack();
+        int local = read(cache_dir + "/programs.txt"), extra = 0;
+        const char* e = getenv("FNV_GL_PROGLIST");
+        if (!e) { struct stat st; if (stat("glprograms.txt", &st) == 0) e = "glprograms.txt"; }
+        if (e && *e)
         {
-            char v[64], p_[64];
-            unsigned fl = 0;
-            if (sscanf(buf, "G1 %63s %63s %u", v, p_, &fl) != 3) continue;
-            std::string line(buf);
-            while (!line.empty() && (line.back() == '\n' || line.back() == '\r')) line.pop_back();
-            if (!grec_seen.insert(line).second) continue;
-            if (gprewarm) gwarm.push_back(WarmRec{v, p_, fl});
+            std::string a = e; size_t i = 0;
+            while (i < a.size())
+            {
+                size_t c = a.find(',', i);
+                int n = read(a.substr(i, c == std::string::npos ? std::string::npos : c - i));
+                if (n > 0) extra += n;
+                i = c == std::string::npos ? a.size() : c + 1;
+            }
         }
-        fclose(f);
         gwarm_total = gwarm.size();
-        glog("[gfx] program list: %zu records to check\n", gwarm.size());
+        {   // the listed shaders the pack does not hold: looked for in the game's shader files on a thread
+            std::unordered_set<std::string> need;
+            for (const WarmRec& w : gwarm)
+                for (const std::string* k : {&w.vs, &w.ps})
+                    if (!by_sha.count(*k) && !pack_index.count(*k)) need.insert(*k);
+            shsrc_start(need);
+        }
+        glog("[gfx] program list: %zu records to check (%d local, %d shipped)\n", gwarm.size(), local < 0 ? 0 : local, extra);
     }
     void record_program(const Shader* v, const Shader* p_, uint32_t flags)
     {
@@ -1799,9 +1952,11 @@ struct Gles
                 if (idle)
                 {
                     gwarm_logged = true;
-                    glog("[gfx] program warm-up done at frame %llu: %llu linked, %llu already cached, %llu dropped\n",
+                    glog("[gfx] program warm-up done at frame %llu: %llu linked, %llu already cached, %llu dropped, %llu shaders from the pack, %llu from the game files\n",
                          (unsigned long long)gwarm_frames, (unsigned long long)gwarm_queued, (unsigned long long)gwarm_cached,
-                         (unsigned long long)gwarm_dropped);
+                         (unsigned long long)gwarm_dropped, (unsigned long long)pack_used, (unsigned long long)src_used);
+                    pack_made.clear();
+                    shsrc_release();
                 }
             }
             return;
@@ -1816,14 +1971,14 @@ struct Gles
             WarmRec& w = gwarm[gwarm_cur];
             ++looked;
             if (w.retry > gwarm_frames) { ++gwarm_cur; continue; }
-            auto v = by_sha.find(w.vs), p_ = by_sha.find(w.ps);
-            if (v == by_sha.end() || p_ == by_sha.end() || !v->second->ok || !p_->second->ok)
+            Shader* vsh = warm_shader(w.vs); Shader* psh = warm_shader(w.ps);
+            if (!vsh || !psh || !vsh->ok || !psh->ok)
             {
                 if (gwarm_frames > 36000) { ++gwarm_dropped; w = std::move(gwarm.back()); gwarm.pop_back(); continue; }
                 w.retry = gwarm_frames + 60; ++gwarm_cur; continue;
             }
             std::string vsrc, fsrc;
-            program_sources(v->second.get(), p_->second.get(), w.flags & 1, (w.flags >> 1) & 1, (int)(w.flags >> 2), vsrc, fsrc);
+            program_sources(vsh, psh, w.flags & 1, (w.flags >> 1) & 1, (int)(w.flags >> 2), vsrc, fsrc);
             struct stat st;
             if (stat(cache_path(vsrc, fsrc).c_str(), &st) == 0) ++gwarm_cached;
             else
@@ -2607,6 +2762,29 @@ struct Gles
         return a;
     }
 
+    // ---- eye-adaptation chain throttle (FNV_LUM_EVERY=<n>, Skyrim) -------------------------------------------------
+    // Skyrim averages the scene's brightness with a chain of tiny passes after the bloom downsample (at 320x240:
+    // 80x60 -> 20x15 -> 5x4 -> 2x1 -> 1x1; pixel shaders 88a75404 then eab1cb0f x3 by the game's bytecode hashes). The
+    // 1x1 result is read by the bright pass and the composite and never blended with an older value, so between
+    // updates the last one stands. Each target switch submits a render pass on Mali (~0.12-0.2 ms of the H700's
+    // renderer thread per switch, FNV_CLEAR_LOG). With n > 1 the chain's draws and its targets' clears run on every
+    // nth frame only (brightness adapts up to n-1 frames later); the targets are learned from the draws that use those
+    // shaders. Other games' shaders do not match: no effect there.
+    const uint32_t lum_every = getenv("FNV_LUM_EVERY") ? (uint32_t)atoi(getenv("FNV_LUM_EVERY")) : 1;
+    std::unordered_map<uint32_t, bool> lum_ps;        // pixel shader id -> one of the chain's shaders
+    std::unordered_set<uint32_t> lum_targets;         // render targets those shaders draw into
+    uint64_t lum_skipped = 0;
+    bool lum_shader(uint32_t id)
+    {
+        auto f = lum_ps.find(id);
+        if (f != lum_ps.end()) return f->second;
+        auto sh = shaders.find(id);
+        const bool m = sh != shaders.end() && (sh->second->sha.compare(0, 8, "88a75404") == 0 || sh->second->sha.compare(0, 8, "eab1cb0f") == 0);
+        lum_ps[id] = m;
+        return m;
+    }
+    bool lum_off_frame() const { return lum_every > 1 && frames % lum_every != 0; }
+
     void draw(uint32_t op, const uint32_t* w, uint32_t bytes)
     {
         mattr::Scope mattr_scope(mattr::DRAW);
@@ -2616,6 +2794,11 @@ struct Gles
             glog("[gfx] occlusion draw attempt: frame %u vs %u ps %u fvf %x decl %u op %u target %u\n", frames, vs, ps, fvf, decl, op, rt[0].id);
         }
         if (!vs || !ps) { ++skipped_ff; return; }
+        if (lum_every > 1 && lum_shader(ps))
+        {
+            if (lum_off_frame()) { ++lum_skipped; return; }
+            lum_targets.insert(rt[0].id);
+        }
         {   // FNV_SKIP_PS=<sha prefix>,... (diagnostics): draws whose pixel shader's hash starts so (the trace's "ps N/<sha>") skipped
             static const std::vector<std::string> skip_ps = [] { std::vector<std::string> v; const char* e = getenv("FNV_SKIP_PS");
                 std::string a = e ? e : ""; size_t i = 0;
@@ -2926,10 +3109,38 @@ struct Gles
     }
 
     // ---- clears, copies -------------------------------------------------------------------------------------------
+    // FNV_CLEAR_LOG=1: CPU time of each clear, split into binding its target (a render-pass switch: the driver may flush
+    // the previous pass or wait for the GPU to finish with this one) and glClear itself, per target size and flags, every
+    // 300 frames (the inn's opstat put "clear" at 17 ms a frame on the H700 for ~15 whole-target clears)
+    struct ClearStat { double bind = 0, clr = 0; uint32_t n = 0; };
+    std::map<uint64_t, ClearStat> clear_stats;
+    uint32_t clear_last = 0;
+    void clear_report()
+    {
+        static const bool on = getenv("FNV_CLEAR_LOG") && atoi(getenv("FNV_CLEAR_LOG"));
+        if (!on || frames - clear_last < 300) return;
+        const uint32_t nf = frames - clear_last; clear_last = frames;
+        std::vector<std::pair<uint64_t, ClearStat>> v(clear_stats.begin(), clear_stats.end());
+        std::sort(v.begin(), v.end(), [](auto& a, auto& b) { return a.second.bind + a.second.clr > b.second.bind + b.second.clr; });
+        std::string m = "[gfx] clears per frame (target WxH flags: count, bind ms + clear ms):";
+        for (size_t i = 0; i < v.size() && i < 12; ++i)
+        {
+            char b[96];
+            snprintf(b, sizeof b, " %ux%u f%x: %.1f, %.2f + %.2f;", (uint32_t)(v[i].first >> 40), (uint32_t)(v[i].first >> 16) & 0xffffff,
+                     (uint32_t)v[i].first & 0xffff, (double)v[i].second.n / nf, v[i].second.bind / nf, v[i].second.clr / nf);
+            m += b;
+        }
+        m += "\n"; glog("%s", m.c_str());
+        clear_stats.clear();
+    }
     void clear(const uint32_t* w)
     {
+        static const bool clog = getenv("FNV_CLEAR_LOG") && atoi(getenv("FNV_CLEAR_LOG"));
+        if (lum_off_frame() && lum_targets.count(rt[0].id)) return;   // FNV_LUM_EVERY: the chain's targets between updates
+        const double c0 = clog ? gfx_now_ms() : 0.0;
         uint32_t tw, th;
         if (!bind_targets(&tw, &th)) return;
+        const double c1 = clog ? gfx_now_ms() : 0.0;
         uint32_t flags = w[0], color = w[1];
         GLbitfield mask = 0;
         if (flags & 1)
@@ -2963,11 +3174,26 @@ struct Gles
             if (scissor[3] < y1) y1 = scissor[3];
             cw = x1 > x ? x1 - x : 0; ch = y1 > y ? y1 - y : 0;
         }
-        set_enable(GL_SCISSOR_TEST, 1, gs.scissor);
         int32_t r[4] = {x, y, cw, ch};
         if (cur_sx != 1.f || cur_sy != 1.f) scale_rect(r, true);
-        if (memcmp(r, gs.sc, sizeof r)) { glScissor(x, y, cw, ch); memcpy(gs.sc, r, sizeof r); }
+        // a clear of the whole target with the scissor test off: a tiler's fast clear at the start of a pass (its tiles
+        // start from the clear value), where a scissored one may be taken as partial (the old contents loaded first).
+        // FNV_CLEAR_FULL=0: always scissored, as before.
+        static const bool full_ok = !(getenv("FNV_CLEAR_FULL") && !atoi(getenv("FNV_CLEAR_FULL")));
+        const bool full = full_ok && r[0] <= 0 && r[1] <= 0 && r[0] + r[2] >= (int32_t)tw && r[1] + r[3] >= (int32_t)th;
+        if (full) set_enable(GL_SCISSOR_TEST, 0, gs.scissor);
+        else
+        {
+            set_enable(GL_SCISSOR_TEST, 1, gs.scissor);
+            if (memcmp(r, gs.sc, sizeof r)) { glScissor(r[0], r[1], r[2], r[3]); memcpy(gs.sc, r, sizeof r); }   // the scaled rectangle
+        }
         glClear(mask);
+        if (clog)
+        {
+            ClearStat& st = clear_stats[((uint64_t)tw << 40) | ((uint64_t)th << 16) | (flags & 0xffff)];
+            const double c2 = gfx_now_ms();
+            st.bind += c1 - c0; st.clr += c2 - c1; ++st.n;
+        }
     }
 
     void attach(GLenum fb_target, Tex* t, uint32_t face, uint32_t level)
@@ -3299,6 +3525,20 @@ struct Gles
                 glog("[gfx]   ... %llu vertices/indices\n", (unsigned long long)dbg_prims[kv.first]);
         frame_fence();
         ++frames;
+        clear_report();                                  // FNV_CLEAR_LOG
+        if (lum_every > 1 && frames % 1800 == 0)
+        {
+            std::string ts;
+            for (uint32_t id : lum_targets)
+            {
+                auto t = tex.find(id);
+                char b[40]; snprintf(b, sizeof b, " %u(%ux%u)", id, t != tex.end() ? t->second->w : 0, t != tex.end() ? t->second->h : 0);
+                ts += b;
+            }
+            glog("[gfx] eye-adaptation chain: every %u frames, %.1f draws skipped per frame, targets%s\n", lum_every,
+                 (double)lum_skipped / 1800.0, ts.c_str());
+            lum_skipped = 0;
+        }
         stream_frame();
         snap();
         if (frames % 300 == 1)
@@ -3408,6 +3648,7 @@ struct Gles
     std::string ov_text, ov_drawn;
     GLuint ov_tex = 0;
     int ov_w = 0, ov_h = 0;
+    bool ov_left = false;
     static const uint8_t* glyph(char c)
     {
         static const uint8_t digits[10][7] = {
@@ -3429,22 +3670,30 @@ struct Gles
         if (ov_text != ov_drawn)
         {
             ov_drawn = ov_text;
-            bool hot = ov_text[0] == '\x01';                               // thermal throttling: red text
-            const char* txt = ov_text.c_str() + hot;
-            int n = (int)ov_text.size() - hot;
-            uint32_t ink = hot ? 0xff3030ffu : 0xffffffffu;                       // RGBA bytes
-            ov_w = (n * 6 + 3) * scale; ov_h = 11 * scale;
+            // leading flags: \x01 thermal throttling (red text), \x03 a lowered clock ceiling (amber), \x02 top-left corner (else top centre); '\n' lines
+            size_t k = 0;
+            bool hot = false, capped = false;
+            ov_left = false;
+            for (; k < ov_text.size() && (ov_text[k] == '\x01' || ov_text[k] == '\x02' || ov_text[k] == '\x03'); ++k)
+                (ov_text[k] == '\x01' ? hot : ov_text[k] == '\x03' ? capped : ov_left) = true;
+            std::vector<std::string> lines(1);
+            for (; k < ov_text.size(); ++k) if (ov_text[k] == '\n') lines.emplace_back(); else lines.back() += ov_text[k];
+            size_t n = 0;
+            for (auto& l : lines) n = std::max(n, l.size());
+            uint32_t ink = hot ? 0xff3030ffu : capped ? 0xff00b0ffu : 0xffffffffu;                       // RGBA bytes
+            ov_w = ((int)n * 6 + 3) * scale; ov_h = ((int)lines.size() * 9 + 2) * scale;
             std::vector<uint32_t> px((size_t)ov_w * ov_h, 0xff000000u);      // opaque black box, white (or red) text
-            for (int i = 0; i < n; ++i)
-            {
-                const uint8_t* g = glyph(txt[i]);
-                for (int y = 0; y < 7; ++y)
-                    for (int x = 0; x < 5; ++x)
-                        if (g[y] >> (4 - x) & 1)
-                            for (int sy = 0; sy < scale; ++sy)
-                                for (int sx = 0; sx < scale; ++sx)
-                                    px[(size_t)((2 + y) * scale + sy) * ov_w + (2 + i * 6 + x) * scale + sx] = ink;
-            }
+            for (size_t ln = 0; ln < lines.size(); ++ln)
+                for (size_t i = 0; i < lines[ln].size(); ++i)
+                {
+                    const uint8_t* g = glyph(lines[ln][i]);
+                    for (int y = 0; y < 7; ++y)
+                        for (int x = 0; x < 5; ++x)
+                            if (g[y] >> (4 - x) & 1)
+                                for (int sy = 0; sy < scale; ++sy)
+                                    for (int sx = 0; sx < scale; ++sx)
+                                        px[(size_t)((2 + (int)ln * 9 + y) * scale + sy) * ov_w + (2 + (int)i * 6 + x) * scale + sx] = ink;
+                }
             if (!ov_tex) glGenTextures(1, &ov_tex);
             active_unit(0);
             glBindTexture(GL_TEXTURE_2D, ov_tex);
@@ -3455,31 +3704,83 @@ struct Gles
             unit_tex[0] = 0;                                               // unit 0's binding changed behind the cache
         }
         glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, ov_tex, 0);
-        int x0 = (win_w - ov_w) / 2, top = win_h;                          // GL window origin: bottom left
+        int x0 = ov_left ? 0 : (win_w - ov_w) / 2, top = win_h;            // GL window origin: bottom left
         glBlitFramebuffer(0, 0, ov_w, ov_h, x0, top, x0 + ov_w, top - ov_h, GL_COLOR_BUFFER_BIT, GL_NEAREST);
     }
 
     // FNV_GFX_SNAP=N: every N frames write the back buffer to /tmp/fnv_bb_<frame>.ppm (debugging, independent of
     // the compositor)
+    // FNV_RT_DUMP=<frame>:<id>[,<id>...] (debugging): at the end of that frame, write those render targets (the trace's
+    // texture ids) to <snap dir>/rt<id>_<frame>.ppm; float targets are scaled by their maximum (logged with the minimum)
+    void rt_dump()
+    {
+        static const char* e = getenv("FNV_RT_DUMP");
+        if (!e) return;
+        static const uint32_t at = (uint32_t)atoi(e);
+        if (frames != at) return;
+        static const char* dir = getenv("FNV_GFX_SNAP_DIR") ? getenv("FNV_GFX_SNAP_DIR") : "/tmp";
+        GLuint fbo = 0;
+        glGenFramebuffers(1, &fbo);
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo);
+        for (const char* p = strchr(e, ':'); p && *p; p = strchr(p, ','))
+        {
+            uint32_t id = (uint32_t)atoi(++p);
+            auto it = tex.find(id);
+            if (it == tex.end() || !it->second->gl || it->second->target != GL_TEXTURE_2D) { glog("[gfx] rt dump: %u not a 2D texture\n", id); continue; }
+            Tex& t = *it->second;
+            glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, t.gl, 0);
+            if (glCheckFramebufferStatus(GL_READ_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) { glog("[gfx] rt dump: %u not readable\n", id); continue; }
+            const int w = (int)t.gw, h = (int)t.gh;
+            std::vector<float> px((size_t)w * h * 4);
+            const bool fl = t.f.type == GL_FLOAT || t.f.type == GL_HALF_FLOAT;
+            if (fl) glReadPixels(0, 0, w, h, GL_RGBA, GL_FLOAT, px.data());
+            else
+            {
+                std::vector<uint8_t> b((size_t)w * h * 4);
+                glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, b.data());
+                for (size_t i = 0; i < b.size(); ++i) px[i] = b[i] / 255.f;
+            }
+            float lo = 1e30f, hi = -1e30f;
+            for (size_t i = 0; i < px.size(); ++i) if ((i & 3) < 3) { lo = std::min(lo, px[i]); hi = std::max(hi, px[i]); }
+            const float sc = fl && hi > 1.f ? 1.f / hi : 1.f;
+            char name[512];
+            snprintf(name, sizeof name, "%s/rt%u_%05u.ppm", dir, id, frames);
+            if (FILE* f = fopen(name, "wb"))
+            {
+                fprintf(f, "P6\n%d %d\n255\n", w, h);
+                for (int y = h - 1; y >= 0; --y)
+                    for (int x = 0; x < w; ++x)
+                        for (int c = 0; c < 3; ++c)
+                        {
+                            float v = px[((size_t)y * w + x) * 4 + (t.f.fmt == GL_RED ? 0 : c)] * sc;
+                            fputc((int)(std::min(1.f, std::max(0.f, v)) * 255.f + .5f), f);
+                        }
+                fclose(f);
+            }
+            glog("[gfx] rt dump: %u (%ux%u fmt %u) -> %s, values %g..%g\n", id, w, h, t.fmt, name, lo, hi);
+        }
+        glDeleteFramebuffers(1, &fbo);
+        cur_fbo = ~0u;
+    }
     void snap()
     {
+        rt_dump();
+        // the window as presented (world, interface and the fps overlay), read before the swap
         static int every = getenv("FNV_GFX_SNAP") ? atoi(getenv("FNV_GFX_SNAP")) : 0;
         if (every <= 0 || frames % (uint32_t)every) return;
-        auto it = tex.find(1);
-        if (it == tex.end() || !it->second->gl) return;
-        Tex* bb = it->second.get();
-        std::vector<uint8_t> px((size_t)bb->gw * bb->gh * 4);
-        glBindFramebuffer(GL_READ_FRAMEBUFFER, read_fbo);
-        glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, bb->gl, 0);
-        glReadPixels(0, 0, bb->gw, bb->gh, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
-        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        if (win_w <= 0 || win_h <= 0) { static bool said; if (!said) { said = true; glog("[gfx] snap: no window size\n"); } return; }
+        std::vector<uint8_t> px((size_t)win_w * win_h * 4);
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
+        glReadPixels(0, 0, win_w, win_h, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
         cur_fbo = ~0u;
-        char name[64];
-        snprintf(name, sizeof name, "/tmp/fnv_bb_%05u.ppm", frames);
+        static const char* dir = getenv("FNV_GFX_SNAP_DIR") ? getenv("FNV_GFX_SNAP_DIR") : "/tmp";
+        char name[512];
+        snprintf(name, sizeof name, "%s/fnv_bb_%05u.ppm", dir, frames);
         if (FILE* f = fopen(name, "wb"))
         {
-            fprintf(f, "P6\n%u %u\n255\n", bb->gw, bb->gh);
-            for (size_t i = 0; i < (size_t)bb->gw * bb->gh; ++i) fwrite(&px[i * 4], 1, 3, f);   // rows top-down already
+            fprintf(f, "P6\n%d %d\n255\n", win_w, win_h);
+            for (int y = win_h - 1; y >= 0; --y)                            // GL rows are bottom-up
+                for (int x = 0; x < win_w; ++x) fwrite(&px[((size_t)y * win_w + x) * 4], 1, 3, f);
             fclose(f);
         }
     }
@@ -3500,7 +3801,9 @@ struct Gles
         {
         case OP_SET_TARGET: glog("[trace] target %u = %s face %u level %u\n", w[0], desc(w[1]).c_str(), w[2], w[3]); break;
         case OP_SET_DEPTH: glog("[trace] depth = %s\n", desc(w[0]).c_str()); break;
-        case OP_CLEAR: glog("[trace] clear flags %#x color %08x (target %s)\n", w[0], w[1], desc(rt[0].id).c_str()); break;
+        case OP_CLEAR: glog("[trace] clear flags %#x color %08x (target %s) viewport %d,%d %dx%d scissor %s %d,%d-%d,%d\n", w[0], w[1],
+                            desc(rt[0].id).c_str(), viewport[0], viewport[1], viewport[2], viewport[3], rs[RS_SCISSORTESTENABLE] ? "on" : "off",
+                            scissor[0], scissor[1], scissor[2], scissor[3]); break;
         case OP_DEPTH_COPY: glog("[trace] depth copy %s -> %s\n", desc(w[1]).c_str(), desc(w[0]).c_str()); break;
         case OP_STRETCH: glog("[trace] stretch %s [%d,%d,%d,%d] -> %s [%d,%d,%d,%d] filter %u\n", desc(w[0]).c_str(), (int)w[3], (int)w[4], (int)w[5], (int)w[6],
                               desc(w[7]).c_str(), (int)w[10], (int)w[11], (int)w[12], (int)w[13], w[14]); break;
@@ -3761,6 +4064,12 @@ struct Gles
                     uint32_t before = occ_done;
                     occ_capture();
                     if (occ_done != before) ++st_occ_mark;
+                    else if (occ_log && frames % 300 == 0)
+                    {
+                        std::string o;
+                        for (auto& kv : ds_draws) o += " " + std::to_string(kv.first) + ":" + std::to_string(kv.second);
+                        glog("[gfx] occlusion mark frame %u not taken: depth %u; depth surfaces (id:draws)%s\n", frames, ds, o.c_str());
+                    }
                 }
             }
             break;

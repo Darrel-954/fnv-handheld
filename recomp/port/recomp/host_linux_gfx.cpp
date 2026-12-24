@@ -27,6 +27,8 @@ bool fnv_fps_counter();   // fnv_hooks.cpp: Settings > Display > FPS Counter
 #include <vector>
 
 #include "pal_d3d9.h"
+#include "pal_display.h"
+namespace portini { const char* get(const char* key); }   // the game's hooks file
 #include "gfx_gles.h"
 #include "gfx_vk.h"
 #include "pal_sound.h"
@@ -112,7 +114,11 @@ void open_audio()
     want.freq = PAL_AUDIO_RATE;
     want.format = AUDIO_F32SYS;
     want.channels = 2;
-    want.samples = 1024;                    // ~21 ms per callback
+    // FNV_AUDIO_SAMPLES=<frames> (power of two, default 2048 = ~43 ms per callback): a larger buffer wakes the audio
+    // thread and the sound server less often, at the cost of that much more latency. H700 Skyrim 2026-12-24: audio
+    // CPU (game + pipewire) 222 -> 121 ms/s, outdoor 29.06 -> 30.15 fps (+3.7%, ABBA) against 1024
+    want.samples = 2048;
+    if (const char* e = getenv("FNV_AUDIO_SAMPLES")) { int n = atoi(e); if (n >= 256 && n <= 16384 && !(n & (n - 1))) want.samples = (Uint16)n; }
     want.callback = audio_callback;
     g_audio_dev = SDL_OpenAudioDevice(nullptr, 0, &want, &have, 0);   // SDL converts if the device differs
     if (!g_audio_dev) { glog("[audio] SDL_OpenAudioDevice failed: %s\n", SDL_GetError()); return; }
@@ -120,6 +126,23 @@ void open_audio()
     SDL_PauseAudioDevice(g_audio_dev, 0);
 }
 
+// the display's desktop mode and mode list (pal_display.h: the Display menus' Resolution and FPS Cap choices)
+static void query_display()
+{
+    PalDisplay& d = g_pal_display;
+    if (d.ready.load()) return;
+    SDL_DisplayMode m;
+    if (SDL_GetDesktopDisplayMode(0, &m) == 0) { d.w = m.w; d.h = m.h; d.hz = m.refresh_rate; }
+    const int n = SDL_GetNumDisplayModes(0);
+    for (int i = 0; i < n && d.n < 32; ++i)
+        if (SDL_GetDisplayMode(0, i, &m) == 0) { d.mw[d.n] = m.w; d.mh[d.n] = m.h; d.mhz[d.n] = m.refresh_rate; ++d.n; }
+    if (d.w <= 0 || d.h <= 0) { d.w = 640; d.h = 480; }
+    for (int i = 0; i < d.n; ++i)                 // the fastest rate at the desktop size, not the one it runs at now
+        if (d.mw[i] == d.w && d.mh[i] == d.h && d.mhz[i] > d.hz) d.hz = d.mhz[i];
+    if (d.hz <= 0) d.hz = 60;
+    d.ready.store(1, std::memory_order_release);
+    glog("[gfx] display %dx%d at %d Hz, %d modes\n", d.w, d.h, d.hz, d.n);
+}
 bool open_gfx_window();
 bool open_window()
 {
@@ -130,6 +153,7 @@ bool open_window()
         return false;
     }
     open_audio();
+    query_display();
     return open_gfx_window();
 }
 // fullscreen on the handhelds; FNV_WINDOWED=1 (the default on the x86_64 PC build) opens a plain window
@@ -144,6 +168,16 @@ static Uint32 win_mode()
     return (e ? atoi(e) != 0 : def) ? 0u : (Uint32)SDL_WINDOW_FULLSCREEN_DESKTOP;
 }
 
+// FNV_WIDTH x FNV_HEIGHT; else a window (PC) as big as a Resolution choice above 640x480 (the game then runs at that
+// size: pal_display.h), fullscreen the desktop's own size
+static void pick_win_size()
+{
+    if (const char* w = getenv("FNV_WIDTH")) g_win_w = atoi(w);
+    if (const char* h = getenv("FNV_HEIGHT")) g_win_h = atoi(h);
+    int rw, rh;
+    if (!getenv("FNV_WIDTH") && win_mode() == 0 && pal_parse_res(portini::get("resolution"), rw, rh) && (rw > 640 || rh > 480))
+    { g_win_w = rw; g_win_h = rh; }
+}
 bool open_gfx_window()
 {
     if (g_vulkan)
@@ -151,8 +185,7 @@ bool open_gfx_window()
         // the Mali blob's ICD (the loader would also find PanVK's); its Wayland surfaces come from the WSI layer
         if (!getenv("VK_ICD_FILENAMES") && access("/usr/share/vulkan/icd.d/mali.json", R_OK) == 0)
             setenv("VK_ICD_FILENAMES", "/usr/share/vulkan/icd.d/mali.json", 1);
-        if (const char* w = getenv("FNV_WIDTH")) g_win_w = atoi(w);
-        if (const char* h = getenv("FNV_HEIGHT")) g_win_h = atoi(h);
+        pick_win_size();
         g_win = SDL_CreateWindow("Fallout: New Vegas", SDL_WINDOWPOS_UNDEFINED, SDL_WINDOWPOS_UNDEFINED, g_win_w, g_win_h,
                                  SDL_WINDOW_VULKAN | win_mode());
         if (!g_win)
@@ -172,8 +205,7 @@ bool open_gfx_window()
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 0);
     SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1);
     SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE, 0);              // the back buffer is an FBO with its own depth
-    if (const char* w = getenv("FNV_WIDTH")) g_win_w = atoi(w);
-    if (const char* h = getenv("FNV_HEIGHT")) g_win_h = atoi(h);
+    pick_win_size();
     g_win = SDL_CreateWindow("Fallout: New Vegas", SDL_WINDOWPOS_UNDEFINED, SDL_WINDOWPOS_UNDEFINED, g_win_w, g_win_h,
                              SDL_WINDOW_OPENGL | win_mode());
     if (!g_win)
@@ -424,12 +456,14 @@ double gpu_util()
 
 // Thermal throttling: a CPU or GPU cooling device of the kernel's thermal framework (type containing "cpufreq" or
 // "devfreq": "cpufreq-cpu0" on the H700, "thermal-cpufreq-0" on the RK3326) above state 0 caps that clock. Its
-// cur_state is world-readable. Checked every 30 s; each change is logged, and the overlay text turns red while on.
-static bool thermal_throttled()
+// cur_state is world-readable. Checked every 2 s with the clock ceilings below; each change is logged, and the overlay
+// text turns red while on.
+static int thermal_throttled()   // 0 none, 1 a cooling device (red), 2 only a lowered clock ceiling (amber)
 {
     struct Dev { std::string path, type; int max; };
     static std::vector<Dev> devs;
-    static bool scanned, on;
+    static bool scanned;
+    static int on;
     static double last_t = -1e9;
     if (!scanned)
     {
@@ -451,11 +485,54 @@ static bool thermal_throttled()
         }
         glog("[gfx] thermal: %zu CPU/GPU cooling devices watched\n", devs.size());
     }
+    // clock ceilings: a CPU policy's scaling_max_freq or a devfreq device's max_freq (GPU, memory) below the highest it
+    // had this session also counts: limits applied that way bypass the cooling devices (the clone on Android lowers the
+    // GPU's ceiling 520 -> 480 -> 400 MHz on a low battery voltage while every cur_state reads 0). A ceiling the player
+    // set low before the game started is its own peak and does not count.
+    struct Cap { std::string path, name; long peak; };
+    static std::vector<Cap> caps;
+    static bool caps_scanned;
+    if (!caps_scanned)
+    {
+        caps_scanned = true;
+        for (int i = 0; i < 8; ++i)
+        {
+            char p[96];
+            snprintf(p, sizeof p, "/sys/devices/system/cpu/cpufreq/policy%d/scaling_max_freq", i);
+            if (access(p, R_OK) == 0) caps.push_back({p, "cpu" + std::to_string(i), 0});
+        }
+        if (DIR* d = opendir("/sys/class/devfreq"))
+        {
+            while (dirent* e = readdir(d))
+                if (e->d_name[0] != '.')
+                {
+                    std::string p = std::string("/sys/class/devfreq/") + e->d_name + "/max_freq";
+                    if (access(p.c_str(), R_OK) == 0) caps.push_back({p, e->d_name, 0});
+                }
+            closedir(d);
+        }
+        glog("[gfx] thermal: %zu clock ceilings watched\n", caps.size());
+    }
     double t = now_s();
-    if (t - last_t < 30.0) return on;
+    if (t - last_t < 2.0) return on;     // cheap: a few small sysfs reads
     last_t = t;
-    bool now = false;
+    bool now = false, capped = false;
     std::string what;
+    for (auto& c : caps)
+    {
+        long v = 0;
+        if (FILE* f = fopen(c.path.c_str(), "r")) { if (fscanf(f, "%ld", &v) != 1) v = 0; fclose(f); }
+        if (v <= 0) continue;
+        if (v > c.peak) c.peak = v;
+        else if (v < c.peak)
+        {
+            capped = true;
+            char b[96];
+            const long div = c.name.compare(0, 3, "cpu") ? 1000000 : 1000;   // devfreq in Hz, cpufreq in kHz
+            snprintf(b, sizeof b, "%s%s max %ld/%ld MHz", what.empty() ? "" : ", ", c.name.c_str(), v / div, c.peak / div);
+            what += b;
+        }
+    }
     for (auto& d : devs)
     {
         int cur = 0;
@@ -468,21 +545,24 @@ static bool thermal_throttled()
             what += b;
         }
     }
-    if (getenv("FNV_THERMAL_TEST") && atoi(getenv("FNV_THERMAL_TEST"))) { now = true; what = "FNV_THERMAL_TEST"; }   // overlay test
+    if (getenv("FNV_THERMAL_TEST") && atoi(getenv("FNV_THERMAL_TEST")))   // overlay test: 1 red, 2 amber
+    { (atoi(getenv("FNV_THERMAL_TEST")) == 2 ? capped : now) = true; what = "FNV_THERMAL_TEST"; }
     static std::string last_what;
-    if (now != on || what != last_what)
-        glog("[gfx] thermal throttling %s%s\n", now ? "on: " : "off", what.c_str());
+    const int state = now ? 1 : capped ? 2 : 0;
+    if (state != on || what != last_what)
+        glog("[gfx] thermal throttling %s%s\n", state ? "on: " : "off", what.c_str());
     last_what = what;
-    on = now;
+    on = state;
     return on;
 }
 
 void update_overlay(Gles* gl, Vk* vk)
 {
-    // a leading \x01 asks the renderer for red text (thermal throttling); the renderers copy the string
-    bool hot = thermal_throttled();
+    // a leading \x01 asks the renderer for red text (thermal throttling), \x03 for amber (a lowered clock ceiling); the
+    // renderers copy the string
+    const int hot = thermal_throttled();
     auto set = [&](const char* t) {
-        std::string s = (hot && *t ? "\x01" : "") + std::string(t);
+        std::string s = (hot && *t ? (hot == 1 ? "\x01" : "\x03") : "") + std::string(t);
         if (vk) vk_overlay(vk, s.c_str()); else gles_overlay(gl, s.c_str());
     };
     static double last_t;
@@ -503,10 +583,22 @@ void update_overlay(Gles* gl, Vk* vk)
     {
         double frames = (double)(cur[0] - last[0]), us = (double)(cur[1] - last[1]), wait = (double)(cur[2] - last[2]);
         double fps = frames * 1e6 / us, cpu = us - wait > 0 ? frames * 1e6 / (us - wait) : 0;
-        char b[64];
+        // layout: one line at the top centre, or (Skyrim's default: its compass is at the top centre) one stat per
+        // line in the top-left corner (\x02 asks the renderer for the corner). FNV_FPS_LAYOUT=top|left overrides.
+        static const bool left = [] {
+            const char* e = getenv("FNV_FPS_LAYOUT");
+            if (e) return strcmp(e, "left") == 0;
+#ifdef FNV_GAME_TES5
+            return true;
+#else
+            return false;
+#endif
+        }();
+        const char* sep = left ? "\n" : "  ";
+        char b[80];
         double g = gpu_util();
-        if (g >= 0) snprintf(b, sizeof b, "%.1f FPS  CPU %.1f  GPU %.0f%%", fps, cpu > 999 ? 999.0 : cpu, g);
-        else snprintf(b, sizeof b, "%.1f FPS  CPU %.1f", fps, cpu > 999 ? 999.0 : cpu);
+        int n = snprintf(b, sizeof b, "%s%.1f FPS%sCPU %.1f", left ? "\x02" : "", fps, sep, cpu > 999 ? 999.0 : cpu);
+        if (g >= 0) snprintf(b + n, sizeof b - n, "%sGPU %.0f%%", sep, g);
         set(b);
     }
     last_t = t;

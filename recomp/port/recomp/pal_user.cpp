@@ -14,6 +14,7 @@
 #endif
 
 uint32_t pal_dshow_create(uint32_t clsid);   // pal_dshow.cpp: the DirectShow filter graph
+uint32_t pal_xaudio2_create(uint32_t clsid) __attribute__((weak));   // pal_xaudio2.cpp: XAudio2 (Skyrim)
 
 #include <stdio.h>
 #include <string.h>
@@ -21,6 +22,7 @@ uint32_t pal_dshow_create(uint32_t clsid);   // pal_dshow.cpp: the DirectShow fi
 #include <deque>
 #include <map>
 #include <mutex>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -257,7 +259,20 @@ void o_CoInitializeEx(FnvCpu& s) { RET(0, 2); }
 void o_CoUninitialize(FnvCpu& s) { RET(0, 0); }
 void o_CoCreateInstance(FnvCpu& s)
 {
-    uint32_t obj = pal_dshow_create(A(0));                     // the DirectShow filter graph (music); nothing else
+    uint32_t obj = pal_dshow_create(A(0));                     // the DirectShow filter graph (music)
+    if (!obj && pal_xaudio2_create) obj = pal_xaudio2_create(A(0));   // XAudio2 and its effects
+    if (!obj)
+    {                                                          // unknown classes: each logged once
+        static std::mutex mx;
+        static std::set<uint32_t> seen;
+        std::lock_guard<std::mutex> lk(mx);
+        if (seen.insert(M32(A(0))).second)
+        {
+            char m[160];
+            snprintf(m, sizeof m, "[com] CoCreateInstance: class %08x-%04x-%04x not available%c", M32(A(0)), M16(A(0) + 4), M16(A(0) + 6), 10);
+            fnv_host_log(m);
+        }
+    }
     if (A(4)) M32(A(4)) = obj;
     RET(obj ? 0 : 0x80040154u, 5);                           // REGDB_E_CLASSNOTREG
 }
@@ -537,7 +552,7 @@ void x_XInputGetState(FnvCpu& s)
             for (int i = 0; i < 300 && g_pad_probe.load() == 1; ++i) usleep(10000);
         }
         // an FNV_INPUT_SCRIPT with pad steps ("ms:p<hex>") reports a virtual pad when none is connected (headless runs)
-        static const bool script_pad = [] { const char* sc = getenv("FNV_INPUT_SCRIPT"); return sc && strstr(sc, ":p"); }();
+        static const bool script_pad = [] { const char* sc = getenv("FNV_INPUT_SCRIPT"); return (sc && strstr(sc, ":p")) || getenv("FNV_PAD_VIRTUAL"); }();   // FNV_PAD_VIRTUAL=1: also for FIFO-driven tests
         std::lock_guard<std::mutex> lock(g_gamepad_mutex);
         const bool connected = g_gamepad_connected || script_pad;
         if (!logged)
@@ -553,8 +568,9 @@ void x_XInputGetState(FnvCpu& s)
             uint32_t scripted = g_pad_script_buttons;
             M32(state) = g_gamepad_packet + (scripted ? 0x10000 : 0);
             M32(state + 4) = g_gamepad_buttons | scripted;
-            M32(state + 8) = g_gamepad_left;
-            M32(state + 12) = g_gamepad_right;
+            const uint32_t sl = g_pad_script_left, sr = g_pad_script_right;   // scripted sticks (tests) win while held
+            M32(state + 8) = sl ? sl : g_gamepad_left;
+            M32(state + 12) = sr ? sr : g_gamepad_right;
             RET(0, 2);
         }
     }
@@ -565,7 +581,7 @@ void x_XInputGetState(FnvCpu& s)
 void x_XInputGetCapabilities(FnvCpu& s)
 {
     std::lock_guard<std::mutex> lock(g_gamepad_mutex);
-    if (A(0) == 0 && g_gamepad_connected && A(2))
+    if (A(0) == 0 && (g_gamepad_connected || getenv("FNV_PAD_VIRTUAL")) && A(2))
     {
         const uint32_t c = A(2);
         M8(c) = 1; M8(c + 1) = 1; M16(c + 2) = 0;               // XINPUT_DEVTYPE_GAMEPAD, XINPUT_DEVSUBTYPE_GAMEPAD, flags
@@ -892,6 +908,7 @@ const PalEntry kUser[] = {
 void (*g_pal_gamepad_rumble)(uint32_t left, uint32_t right);
 std::atomic<int> g_pad_probe;
 std::atomic<uint32_t> g_pad_script_buttons;
+std::atomic<uint32_t> g_pad_script_left, g_pad_script_right;   // sThumbLX | sThumbLY << 16 ("ms:L/S" script steps)
 #ifdef __EMSCRIPTEN__
 extern "C" EMSCRIPTEN_KEEPALIVE
 #else
@@ -921,4 +938,4 @@ void pal_user_post(uint32_t msg, uint32_t wp, uint32_t lp)
 uint32_t pal_user_main_window() { return g_main_hwnd; }
 
 // whether the host reports a gamepad (Skyrim switches its gamepad setting on with it: tes5_hooks.cpp)
-bool pal_gamepad_connected() { std::lock_guard<std::mutex> lock(g_gamepad_mutex); return g_gamepad_connected; }
+bool pal_gamepad_connected() { std::lock_guard<std::mutex> lock(g_gamepad_mutex); return g_gamepad_connected || getenv("FNV_PAD_VIRTUAL"); }

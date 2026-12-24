@@ -3,6 +3,7 @@
 // runtime symbols the PAL/host expect from the New Vegas hooks get neutral definitions below.
 #include "fnv_recomp.h"
 #include "fnv_recomp_host.h"
+#include "pal_display.h"
 #include <stdlib.h>
 #include <math.h>
 #include <unistd.h>
@@ -1332,8 +1333,8 @@ bool in_menu_change()
     uint32_t sm = M32(0x0123af3cu);
     return sm && (M32(sm + 0x1a0) & 0x20);
 }
-// a two-to-five-value option: the callback gets the index to apply, or returns the current one
-template <int N> void choice(FnvCpu& s, int cur, void (*apply)(int))
+// an n-value option: the callback gets the index to apply, or returns the current one
+void choice_n(FnvCpu& s, int N, int cur, void (*apply)(int))
 {
     uint32_t opt = M32(s.esp + 4);
     static const bool lg = getenv("FNV_SETTINGS_LOG") != nullptr;
@@ -1355,6 +1356,7 @@ template <int N> void choice(FnvCpu& s, int cur, void (*apply)(int))
     }
     hret(s, 0, 0);
 }
+template <int N> void choice(FnvCpu& s, int cur, void (*apply)(int)) { choice_n(s, N, cur, apply); }
 void note(const char* what, const char* value)
 {
     char b[128];
@@ -1363,21 +1365,21 @@ void note(const char* what, const char* value)
 }
 }  // namespace settings
 
-// "FPS Cap" 20/30/60 (port.ini fpscap, default 60; FNV_FPS_CAP=<n> overrides, 0 = uncapped; FNV_BENCH and headless runs
-// are never capped) and "FPS Counter" Off/On (port.ini fpscounter, default on; FNV_FPS=0 / FNV_FPS_COUNTER=0 hide it).
+// "FPS Cap" (port.ini fpscap=<fps>, 0 = none; default 60; the choices follow the display's refresh rate: pal_display.h;
+// FNV_FPS_CAP=<n> overrides, 0 = uncapped; FNV_BENCH and headless runs are never capped) and "FPS Counter" Off/On
+// (port.ini fpscounter, default on; FNV_FPS=0 / FNV_FPS_COUNTER=0 hide it).
 namespace fpsopt {
-const int kCaps[] = {20, 30, 60};
 std::atomic<int> g_cap{-1}, g_counter{-1};
-int cap_index()
+PalChoices g_list;
+int cap()
 {
     int c = g_cap.load(std::memory_order_relaxed);
     if (c < 0)
     {
         const char* d = fnv_host_docs();
-        if (!d || !*d) return 2;
-        c = 2;
-        if (const char* v = portini::get("fpscap"))
-            for (int i = 0; i < 3; ++i) if (atoi(v) == kCaps[i]) c = i;
+        if (!d || !*d) return 60;
+        c = 60;
+        if (const char* v = portini::get("fpscap")) if (*v >= '0' && *v <= '9') c = atoi(v);
         g_cap.store(c, std::memory_order_relaxed);
     }
     return c;
@@ -1397,10 +1399,11 @@ bool counter()
 }
 void cap_callback(FnvCpu& s)
 {
-    settings::choice<3>(s, cap_index(), [](int i) {
-        g_cap.store(i, std::memory_order_relaxed);
-        char b[16]; snprintf(b, sizeof b, "%d", kCaps[i]);
-        portini::set("fpscap", b); settings::note("fps cap", b);
+    const int cur = g_list.find_fps(cap());
+    settings::choice_n(s, g_list.n, cur < 0 ? 0 : cur, [](int i) {
+        g_cap.store(g_list.fps[i], std::memory_order_relaxed);
+        char b[16]; snprintf(b, sizeof b, "%d", g_list.fps[i]);
+        portini::set("fpscap", b); settings::note("fps cap", g_list.label[i]);
     });
 }
 void counter_callback(FnvCpu& s)
@@ -1414,7 +1417,7 @@ void counter_callback(FnvCpu& s)
 int fnv_fps_cap()
 {
     static const int env = getenv("FNV_FPS_CAP") ? atoi(getenv("FNV_FPS_CAP")) : (getenv("FNV_BENCH") || getenv("FNV_HEADLESS")) ? 0 : -1;
-    return env >= 0 ? env : fpsopt::kCaps[fpsopt::cap_index()];
+    return env >= 0 ? env : fpsopt::cap();
 }
 bool fnv_fps_counter()
 {
@@ -1427,35 +1430,44 @@ bool fnv_fps_counter()
     return !env_off && fpsopt::counter();
 }
 
-// "Resolution" 640x480 / 480x360 / 400x300 / 320x240 (port.ini resolution=WxH; unset: 640x480, New Vegas's is 480x360). The game reads iSize W/H
+// "Resolution" (port.ini resolution=WxH; the choices: pal_display.h, a 640x480 handheld's 640x480 / 480x360 / 400x300 /
+// 320x240; unset: the interface size, New Vegas's is 3/4 of it). The game reads iSize W/H
 // once at start-up, so a change applies at the next start. Answered through the INI layer (g_pal_ini_port_hook) ahead
 // of FalloutPrefs.ini. Native interface (default; port.ini ui=scaled or FNV_UI_NATIVE=0 off): the game runs at 640x480
 // (menus, HUD, text native) and the option sets the world's resolution only (g_pal_world_w/h -> OP_RESIZE).
 #include "pal.h"
 #include "pal_d3d9.h"
 namespace resopt {
-const int kW[] = {640, 480, 400, 320}, kH[] = {480, 360, 300, 240};
-const char* const kNames[] = {"640x480", "480x360", "400x300", "320x240"};
-std::atomic<int> g_res{-2};
-int index()
+std::atomic<int> g_read{0};
+PalRes g_res;                                  // the saved choice ({0,0}: not set)
+PalChoices g_list;
+PalRes saved()
 {
-    int r = g_res.load(std::memory_order_relaxed);
-    if (r == -2)
+    if (!g_read.load(std::memory_order_acquire))
     {
         const char* d = fnv_host_docs();
-        if (!d || !*d) return -1;
-        r = -1;
-        if (const char* v = portini::get("resolution"))
-            for (int i = 0; i < 4; ++i) if (!strcmp(v, kNames[i])) r = i;
-        g_res.store(r, std::memory_order_relaxed);
+        if (!d || !*d) return {0, 0};
+        PalRes r = {0, 0};
+        if (!pal_parse_res(portini::get("resolution"), r.w, r.h)) r = {0, 0};
+        g_res = r;
+        g_read.store(1, std::memory_order_release);
     }
-    return r;
+    return g_res;
+}
+// unset: FNV_RES_DEFAULT (the Android app), else the world at the interface size (what Fallout 3 ran at before the option)
+PalRes chosen()
+{
+    PalRes r = saved();
+    if (r.w) return r;
+    if (pal_parse_res(getenv("FNV_RES_DEFAULT"), r.w, r.h)) return r;
+    return pal_ui_size();
 }
 void callback(FnvCpu& s)
 {
-    settings::choice<4>(s, index() < 0 ? 0 : index(), [](int i) {
-        g_res.store(i, std::memory_order_relaxed);
-        portini::set("resolution", kNames[i]); settings::note("resolution (applies at the next start)", kNames[i]);
+    const int cur = g_list.find_res(chosen());
+    settings::choice_n(s, g_list.n, cur < 0 ? 0 : cur, [](int i) {
+        g_res = g_list.res[i];
+        portini::set("resolution", g_list.label[i]); settings::note("resolution (applies at the next start)", g_list.label[i]);
     });
 }
 const char* ini_value(const char* app, const char* key)
@@ -1463,23 +1475,26 @@ const char* ini_value(const char* app, const char* key)
     if (strcasecmp(app, "Display")) return nullptr;
     bool w = !strcasecmp(key, "iSize W"), h = !strcasecmp(key, "iSize H");
     if (!w && !h) return nullptr;
-    int i = index();
+    const PalRes r = saved();
     static const bool native = [] {
         if (const char* e = getenv("FNV_UI_NATIVE")) return atoi(e) != 0;
         const char* v = portini::get("ui");
         return !(v && !strcmp(v, "scaled"));
     }();
+    static char bw[8], bh[8];
     if (native && !getenv("FNV_HEADLESS"))
     {
-        const int wi = i < 0 ? 0 : i;   // unset: the world at 640x480 too (what Fallout 3 ran at before the option)
-        g_pal_world_w = wi ? (uint32_t)kW[wi] : 0;
-        g_pal_world_h = wi ? (uint32_t)kH[wi] : 0;
-        return w ? "640" : "480";
+        int ww, wh;
+        const PalRes is = pal_res_apply(chosen(), true, ww, wh);
+        g_pal_world_w = (uint32_t)ww;
+        g_pal_world_h = (uint32_t)wh;
+        snprintf(bw, sizeof bw, "%d", is.w);
+        snprintf(bh, sizeof bh, "%d", is.h);
+        return w ? bw : bh;
     }
-    if (i < 0) return nullptr;
-    static char bw[8], bh[8];
-    snprintf(bw, sizeof bw, "%d", kW[i]);
-    snprintf(bh, sizeof bh, "%d", kH[i]);
+    if (!r.w) return nullptr;
+    snprintf(bw, sizeof bw, "%d", r.w);
+    snprintf(bh, sizeof bh, "%d", r.h);
     return w ? bw : bh;
 }
 const bool hooked = [] { g_pal_ini_port_hook = ini_value; return true; }();
@@ -1540,8 +1555,7 @@ void callback(FnvCpu& s)
 
 void imgspace_callback(FnvCpu& s);   // below
 // appends a Display option with 2-5 values
-static void add_display_option(FnvCpu& s, const char* label, uint32_t callback, const char* v0, const char* v1,
-                               const char* v2 = nullptr, const char* v3 = nullptr, const char* v4 = nullptr)
+static void add_display_option_n(FnvCpu& s, const char* label, uint32_t callback, const char* const* v, int nv)
 {
     const uint32_t esp0 = s.esp, ecx0 = s.ecx, eax0 = s.eax;
     auto alloc = [&](uint32_t n) -> uint32_t { s.ecx = 0x011165dcu; return fnv_guest_call(s, 0x009d9e20u, &n, 1); };
@@ -1551,18 +1565,32 @@ static void add_display_option(FnvCpu& s, const char* label, uint32_t callback, 
         if (m) memcpy((char*)(uintptr_t)m, t, len);
         return m;
     };
-    uint32_t opt = alloc(0x30), slot = alloc(8);
-    uint32_t lab = guest_str(label), l0 = guest_str(v0), l1 = guest_str(v1), l2 = guest_str(v2), l3 = guest_str(v3), l4 = guest_str(v4);
-    uint32_t n = l4 ? 5 : l3 ? 4 : l2 ? 3 : 2;
-    if (opt && slot && lab && l0 && l1)
+    if (nv > 10) nv = 10;
+    uint32_t opt = alloc(0x30), slot = alloc(8), lab = guest_str(label), l[10] = {};
+    bool ok = opt && slot && lab && nv >= 2;
+    for (int i = 0; i < nv; ++i) ok &= (l[i] = guest_str(v[i])) != 0;
+    if (ok)
     {
-        const uint32_t args[12] = {opt, lab, callback, 0x10, 0, n, 0, l0, l1, l2, l3, l4};
-        M32(slot) = fnv_guest_call(s, 0x00964e40u, args, 7 + n);
+        uint32_t args[17] = {opt, lab, callback, 0x10, 0, (uint32_t)nv, 0};
+        for (int i = 0; i < nv; ++i) args[7 + i] = l[i];
+        M32(slot) = fnv_guest_call(s, 0x00964e40u, args, 7 + nv);
         s.ecx = 0x011154b0u;
         fnv_guest_call(s, 0x00598b70u, &slot, 1);
         settings::note("added Display >", label);
     }
     s.esp = esp0; s.ecx = ecx0; s.eax = eax0;
+}
+static void add_display_option(FnvCpu& s, const char* label, uint32_t callback, const char* v0, const char* v1,
+                               const char* v2 = nullptr, const char* v3 = nullptr, const char* v4 = nullptr)
+{
+    const char* v[5] = {v0, v1, v2, v3, v4};
+    add_display_option_n(s, label, callback, v, v4 ? 5 : v3 ? 4 : v2 ? 3 : 2);
+}
+static void add_choice_option(FnvCpu& s, const char* label, uint32_t callback, const PalChoices& c)
+{
+    const char* v[PalChoices::kMax];
+    for (int i = 0; i < c.n; ++i) v[i] = c.label[i];
+    add_display_option_n(s, label, callback, v, c.n);
 }
 void f_009677f0_orig(FnvCpu& s);
 void f_009677f0(FnvCpu& s)   // StartMenu::CreateMenuElements (cdecl): the port's Display options after the game's
@@ -1577,9 +1605,11 @@ void f_009677f0(FnvCpu& s)   // StartMenu::CreateMenuElements (cdecl): the port'
                           cb_is = fnv_host_register("FO3ImageSpaceOption", imgspace_callback);
     add_display_option(s, "Interior Lighting", cb_lt, "Full", "Fast");
     add_display_option(s, "Draw Distance", cb_dd, "Full", "Far", "Medium", "Near", "Very Near");
-    add_display_option(s, "FPS Cap", cb_cap, "20", "30", "60");
+    fpsopt::g_list.build_fps(fpsopt::cap());
+    resopt::g_list.build_res(resopt::chosen());
+    add_choice_option(s, "FPS Cap", cb_cap, fpsopt::g_list);
     add_display_option(s, "FPS Counter", cb_fc, "Off", "On");
-    add_display_option(s, "Resolution", cb_res, "640x480", "480x360", "400x300", "320x240");
+    add_choice_option(s, "Resolution", cb_res, resopt::g_list);
     add_display_option(s, "Anti-aliasing", cb_aa, "Off", "FXAA");
 }
 

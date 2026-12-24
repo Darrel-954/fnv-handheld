@@ -199,6 +199,7 @@ HostThread* g_all_threads[64];
 // pages (MADV_DONTNEED) rather than unmapping. 32-bit keeps the kernel-placed anonymous mappings.
 // 64-bit hosts (the handhelds' aarch64 userland; x86_64 = a PC graphics build for testing): guest memory in a low
 // arena below 4 GB, brk pinned (see main)
+extern "C" void __llvm_profile_write_file(void) __attribute__((weak));   // PGO-instrumented builds only
 #if defined(__aarch64__) || defined(__x86_64__)
 #define FNV_HOST64 1
 #else
@@ -512,7 +513,7 @@ const Override kOverrides[] = {
 const PalEntry* const* pal_groups()
 {
     static const PalEntry* g[] = {pal_kernel_entries(), pal_user_entries(), pal_input_entries(), pal_sound_entries(),
-                                  pal_d3d9_entries(), pal_d3dx_entries(), nullptr};
+                                  pal_d3d9_entries(), pal_d3dx_entries(), pal_xaudio2_entries(), nullptr};
     return g;
 }
 
@@ -776,6 +777,7 @@ void on_crash(int sig, siginfo_t* si, void* uc)
         dump_guest_stack(s, t_ht, 24);
     }
     fflush(nullptr);
+    if (__llvm_profile_write_file) { logf("[pgo] crash: writing the profile\n"); fflush(nullptr); __llvm_profile_write_file(); }
     _exit(5);
 }
 
@@ -1054,9 +1056,16 @@ static void on_bus(int sig, siginfo_t* si, void* ctx)
     on_crash(sig, si, ctx);
 }
 
+#ifdef FNV_ANDROID
+// Android (docs/android.md): this runtime is a shared library that a small launcher process loads at 0x20000000
+// (android_dlopen_ext into a reserved range) and enters here; the launcher already gives it an empty low 4 GB, so no
+// ASLR re-exec.
+extern "C" __attribute__((visibility("default"))) int fnv_android_main(int argc, char** argv)
+#else
 int main(int argc, char** argv)
+#endif
 {
-#if FNV_HOST64
+#if FNV_HOST64 && !defined(FNV_ANDROID)
     // 64-bit: brk ASLR (randomize_va_space=2) floats the heap to ~1.1-1.5 GB, which collides with the fixed guest
     // arena. Re-exec once with ADDR_NO_RANDOMIZE so the brk is pinned right after bss (deterministic, low) and the
     // arena [0x40000000, 0xa7000000) stays free. Env-guarded against a loop; if execv fails we carry on (rare).
@@ -1089,7 +1098,9 @@ int main(int argc, char** argv)
     if (!g_log) g_log = stdout;
     if (!exe) { logf("usage: fnv_linux --exe <FalloutNV.exe> [--docs <folder>] [--log <file>]\n"); return 2; }
     // one malloc arena (no per-thread mmap'd heaps), and big blocks from mmap so freeing them returns the memory
+#ifdef M_ARENA_MAX
     mallopt(M_ARENA_MAX, 1);
+#endif
     // (64-bit: memory the guest sees comes from pal.h's low heap, so glibc and the GL driver may allocate anywhere)
     struct sigaction sa = {};
     sa.sa_sigaction = on_crash;
@@ -1183,6 +1194,9 @@ int main(int argc, char** argv)
         for (int tick = 0;; ++tick)
         {
             if (g_term) { logf("[pgo] SIGTERM: writing the profile\n"); fflush(nullptr); __llvm_profile_write_file(); _exit(0); }
+            // and every minute: the counters are cumulative, so a rare crash on a long collection route (the
+            // teleport-time pool race, docs/skyrim.md) keeps everything up to the last write
+            if (__llvm_profile_write_file && tick && tick % 240 == 0) __llvm_profile_write_file();
             if (tick % 8 == 0) pin_sweep();             // FNV_PIN_MAIN: keep new threads off the main thread's core
             usleep(250000);
             uint32_t stage = g_pal_boot.stage;
@@ -1202,7 +1216,9 @@ int main(int argc, char** argv)
                     {
                         last_trim = now;
                         const uint64_t b0 = (uint64_t)(uintptr_t)sbrk(0) >> 20;
+#ifdef __GLIBC__
                         malloc_trim(0);
+#endif
                         logf("[mem] malloc_trim: brk %llu -> %llu MB\n", (unsigned long long)b0,
                              (unsigned long long)((uint64_t)(uintptr_t)sbrk(0) >> 20));
                     }
@@ -1293,7 +1309,9 @@ int main(int argc, char** argv)
                     size_t n = strlen(line);
                     while (n && (line[n - 1] == '\n' || line[n - 1] == '\r')) line[--n] = 0;
                     extern void fnv_teleport_request(const char*) __attribute__((weak));
+                    extern void fnv_console_request(const char*) __attribute__((weak));
                     if (n > 4 && !strncmp(line, "coc ", 4) && fnv_teleport_request) fnv_teleport_request(line + 4);   // Skyrim: teleport
+                    else if (n > 4 && !strncmp(line, "con ", 4) && fnv_console_request) fnv_console_request(line + 4);   // Skyrim: console command
                     else if (n) pal_input_script(line);
                 }
                 fclose(f);

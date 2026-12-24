@@ -12,6 +12,7 @@
 #include <deque>
 #include <mutex>
 #include <thread>
+#include <atomic>
 
 namespace {
 #define A(i) harg(s, (i))
@@ -153,6 +154,17 @@ void pal_input_script(const char* script)
                 g_pad_script_buttons = (uint32_t)strtoul(step.c_str() + colon + 2, nullptr, 16);
                 std::this_thread::sleep_for(std::chrono::milliseconds(300));
                 g_pad_script_buttons = 0;
+                continue;
+            }
+            if (step[colon + 1] == 'L' || step[colon + 1] == 'S')   // "ms:L<x>/<y>/<hold ms>": tilt the left (L) or right (S) stick
+            {                                                     // (-32768..32767, y up) for that long, e.g. L0/30000/1500
+                int x = 0, y = 0, hold = 500;
+                sscanf(step.c_str() + colon + 2, "%d/%d/%d", &x, &y, &hold);
+                auto& st = step[colon + 1] == 'L' ? g_pad_script_left : g_pad_script_right;
+                st = ((uint32_t)(uint16_t)(int16_t)x | (uint32_t)(uint16_t)(int16_t)y << 16);
+                if (!st) st = 0x00010001u;                        // "centred" still counts as held
+                std::this_thread::sleep_for(std::chrono::milliseconds(hold));
+                st = 0;
                 continue;
             }
             if (step[colon + 1] == 'M')                  // "ms:M<dx>x<dy>": move the mouse (camera turns in tests), e.g. M200x0

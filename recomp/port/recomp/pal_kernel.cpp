@@ -19,6 +19,7 @@ const char* (*g_pal_ini_port_hook)(const char* app, const char* key) = nullptr; 
 #include <chrono>
 #include <condition_variable>
 #include <map>
+#include <set>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -122,6 +123,9 @@ inline void add(int kind, uint32_t caller, uint64_t t0)
     ++st.n;
 }
 } // namespace waitstats
+// FNV_THREAD_LOG=1: each CreateThread's start routine, each thread's Sleep call sites (logged at their first call on
+// that thread) and ReleaseSemaphore's callers per second (every 5 s): which guest loops poll or are kept busy
+static const bool thread_log = getenv("FNV_THREAD_LOG") && atoi(getenv("FNV_THREAD_LOG"));
 
 } // namespace (anonymous): waitstats_frame is called from pal_d3d9.cpp
 // Present (main thread) reports its frame: frames since the last call, microseconds between Presents and blocked on the
@@ -818,6 +822,33 @@ void k_ReleaseSemaphore(FnvCpu& s)
     if (o->count + (int32_t)A(1) > o->max) { set_err(298); RET(0, 3); }
     o->count += (int32_t)A(1);
     wake(o);
+    if (thread_log)
+    {
+        static std::map<uint32_t, uint32_t> by;   // under g_mx
+        static auto t0 = std::chrono::steady_clock::now();
+        ++by[M32(s.esp)];
+        static std::map<std::pair<uint32_t, uint32_t>, uint32_t> sub;   // the tasklet submit (Skyrim 0x00a5ad60): its caller, the task's vtable
+        if (M32(s.esp) == 0x00a5add0u) ++sub[{M32(s.esp + 28), M32(M32(s.esp + 32))}];
+        const double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        if (dt >= 5)
+        {
+            for (auto& kv : by)
+            {
+                char b[96];
+                snprintf(b, sizeof b, "[thread] ReleaseSemaphore from %08x: %.0f a second\n", kv.first, kv.second / dt);
+                fnv_host_log(b);
+            }
+            for (auto& kv : sub)
+                if (kv.second / dt >= 10)
+                {
+                    char b[128];
+                    snprintf(b, sizeof b, "[thread]   tasklet from %08x, task vtable %08x: %.0f a second\n", kv.first.first, kv.first.second, kv.second / dt);
+                    fnv_host_log(b);
+                }
+            sub.clear();
+            by.clear(); t0 = std::chrono::steady_clock::now();
+        }
+    }
     RET(1, 3);
 }
 // for host code (fo3_hooks.cpp's quit fix): release a guest semaphore once; false if it is not one or is full
@@ -880,8 +911,10 @@ void k_WaitForSingleObject(FnvCpu& s)
     }
     RET(wait_many(1, &h, false, A(1)), 2);
 }
+static bool run_apcs(FnvCpu& s);
 void k_WaitForSingleObjectEx(FnvCpu& s)
 {
+    if (A(2) && run_apcs(s)) RET(0xc0, 3);             // alertable with completions queued: WAIT_IO_COMPLETION
     uint32_t h = A(0);
     uint64_t t0 = waitstats::mine() ? waitstats::now_us() : 0;
     uint32_t r = wait_many(1, &h, false, A(1));
@@ -916,6 +949,14 @@ void k_CloseHandle(FnvCpu& s)
 }
 
 // ---- threads --------------------------------------------------------------------------------------------------------
+static void sleep_site(uint32_t caller, uint32_t ms)
+{
+    static thread_local std::set<uint32_t> seen;
+    if (!seen.insert(caller).second) return;
+    char b[128];
+    snprintf(b, sizeof b, "[thread] %08x sleeps from %08x (%u ms)\n", t_tid, caller, ms);
+    fnv_host_log(b);
+}
 void k_CreateThread(FnvCpu& s)
 {
     uint32_t fn = A(2), arg = A(3), flags = A(4), ptid = A(5);
@@ -937,6 +978,12 @@ void k_CreateThread(FnvCpu& s)
     o->type = OBJ_THREAD;
     o->suspend = (flags & 4) ? 1 : 0;              // CREATE_SUSPENDED
     o->tid = g_next_tid.fetch_add(4);
+    if (thread_log)
+    {
+        char b[128];
+        snprintf(b, sizeof b, "[thread] %08x created: start %08x, arg %08x, from %08x\n", o->tid, fn, arg, M32(s.esp));
+        fnv_host_log(b);
+    }
     uint32_t h = new_handle(o);
     struct Start { uint32_t h, fn, arg, tid; };
     o->os_thread = fnv_host_spawn([](void* p) {
@@ -1030,10 +1077,48 @@ void sleep_on_time(uint32_t ms)
     }
     while (clock::now() < end) {}
 }
+#ifdef FNV_GAME_TES5
+// Skyrim's tasklet workers (BSWin32TaskletManager-like pool, thread proc 0x00a5b000, 6 threads) run one task, then
+// Sleep(1) (0x00a5b02d) and take the next; a task that is not finished requeues itself (0x00a5af69). The game never
+// raises the Windows timer resolution, so there Sleep(1) lasts a timer tick (~15.6 ms) and each worker passes ~64
+// times a second; here it lasted 1 ms: ~950 passes a second per worker, ~13,500 requeues a second of one polling
+// task (vtable 0x0114c944), ~380 M cycles a second on the clone's A35 cores. FNV_TASKLET_SLEEP=<ms> sets that sleep.
+// Default 15 (a Windows timer tick; H700 2026-12-24: outdoor +10.9%, Riverwood +7.3%); =1: the old 1 ms.
+static const uint32_t tasklet_sleep = [] { const char* e = getenv("FNV_TASKLET_SLEEP"); return e ? (uint32_t)atoi(e) : 15u; }();
+#endif
+// Sleep(0) polling back-off (idea from the Skyrim Android port's notes: its job and Havok threads poll with Sleep(0),
+// ~1/4 of all CPU samples there): after <count> back-to-back Sleep(0) calls on a thread (each within 200 us of the
+// previous), sleep <us> microseconds instead of yielding, so a poller stops holding a core. FNV_SLEEP0_BACKOFF=
+// "<count>:<us>" (e.g. 256:20); unset or 0: plain yields.
+struct Sleep0Backoff { uint32_t count = 0, us = 0; };
+static const Sleep0Backoff sleep0_backoff = [] {
+    Sleep0Backoff b;
+    if (const char* e = getenv("FNV_SLEEP0_BACKOFF")) { unsigned c = 0, u = 0; if (sscanf(e, "%u:%u", &c, &u) == 2) { b.count = c; b.us = u; } }
+    return b;
+}();
+static void sleep0()
+{
+    if (!sleep0_backoff.count) { std::this_thread::yield(); return; }
+    thread_local uint32_t run = 0;
+    thread_local std::chrono::steady_clock::time_point last;
+    auto now = std::chrono::steady_clock::now();
+    run = (now - last < std::chrono::microseconds(200)) ? run + 1 : 0;
+    if (run >= sleep0_backoff.count) std::this_thread::sleep_for(std::chrono::microseconds(sleep0_backoff.us));   // until the streak ends
+    else std::this_thread::yield();
+    last = std::chrono::steady_clock::now();
+}
 void k_Sleep(FnvCpu& s)
 {
+    if (thread_log) sleep_site(M32(s.esp), A(0));
+#ifdef FNV_GAME_TES5
+    if (M32(s.esp) == 0x00a5b02fu && A(0) == 1 && tasklet_sleep != 1)
+    {
+        std::this_thread::sleep_for(std::chrono::milliseconds(tasklet_sleep));
+        RET(0, 1);
+    }
+#endif
     uint64_t t0 = waitstats::mine() ? waitstats::now_us() : 0;
-    if (A(0) == 0) std::this_thread::yield();
+    if (A(0) == 0) sleep0();
 #ifdef __EMSCRIPTEN__
     else if (A(0) <= 50 && fnv_host_is_main_thread()) sleep_on_time(A(0));
 #endif
@@ -1043,7 +1128,10 @@ void k_Sleep(FnvCpu& s)
 }
 void k_SleepEx(FnvCpu& s)
 {
+    if (A(1) && run_apcs(s)) RET(0xc0, 2);             // alertable with completions queued: WAIT_IO_COMPLETION
     uint64_t t0 = waitstats::mine() ? waitstats::now_us() : 0;
+    if (A(0) == 0xffffffffu)                           // INFINITE: only a completion can end it (none can arrive
+        for (;;) std::this_thread::sleep_for(std::chrono::seconds(1));   // from another thread here)
     std::this_thread::sleep_for(std::chrono::milliseconds(A(0)));
     if (t0) waitstats::add(waitstats::kSleep, M32(s.esp), t0);
     RET(0, 2);
@@ -1180,6 +1268,49 @@ void k_ReadFile(FnvCpu& s)
     size_t n = pal_fs_read(gbuf(A(1)), A(2), o->f);
     if (A(3)) M32(A(3)) = (uint32_t)n;
     RET(1, 5);
+}
+// ReadFileEx (asynchronous read with a completion routine): Skyrim's streamed sounds (the bigger files, read from
+// "Skyrim - Sounds.bsa" through a handle of their own: 0x00a585a0, routine 0x00a58420) wait for it in an alertable
+// SleepEx on the issuing thread. Here the read is done at once at the OVERLAPPED's offset, and the completion is
+// queued for the calling thread, to run at its next alertable wait (as on Windows: never inside ReadFileEx itself;
+// the game marks the request pending after the call returns). It was a stub returning failure: streamed sounds had
+// no data (weapon draw/sheathe, 2026-12-24).
+struct Apc { uint32_t fn, err, n, ovl; };
+thread_local std::vector<Apc> t_apcs;
+static std::mutex g_rfx_mx;
+void k_ReadFileEx(FnvCpu& s)
+{
+    Obj* o = file_of(A(0));
+    uint32_t buf = A(1), want = A(2), ovl = A(3), fn = A(4);
+    if (!o || !o->f || !ovl) { set_err(6); RET(0, 5); }
+    int64_t off = (int64_t)(((uint64_t)M32(ovl + 12) << 32) | M32(ovl + 8));
+    size_t n = 0;
+    {
+        std::lock_guard<std::mutex> lk(g_rfx_mx);
+        if (pal_fs_seek(o->f, off, SEEK_SET) == 0) n = pal_fs_read(gbuf(buf), want, o->f);
+    }
+    uint32_t err = (n == 0 && want) ? 38u : 0u;        // ERROR_HANDLE_EOF
+    M32(ovl) = err ? 0xc0000011u : 0;                  // Internal: STATUS_END_OF_FILE / STATUS_SUCCESS
+    M32(ovl + 4) = (uint32_t)n;                        // InternalHigh: bytes transferred
+    t_apcs.push_back({fn, err, (uint32_t)n, ovl});
+    set_err(0);
+    RET(1, 5);
+}
+// runs the calling thread's queued completion routines (stdcall: error, bytes, OVERLAPPED*); true if any ran
+static bool run_apcs(FnvCpu& s)
+{
+    if (t_apcs.empty()) return false;
+    while (!t_apcs.empty())
+    {
+        std::vector<Apc> q;
+        q.swap(t_apcs);
+        for (const Apc& a : q)
+        {
+            uint32_t args[3] = {a.err, a.n, a.ovl};
+            fnv_guest_call(s, a.fn, args, 3);
+        }
+    }
+    return true;
 }
 void k_WriteFile(FnvCpu& s)
 {
@@ -1909,7 +2040,7 @@ const PalEntry kKernel[] = {
     {"FileTimeToLocalFileTime", k_FileTimeToLocalFileTime}, {"CompareFileTime", k_CompareFileTime},
     {"GetSystemTime", k_GetSystemTime}, {"GetLocalTime", k_GetLocalTime}, {"GetTimeZoneInformation", k_GetTimeZoneInformation},
     {"GetStdHandle", k_GetStdHandle}, {"GetFileType", k_GetFileType}, {"CreateFileA", k_CreateFileA},
-    {"ReadFile", k_ReadFile}, {"WriteFile", k_WriteFile}, {"SetFilePointer", k_SetFilePointer},
+    {"ReadFile", k_ReadFile}, {"ReadFileEx", k_ReadFileEx}, {"WriteFile", k_WriteFile}, {"SetFilePointer", k_SetFilePointer},
     {"GetFileSize", k_GetFileSize}, {"GetFileSizeEx", k_GetFileSizeEx}, {"FlushFileBuffers", k_FlushFileBuffers},
     {"SetEndOfFile", k_SetEndOfFile}, {"GetFileTime", k_GetFileTime}, {"GetFileAttributesA", k_GetFileAttributesA},
     {"CreateDirectoryA", k_CreateDirectoryA}, {"DeleteFileA", k_DeleteFileA}, {"MoveFileA", k_MoveFileA},

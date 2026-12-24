@@ -11,5 +11,6 @@ T_DETACH="systemd-run --unit=fnv-play --collect"
 T_DETACH_RESET="systemctl reset-failed fnv-play.service"
 T_VIDEO_ENV='XDG_RUNTIME_DIR=/var/run/0-runtime-dir WAYLAND_DISPLAY=wayland-1 SDL_VIDEODRIVER=wayland'
 T_GFX_API=vulkan                            # halves the renderer thread's per-draw cost (2026-12-17); gles is the fallback
+T_GFX_API_TES5=gles                       # Skyrim: GLES (Vulkan's buffer pool cost ~110 MB with it, 2026-12-23)
 T_VK_LIBPATH=""
 T_PAD_DBS=""                                # the binary's built-in mapping fits the H700 pad

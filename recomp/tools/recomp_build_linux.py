@@ -34,6 +34,12 @@ I686 = FNV_TARGET == 'i686'
 AARCH64 = FNV_TARGET == 'aarch64'
 # x86_64: a PC graphics build for on-screen tests (the 64-bit host layout of aarch64, the PC's own SDL2/EGL/GLES)
 X64 = FNV_TARGET == 'x86_64'
+# android: the runtime as a shared library (libfnvgame.so) for the Android launcher, which loads it at a reserved low
+# address (docs/android.md); NDK clang, bionic, arm64. FNV_GFX=1: the GLES front end over port/recomp/android_sdl.
+ANDROID = FNV_TARGET == 'android'
+ANDROID_API = os.environ.get('FNV_ANDROID_API', '29')
+NDK = Path(os.environ.get('ANDROID_NDK', '')) if os.environ.get('ANDROID_NDK') else (
+    sorted((Path.home() / 'Android/Sdk/ndk').glob('*'), key=lambda p: [int(x) for x in p.name.split('.') if x.isdigit()])[-1:] or [Path('/nonexistent')])[0]
 TRIPLE = 'aarch64-none-linux-gnu' if AARCH64 else 'arm-none-linux-gnueabihf'
 TC = Path(os.environ.get('FNV_ARM_TC', ROOT.parent / ('toolchains/arm-gnu-toolchain-15.2.rel1-x86_64-' + TRIPLE)))
 SYSROOT = TC / TRIPLE / 'libc'
@@ -46,16 +52,20 @@ GFX = os.environ.get('FNV_GFX') == '1'
 GFX_SYSROOT = Path(os.environ.get('FNV_GFX_SYSROOT', ROOT.parent / ('sysroot-aarch64-panfrost' if FNV_TARGET == 'aarch64' else 'sysroot-armhf')))
 HEADERS = [ROOT / 'port/recomp/fnv_recomp.h', ROOT / 'port/recomp/fnv_recomp_host.h', ROOT / 'port/runtime/fnv_lift_ops.h',
            ROOT / 'port/recomp/pal.h', ROOT / 'port/recomp/pal_com.h', OUT / 'import_table.inc', SHARED / 'com_tables.inc',
-           ROOT / 'port/recomp/pal_d3d9.h', ROOT / 'port/recomp/pal_sound.h', SHARED / 'd3d9_caps.inc']
+           ROOT / 'port/recomp/pal_d3d9.h', ROOT / 'port/recomp/pal_sound.h', SHARED / 'd3d9_caps.inc', ROOT / 'port/recomp/pal_compat.h', ROOT / 'port/recomp/android_sdl/SDL.h', ROOT / 'port/recomp/android_sdl/SDL_vulkan.h']
 PORT = ['fnv_recomp_rt.cpp', 'fnv_intrinsics.cpp', 'pal_kernel.cpp', 'pal_fs_std.cpp', 'pal_com.cpp', 'pal_user.cpp',
-        'pal_input.cpp', 'pal_start.cpp', 'pal_dsound.cpp', 'pal_d3d9.cpp', 'pal_d3dx.cpp', 'pal_dshow.cpp', 'host_linux.cpp',
+        'pal_input.cpp', 'pal_start.cpp', 'pal_dsound.cpp', 'pal_d3d9.cpp', 'pal_d3dx.cpp', 'pal_dshow.cpp', 'pal_xaudio2.cpp', 'host_linux.cpp',
         game.GAME + '_hooks.cpp']    # fnv_hooks.cpp: New Vegas's engine hooks; fo3_hooks.cpp: Fallout 3's (few so far)
 if GFX:
-    PORT += ['host_linux_gfx.cpp', 'gfx_gles.cpp', 'gfx_d3dbc.cpp', 'gfx_vk.cpp', 'gfx_vk_glsl.cpp']
+    PORT += ['host_linux_gfx.cpp', 'gfx_gles.cpp', 'gfx_d3dbc.cpp', 'gfx_vk.cpp', 'gfx_vk_glsl.cpp', 'gfx_shsrc.cpp']
 # the ETC2 encoder for textures missing from the pack (gfx_texpack.h): etcpak (BSD-3) in dl/etcpak, if present
 ETCPAK = ROOT.parent / 'dl/etcpak'
 FILE_CFLAGS = {}        # source name -> extra flags for it alone
+# the mesh simplifier for the decimated draws (pal_d3d9.cpp, FNV_DECIMATE): meshoptimizer (MIT) in dl/meshoptimizer, if present
+MESHOPT = ROOT.parent / 'dl/meshoptimizer/src'
+MESHOPT_SRCS = [MESHOPT / f for f in ('simplifier.cpp', 'allocator.cpp')] if (MESHOPT / 'simplifier.cpp').exists() else []
 EXTRA_SRCS = [ETCPAK / f for f in ('ProcessRGB.cpp', 'Tables.cpp', 'Dither.cpp')] if GFX and (ETCPAK / 'ProcessRGB.cpp').exists() else []
+EXTRA_SRCS += MESHOPT_SRCS
 # i686: the same program as a 32-bit x86 Linux process on the build machine, for debugging (fast, local data).
 # aarch64: the device's 64-bit userland. Linked low (LDFLAGS --image-base=0x20000000) so host statics and the glibc
 # brk heap stay below 4 GB and the guest u32 pointers the PAL stores stay lossless; NEON is baseline on aarch64.
@@ -63,6 +73,8 @@ if I686:
     TARGET = ['--target=i686-pc-linux-gnu', '-march=pentium4', '-msse2', '-mfpmath=sse']
 elif X64:
     TARGET = ['--target=x86_64-pc-linux-gnu', '-march=x86-64-v2']
+elif ANDROID:
+    TARGET = ['--target=aarch64-linux-android' + ANDROID_API, '-march=' + os.environ.get('FNV_MARCH', 'armv8.2-a')]
 elif AARCH64:
     # FNV_MCPU: the core to tune for (default cortex-a53: the H700; the RK3326 clone is cortex-a35, same ISA)
     TARGET = ['--target=aarch64-none-linux-gnu', '--sysroot=' + str(SYSROOT), '--gcc-toolchain=' + str(TC),
@@ -71,7 +83,7 @@ else:
     TARGET = ['--target=' + TRIPLE, '--sysroot=' + str(SYSROOT), '--gcc-toolchain=' + str(TC),
               '-mcpu=cortex-a53', '-mfpu=neon-fp-armv8', '-mfloat-abi=hard', '-marm']
 GCC = os.environ.get('FNV_CC') == 'gcc'
-CXX = 'clang++'
+CXX = str(NDK / 'toolchains/llvm/prebuilt/linux-x86_64/bin/clang++') if ANDROID else 'clang++'
 if GCC:
     if I686:
         raise SystemExit('FNV_CC=gcc: armhf/aarch64 only')
@@ -82,9 +94,23 @@ if GCC:
 CFLAGS = TARGET + [os.environ.get('FNV_OPT', '-O2'), '-fno-strict-aliasing', '-fwrapv', '-fno-delete-null-pointer-checks',
                    ] + ([] if GCC else ['-fno-strict-float-cast-overflow']) + ['-ffp-contract=off', '-fno-pie', '-fno-stack-protector', '-fno-stack-protector', '-c', '-w', '-pthread',
                    '-std=c++17', '-g1', '-I' + str(ROOT / 'port/recomp')]
+if ANDROID:      # position-independent (a shared library); the launcher picks its address
+    CFLAGS = [('-fPIC' if f == '-fno-pie' else f) for f in CFLAGS] + ['-DFNV_ANDROID=1']
 CFLAGS += [] if game.FNV else ['-DFNV_GAME_FO3=1'] if game.FO3 else ['-DFNV_GAME_TES5=1']
 CFLAGS += os.environ.get('FNV_CFLAGS', '').split()       # experiments, e.g. FNV_CFLAGS=-mthumb FNV_VARIANT=thumb
-if GFX and X64:
+if GFX and ANDROID:   # the front end over port/recomp/android_sdl (EGL, no SDL); Vulkan headers for gfx_vk.cpp
+    CFLAGS += ['-DFNV_GFX=1', '-isystem', str(ROOT / 'port/recomp/android_sdl'),
+               '-isystem', str(Path(os.environ.get('FNV_VULKAN_HEADERS', ROOT.parent / 'dl/Vulkan-Headers/include')))]
+    # Vulkan on Android: the platform's own surface code (VK_USE_PLATFORM_ANDROID_KHR: AHardwareBuffer import); the
+    # shader compiler from the NDK's glslang/SPIRV-Tools sources (tools/build_android_glslang.sh -> FNV_ANDROID_VK_ROOT,
+    # lib/*.a + inc/ with compatibility headers); without it the renderer only uses SPIR-V already in its disk cache
+    ANDROID_VK = Path(os.environ.get('FNV_ANDROID_VK_ROOT', ROOT.parent / 'android-vk'))
+    VK_GLSLANG = (ANDROID_VK / 'lib/libglslang.a').exists()
+    FILE_CFLAGS['gfx_vk.cpp'] = ['-DVK_USE_PLATFORM_ANDROID_KHR=1'] + (
+        ['-DFNV_VK_GLSLANG=1', '-isystem', str(ANDROID_VK / 'inc'), '-isystem', str(ANDROID_VK / 'inc/glslang')] if VK_GLSLANG else [])
+    if any(p.parent == ETCPAK for p in EXTRA_SRCS):
+        CFLAGS += ['-DFNV_ETCPAK=1', '-isystem', str(ETCPAK)]
+elif GFX and X64:
     CFLAGS += ['-DFNV_GFX=1', '-isystem', '/usr/include/SDL2']   # (not -isystem /usr/include: breaks libstdc++'s include_next)
     CFLAGS += ['-isystem', str(Path(os.environ.get('FNV_VULKAN_HEADERS', ROOT.parent / 'dl/Vulkan-Headers/include')))]
 elif GFX:
@@ -98,18 +124,24 @@ elif GFX:
     VK_GLSLANG = AARCH64 and (VK_SYSROOT / 'lib/libglslang.a').exists()
     if VK_GLSLANG:     # per-file flags: the other objects' keys stay as they were
         FILE_CFLAGS['gfx_vk.cpp'] = ['-DFNV_VK_GLSLANG=1', '-isystem', str(VK_SYSROOT / 'include')]
-    if EXTRA_SRCS:
+    if any(p.parent == ETCPAK for p in EXTRA_SRCS):
         CFLAGS += ['-DFNV_ETCPAK=1', '-isystem', str(ETCPAK)]
+if MESHOPT_SRCS:     # per-file: the lifted shards' keys stay as they were
+    FILE_CFLAGS['pal_d3d9.cpp'] = ['-DFNV_MESHOPT=1', '-isystem', str(MESHOPT)]
 LTO = os.environ.get('FNV_LTO') == '1'
 # i686 links fully static: the benchmark machine has no 32-bit userland
 LDFLAGS = TARGET + ['-fuse-ld=lld', '-no-pie', '-pthread'] + (['-static'] if I686 else ['-static-libstdc++', '-static-libgcc']) + [
                     # above the exe image and the fixed-address area's likely home; shared libraries go high
                     '-Wl,--image-base=0x20000000', '-Wl,-z,noexecstack', '-Wl,--gc-sections', '-Wl,--icf=safe']
+if ANDROID:
+    # 16 KB pages: required by Android 15 devices that use them; liblog for logcat
+    LDFLAGS = TARGET + ['-fuse-ld=lld', '-shared', '-static-libstdc++', '-Wl,-z,noexecstack', '-Wl,--gc-sections',
+                        '-Wl,--icf=safe', '-Wl,-z,max-page-size=16384', '-llog']
 # profile-ordered link: hot functions first (icache/iTLB). The device porch profile put this at +1.6% (28.2 -> 28.7);
 # the file lists mangled names, stale entries are ignored by lld. FNV_ORDER=<file> picks another, FNV_ORDER=0 off.
 # The default file is an armhf profile: aarch64 and PGO builds skip it, since an explicit ordering file makes lld drop
 # its own call-graph-profile sort (fed by PGO), which measured +0.7% over the armhf order on aarch64+PGO (29.67 vs 29.46).
-ORDER = os.environ.get('FNV_ORDER', '0' if (AARCH64 or os.environ.get('FNV_PGO')) else
+ORDER = os.environ.get('FNV_ORDER', '0' if (AARCH64 or ANDROID or os.environ.get('FNV_PGO')) else
                        str(ROOT.parent / 'profiles/porch_armhf.order'))
 if ORDER != '0' and Path(ORDER).exists() and '--symbol-ordering-file' not in os.environ.get('FNV_LDFLAGS', ''):
     LDFLAGS += ['-Wl,--symbol-ordering-file=' + ORDER]
@@ -143,7 +175,12 @@ if PGO:
         CFLAGS += ['-fprofile-use=' + prof, '-fprofile-correction']
     else:
         raise SystemExit('FNV_PGO: use "generate" or "use[=/path/merged.profdata]"')
-if GFX and X64:
+if GFX and ANDROID:
+    LDFLAGS += ['-lEGL', '-lGLESv3', '-landroid']
+    if VK_GLSLANG:
+        LDFLAGS += ['-L' + str(ANDROID_VK / 'lib'), '-lSPIRV', '-lglslang', '-lHLSL', '-lOSDependent', '-lOGLCompiler',
+                    '-lSPIRV-Tools-opt', '-lSPIRV-Tools']
+elif GFX and X64:
     LDFLAGS += ['-lSDL2', '-lEGL', '-lGLESv2']
 elif GFX:
     LDFLAGS += ['-L' + str(GFX_SYSROOT / 'lib'), '-Wl,-rpath-link,' + str(GFX_SYSROOT / 'lib'),
@@ -174,7 +211,7 @@ def compile_one(args):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--jobs', type=int, default=int(os.environ.get('FNV_JOBS', os.cpu_count())))
-    ap.add_argument('--out', type=Path, default=OUT / (('linux_i686' if I686 else 'linux_x86_64' if X64 else ('linux_aarch64' if AARCH64 else 'linux_armhf')) +
+    ap.add_argument('--out', type=Path, default=OUT / (('linux_i686' if I686 else 'android_arm64' if ANDROID else 'linux_x86_64' if X64 else ('linux_aarch64' if AARCH64 else 'linux_armhf')) +
                                                        ('_' + os.environ['FNV_VARIANT'] if os.environ.get('FNV_VARIANT') else '')))
     ap.add_argument('--only-port', action='store_true', help='compile the runtime/PAL/host only (no shards, no link)')
     a = ap.parse_args()
@@ -206,7 +243,7 @@ def main():
     print('compiled %d sources in %.0f s' % (len(jobs), time.time() - t0), flush=True)
     if a.only_port:
         return
-    exe = a.out / 'fnv_linux'
+    exe = a.out / ('libfnvgame.so' if ANDROID else 'fnv_linux')
     objs = sorted(str(j[1]) for j in jobs)
     r = subprocess.run([CXX] + LDFLAGS + os.environ.get('FNV_LDFLAGS', '').split() + objs + ['-o', str(exe)],
                        capture_output=True, text=True, errors='replace')

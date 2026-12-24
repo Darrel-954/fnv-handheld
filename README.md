@@ -1,4 +1,4 @@
-# Fallout: New Vegas and Fallout 3 on ARM Linux handhelds (RG35XX Pro / H700 and R36S clones)
+# Fallout: New Vegas, Fallout 3 and Skyrim on ARM Linux handhelds (RG35XX Pro / H700 and R36S clones)
 
 **This port was vibecoded: it was written with AI assistance, mainly by Claude (Anthropic), with some secondary work
 by Qwen 4 A3B.**
@@ -23,8 +23,9 @@ into a folder you copy to the SD card. Everything it generates stays on your mac
 **R36S clones** (Rockchip RK3326, ArkOS) are also supported, with the same build script: it asks which device and
 distribution you have (see **R36S clones** below).
 
-**Fallout 3** (Steam Game of the Year Edition) builds with the same script and runtime: the first question is which
-game. It is newer and less tested than New Vegas; see **Fallout 3** below.
+**Fallout 3** (Steam Game of the Year Edition) and **Skyrim** (the 2011 edition with its three DLC, not Special
+Edition) build with the same script and runtime: the first question is which game. Both are newer and less tested than
+New Vegas; see **Fallout 3** and **Skyrim** below.
 
 ## Installing: three steps
 
@@ -35,7 +36,7 @@ The game folder takes about 11 GB on the games partition. Other H700 devices (RG
 RG CubeXX, RG34XX) should work like the RG35XX Pro, but only the Pro has been tested.
 
 1. **Build on your PC.** Run `./build.sh` (Linux) or `build.bat` (Windows, see [WINDOWS.md](WINDOWS.md)). It asks
-   which game (Fallout: New Vegas or Fallout 3), which device and distribution you have, then where your copy of the
+   which game (Fallout: New Vegas, Fallout 3 or Skyrim), which device and distribution you have, then where your copy of the
    game is installed, and writes the finished files to `output/`.
 2. **Copy to the SD card yourself.** Put `output/Fallout New Vegas.sh` and `output/fnv/` into the `roms/ports` folder
    of the device's games partition (or let `build.sh --deploy` copy them over ssh).
@@ -75,8 +76,9 @@ cd fnv-handheld
 ./build.sh
 ```
 
-It first asks which game you are building: 1) Fallout: New Vegas or 2) Fallout 3 (`--game fnv` / `--game fo3`
-answers without the menu; the rest of this section describes New Vegas, see **Fallout 3** for what differs).
+It first asks which game you are building: 1) Fallout: New Vegas, 2) Fallout 3 or 3) Skyrim (`--game fnv` /
+`--game fo3` / `--game tes5` answers without the menu; the rest of this section describes New Vegas, see **Fallout 3**
+and **Skyrim** for what differs).
 
 It looks for the game in your Steam libraries and asks you to confirm, or to type the folder (in Steam: right-click
 the game > Manage > Browse local files). You can also pass the folder: `./build.sh "/path/to/Fallout New Vegas"`
@@ -289,6 +291,34 @@ the Fallout 3 folder). Everything else works as for New Vegas, with these differ
 - **Status:** newer and less tested than New Vegas. Tested: the main menu, a new game through the vault, Megaton
   and VATS on the RG35XX Pro (base game), and the main menu on an R36S clone with all DLC. Fallout 3 runs slower than
   New Vegas on the same device (its renderer draws hidden water, among other things).
+
+## Skyrim
+
+`./build.sh` (or `build.bat`) builds Skyrim when you answer **3** to the first question (or pass `--game tes5`, or the
+Skyrim folder). Everything else works as for New Vegas, with these differences:
+
+- **Your copy:** The Elder Scrolls V: Skyrim from Steam, the **2011 edition** (`TESV.exe` 1.9.32.0.8, the final patch;
+  Legendary Edition is the same files) with Dawnguard, Hearthfire and Dragonborn. **Special Edition and Anniversary
+  Edition do not work** (a different, 64-bit DirectX 11 game). Steamless removes the Steam DRM wrapper, as for New
+  Vegas; the build checks the exe's hash and stops on any other exe. In Steam: right-click Skyrim > Properties >
+  Installed Files > Verify integrity if the hash does not match.
+- **Result:** `output/Skyrim.sh` and `output/skyrim/` (about 9 GB, voices included), next to the other games' files.
+  Copy them to `roms/ports` like New Vegas's: `ports/Skyrim.sh` and `ports/skyrim/`. Settings and saves are in
+  `skyrim/docs/My Games/Skyrim/`; the INI files are made on the first start from `Skyrim_default.ini` and the port's
+  low preset.
+- **Build:** -O2 with profile-guided optimisation from Skyrim play on the RG35XX Pro (`profiles/tes5.proftext`). The
+  texture pack is about 2.7 GB; `Skyrim - Textures.bsa` is cut to its small levels (`Skyrim - Textures_s.bsa`) and the
+  rest streams from the pack with a 32 MB budget. The build also adds the port's options to System > Settings >
+  Display (Resolution, Interface Size, FPS Limit, FPS Counter, Draw Distance) by patching the Journal menu from your
+  `Skyrim - Interface.bsa` into `Data/Interface/quest_journal.swf`. A shader list (`profiles/tes5.glprograms.txt`: the
+  game's shader hashes, found by a tour of every cell) goes in as `glprograms.txt`: with GLES the game compiles those
+  shaders in the background from the main menu on, instead of while you play.
+- **Renderer:** Vulkan on the R36S (ArkOS), GLES on the RG35XX Pro (Vulkan's buffer pool cost ~110 MB there).
+- **Status:** a newer, experimental port, playable with the lowest settings: about 17-30 fps on the RG35XX Pro
+  (Mali blob) and 18-21 fps on an R36S clone (dArkOS, Vulkan), 640x480 interface with the world at 320x240. The first start takes
+  about a minute to the main menu (the game reading its plugins). Tested: the
+  main menu, saves with all DLC, combat, shouts, the map, voices. Known: the first shout after each start pauses
+  briefly; the world map pans only from its corners.
 
 ## Troubleshooting
 
