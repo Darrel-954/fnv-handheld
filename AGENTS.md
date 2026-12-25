@@ -37,7 +37,8 @@ with rumble. No video playback (Bink is skipped).
   the H700 Strip), `FNV_HIGHP_FORCE=<hash>,...` forces single shaders (the logs print each flagged shader's hash).
 - Known issues: an intermittent Havok island-sort race on cell changes (mitigated by the `FNV_HAVOK_STRIP` island
   filter, default on); occasional NPC ground bobbing; the R6025 abort with a full PC `FalloutPrefs.ini`; dashed lines
-  across the sky at Novac (image space on).
+  across the sky at Novac (image space on); Skyrim's world map under Vulkan: pale, terrain under fog/sky colour, ~14x12 px
+  black holes from the depth-of-field pass (GLES correct; not the depth elision or occlusion; to debug).
 
 ## Layout
 

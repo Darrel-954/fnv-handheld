@@ -341,7 +341,8 @@ Skyrim folder). What differs from New Vegas:
   (Mali blob) and 18-21 fps on an R36S clone (dArkOS, Vulkan), 640x480 interface with the world at 320x240. The first
   start takes about a minute to the main menu (the game reading its plugins). Tested: the main menu, saves with all
   DLC, combat, shouts, the map, voices. Known: the first shout after each start pauses briefly; the world map pans
-  only from its corners; the intro movie is black (no video playback).
+  only from its corners; with Vulkan the world map looks pale and hazy with small black squares (GLES draws it
+  correctly: switch Renderer to OpenGL ES if it bothers you); the intro movie is black (no video playback).
 
 ## Troubleshooting
 
