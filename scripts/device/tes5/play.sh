@@ -19,8 +19,9 @@ eval "export $T_VIDEO_ENV"
 # started as a system unit with no login session, the user's runtime folder may not exist
 [ -n "$XDG_RUNTIME_DIR" ] && [ ! -d "$XDG_RUNTIME_DIR" ] && { XDG_RUNTIME_DIR=/tmp/fnv-xdg-$(id -u); mkdir -p -m 700 "$XDG_RUNTIME_DIR"; }
 # the renderer: target.conf's T_GFX_API_TES5 when the device runs Skyrim differently from the Fallouts (the RG35XX Pro:
-# GLES, Vulkan's buffer pool cost ~110 MB with Skyrim), else T_GFX_API. FNV_GFX_API=gles|vulkan overrides.
-export FNV_GFX_API=${FNV_GFX_API:-${T_GFX_API_TES5:-${T_GFX_API:-gles}}}
+# GLES: Vulkan is slower there), else T_GFX_API: the default, unless the Display menu's Renderer (port.ini renderer=)
+# picks one. FNV_GFX_API=gles|vulkan set by the user overrides both.
+export FNV_GFX_API_DEFAULT=${T_GFX_API_TES5:-${T_GFX_API:-gles}}
 # ETC2 texture pack + the streamed texture archive (Skyrim - Textures cut to its <= 64 px levels, the rest streamed from
 # the pack; the DLC archives in Data are cut the same way): Skyrim's archive list with Textures_s in place of Textures.
 # Streaming budget 32 MB (FNV_TEX_BUDGET_MB): the 1 GB handhelds' setting (the H700 filled 64 MB; 32 by request).

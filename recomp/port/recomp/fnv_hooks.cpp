@@ -3967,6 +3967,21 @@ void counter_callback(FnvCpu& s)   // cdecl(option); value 0 = Off, 1 = On
     }
     hret(s, 0, 0);
 }
+void renderer_callback(FnvCpu& s)   // cdecl(option); value 0 = OpenGL ES, 1 = Vulkan (port.ini renderer, next start)
+{
+    uint32_t opt = M32(s.esp + 4);
+    if (in_menu_change())
+    {
+        int want = M32(opt + 0x14) == 1;
+        if (want != pal_renderer_value()) pal_renderer_set(want);
+    }
+    else
+    {
+        M32(opt + 0x14) = (uint32_t)pal_renderer_value();
+        M32(opt + 0x18) = 1;
+    }
+    hret(s, 0, 0);
+}
 }  // namespace fpsopt
 
 int fnv_fps_cap()
@@ -4201,7 +4216,7 @@ void f_007cc6e0_orig(FnvCpu& s);
 void f_007cc6e0(FnvCpu& s)
 {
     f_007cc6e0_orig(s);   // pops its own return address
-    static uint32_t cb_is, cb_lt, cb_dd, cb_cap, cb_fc, cb_res, cb_sd, cb_aa;
+    static uint32_t cb_is, cb_lt, cb_dd, cb_cap, cb_fc, cb_res, cb_sd, cb_aa, cb_api;
     if (!cb_is) cb_is = fnv_host_register("ImageSpaceOption", imgspace::option_callback);
     if (!cb_lt) cb_lt = fnv_host_register("InteriorLightingOption", lightcap::option_callback);
     if (!cb_dd) cb_dd = fnv_host_register("DrawDistanceOption", drawdist::option_callback);
@@ -4210,6 +4225,7 @@ void f_007cc6e0(FnvCpu& s)
     if (!cb_fc) cb_fc = fnv_host_register("FpsCounterOption", fpsopt::counter_callback);
     if (!cb_res) cb_res = fnv_host_register("ResolutionOption", resopt::callback);
     if (!cb_aa) cb_aa = fnv_host_register("AntiAliasingOption", aaopt::callback);
+    if (!cb_api) cb_api = fnv_host_register("RendererOption", fpsopt::renderer_callback);
     add_display_option(s, "Image Space", "On", "Menus", cb_is, "Off");
     add_display_option(s, "Interior Lighting", "Full", "Fast", cb_lt);
     add_display_option(s, "Draw Distance", "Full", "Far", cb_dd, "Medium", "Near", "Very Near");
@@ -4220,6 +4236,7 @@ void f_007cc6e0(FnvCpu& s)
     add_display_option(s, "FPS Counter", nullptr, nullptr, cb_fc);
     add_choice_option(s, "Resolution", cb_res, resopt::g_list);
     add_display_option(s, "Anti-aliasing", "Off", "FXAA", cb_aa);
+    if (pal_renderer_offered()) add_display_option(s, "Renderer", "OpenGL ES", "Vulkan", cb_api);   // used at the next start (longer labels overlap the value)
 }
 
 // ---- render pass statistics (FNV_PASS_LOG=<frame>) -----------------------------------------------------------------

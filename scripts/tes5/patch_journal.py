@@ -18,6 +18,8 @@ ENTRIES = [   # (label, movieType 0 slider / 1 stepper / 2 on-off, options) in m
     ("FPS Limit", 1, ["20", "30", "60"]),
     ("FPS Counter", 2, None),
     ("Draw Distance", 1, ["Full", "Far", "Medium", "Near", "Very Near"]),
+    ("Renderer (next start)", 1, ["OpenGL ES", "Vulkan"]),
+    ("Extra Worker Thread", 2, None),
 ]
 GAME_COUNT = 13
 

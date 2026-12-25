@@ -24,6 +24,29 @@ extern PalDisplay g_pal_display;              // pal_d3d9.cpp
 
 struct PalRes { int w, h; };
 
+// ---- Renderer option (the three games' Display menus, user 2026-12-25: "make Vulkan/GL a toggle in the display options
+// in every game"): port.ini renderer=vulkan|gles, used at the next start (host_linux_gfx.cpp pick_api: an explicit
+// FNV_GFX_API first, then port.ini, then the launcher's FNV_GFX_API_DEFAULT, then the driver). g_pal_gfx_api: the
+// running renderer (0 GLES, 1 Vulkan), set by the front end; -1 = no choice on this host (the option is not offered).
+namespace portini { const char* get(const char* key); void set(const char* key, const char* value); }   // the hooks file
+extern std::atomic<int> g_pal_gfx_api;        // pal_d3d9.cpp
+inline bool pal_renderer_offered() { return g_pal_gfx_api.load(std::memory_order_acquire) >= 0; }
+// the menu's value: 1 = Vulkan, 0 = OpenGL ES (the saved choice, else the running renderer)
+inline int pal_renderer_value()
+{
+    if (const char* v = portini::get("renderer")) if (*v) return strcmp(v, "gles") != 0;
+    return g_pal_gfx_api.load(std::memory_order_acquire) > 0;
+}
+inline void pal_renderer_set(int vulkan)
+{
+    portini::set("renderer", vulkan ? "vulkan" : "gles");
+    char b[160];
+    snprintf(b, sizeof b, "[settings] renderer %s at the next start%s\n", vulkan ? "vulkan" : "gles",
+             getenv("FNV_GFX_API") && *getenv("FNV_GFX_API") ? " (FNV_GFX_API is set and takes precedence)" : "");
+    extern void fnv_host_log(const char*);
+    fnv_host_log(b);
+}
+
 inline bool pal_parse_res(const char* s, int& w, int& h)
 {
     int a = 0, b = 0;

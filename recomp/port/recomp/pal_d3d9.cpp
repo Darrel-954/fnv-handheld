@@ -2286,6 +2286,7 @@ void pal_d3d9_shader_package(const char* path)
 uint32_t g_pal_world_w, g_pal_world_h;
 #include "pal_display.h"
 PalDisplay g_pal_display;   // pal_display.h: filled by the front end when its window opens
+std::atomic<int> g_pal_gfx_api{-1};   // pal_display.h: the running renderer (0 GLES, 1 Vulkan; -1 no choice here)
 void pal_d3d9_dbg_tint(uint32_t rgba)
 {
 #ifndef __EMSCRIPTEN__

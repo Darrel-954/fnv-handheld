@@ -507,6 +507,23 @@ struct Vk
     }
     int pncolor = 0;
     uint32_t pclear = 0;                    // bit i: colour i load-op clear; 16 depth, 32 stencil
+    // Depth/stencil load/store elision (2026-12-25; FNV_VK_DEPTH_NONE=0 off; needs VK_KHR/EXT_load_store_op_none):
+    // Skyrim keeps its depth surface bound through image-space passes that never test or write it, and every pass
+    // loaded and stored it (an upper-bound test, FNV_VK_DEPTH_DISCARD, was +5-8% on the H700). A pass's depth mode
+    // comes from its first draw: 0 load + store (a draw writes depth or stencil, or depth is cleared), 1 load +
+    // STORE_OP_NONE (draws only test), 2 LOAD_OP_NONE + STORE_OP_NONE (no draw touches it). A later draw that needs
+    // more ends the pass and continues in a stronger mode (the depth contents are intact in memory: nothing was written).
+    bool ds_none = false;                   // the extension is enabled
+    int pdmode = 0;                         // the open pass's depth mode
+    uint64_t dpass[3] = {}, dsplits = 0;    // passes per mode, mode upgrades
+    // what each pass needed last frame (key: its order in the frame + its attachments; the frames repeat): a pass
+    // starts in that mode, so the first draw alone (a sky or a full-screen quad before depth-tested geometry) does not
+    // make it split; a wrong guess still splits (correct either way)
+    std::unordered_map<uint64_t, uint8_t> dhist;
+    uint64_t pdkey = 0;                     // the open pass's history key
+    uint32_t pdidx = 0;                     // passes begun this frame (continuations after an upgrade excluded)
+    uint8_t pdseen = 0;                     // what the open pass's operations needed so far
+    bool pdcont = false;                    // the next begin_pass continues an upgraded pass
     VkClearValue pclear_val[5] = {};
     VkRenderPass prp_compat = VK_NULL_HANDLE;
     std::map<std::vector<uint32_t>, VkRenderPass> render_passes;
@@ -1186,6 +1203,7 @@ struct Vk
     // ---- frames -------------------------------------------------------------------------------------------------------
     void begin_frame()
     {
+        pdidx = 0;   // depth-mode history keys count passes from the frame's start
         collect_shaders();
         pj_collect();
         warm_step();
@@ -2208,16 +2226,17 @@ struct Vk
         return d->img ? d.get() : nullptr;
     }
     // attachments: [0..3] colour, 4 depth; `clear` bits as pclear
-    VkRenderPass render_pass(Tex* const* att, int ncolor, uint32_t clear)
+    VkRenderPass render_pass(Tex* const* att, int ncolor, uint32_t clear, int dmode = 0)
     {
         uint32_t fmt[5];
         for (int i = 0; i < 5; ++i) fmt[i] = att[i] ? (uint32_t)att[i]->format : 0;
-        return render_pass_fmt(fmt, ncolor, clear);
+        return render_pass_fmt(fmt, ncolor, clear, dmode);
     }
-    // by attachment formats (0 = none): pipeline list records name their pass this way
-    VkRenderPass render_pass_fmt(const uint32_t* fmt, int ncolor, uint32_t clear)
+    // by attachment formats (0 = none): pipeline list records name their pass this way. dmode: the depth mode (pdmode;
+    // load/store ops do not affect render pass compatibility, so pipelines and framebuffers made with mode 0 fit)
+    VkRenderPass render_pass_fmt(const uint32_t* fmt, int ncolor, uint32_t clear, int dmode = 0)
     {
-        std::vector<uint32_t> key = {(uint32_t)ncolor, clear};
+        std::vector<uint32_t> key = {(uint32_t)ncolor, clear | (uint32_t)dmode << 8};
         for (int i = 0; i < 5; ++i) key.push_back(fmt[i]);
         auto it = render_passes.find(key);
         if (it != render_passes.end()) return it->second;
@@ -2237,9 +2256,12 @@ struct Vk
             // FNV_VK_DEPTH_DISCARD=1 (measurement only: later passes that load depth see garbage): what the depth and
             // stencil write-back at the end of every pass costs
             static const bool ddis = getenv("FNV_VK_DEPTH_DISCARD") && atoi(getenv("FNV_VK_DEPTH_DISCARD"));
-            const VkAttachmentStoreOp dst = ddis ? VK_ATTACHMENT_STORE_OP_DONT_CARE : VK_ATTACHMENT_STORE_OP_STORE;
-            ad[n] = {0, (VkFormat)fmt[4], VK_SAMPLE_COUNT_1_BIT, clear & 16 ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD,
-                     dst, clear & 32 ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD,
+            const VkAttachmentLoadOp kLoadNone = (VkAttachmentLoadOp)1000400000;     // VK_ATTACHMENT_LOAD_OP_NONE_KHR
+            const VkAttachmentStoreOp kStoreNone = (VkAttachmentStoreOp)1000301000;  // VK_ATTACHMENT_STORE_OP_NONE
+            const VkAttachmentStoreOp dst = ddis ? VK_ATTACHMENT_STORE_OP_DONT_CARE : dmode ? kStoreNone : VK_ATTACHMENT_STORE_OP_STORE;
+            const VkAttachmentLoadOp dld = dmode == 2 ? kLoadNone : VK_ATTACHMENT_LOAD_OP_LOAD;
+            ad[n] = {0, (VkFormat)fmt[4], VK_SAMPLE_COUNT_1_BIT, clear & 16 ? VK_ATTACHMENT_LOAD_OP_CLEAR : dld,
+                     dst, clear & 32 ? VK_ATTACHMENT_LOAD_OP_CLEAR : dld,
                      dst, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
                      VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL};
             dref = {n++, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL};
@@ -2308,7 +2330,9 @@ struct Vk
         pstate = P_PENDING;
         return true;
     }
-    void begin_pass()
+    // dneed: what the first operation does with depth/stencil (bit0 tests it, bit1 writes it); 3 (the default) for
+    // anything not known to leave it alone
+    void begin_pass(uint32_t dneed = 3)
     {
         if (pstate != P_PENDING) return;
         VkCommandBuffer cb = main_cb();
@@ -2333,12 +2357,26 @@ struct Vk
                                  VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
                              0, 1, &mb, 0, nullptr, 0, nullptr);
         prp_compat = render_pass(patt, pncolor, 0);
-        VkRenderPass rp = pclear ? render_pass(patt, pncolor, pclear) : prp_compat;
+        if (ds_none && patt[4])
+        {
+            if (!pdcont)
+            {
+                pdkey = (uint64_t)pdidx++ << 48 ^ (uint64_t)patt[4]->id << 24 ^ (patt[0] ? (uint64_t)patt[0]->id : 0) ^ (uint64_t)pncolor << 44;
+                pdseen = 0;
+                auto it = dhist.find(pdkey);
+                if (it != dhist.end()) dneed |= it->second;
+            }
+            pdseen |= (uint8_t)dneed | ((pclear & 48) ? 2 : 0);
+        }
+        pdcont = false;
+        pdmode = !ds_none || !patt[4] || (pclear & 48) || (dneed & 2) ? 0 : dneed & 1 ? 1 : 2;
+        if (patt[4]) ++dpass[pdmode];
+        VkRenderPass rp = pclear || pdmode ? render_pass(patt, pncolor, pclear, pdmode) : prp_compat;
         if (vkt)
         {
             char lb[96];
             snprintf(lb, sizeof lb, "pass %s%u %ux%u %dc%s%s clear %c%c%c", tpass_in_frame >= 12 ? ">=" : "#",
-                     std::min(tpass_in_frame, 12u), pw, ph, pncolor, patt[4] ? "+d" : "",
+                     std::min(tpass_in_frame, 12u), pw, ph, pncolor, patt[4] ? (pdmode == 2 ? "+d(none)" : pdmode ? "+d(test)" : "+d") : "",
                      pncolor && patt[0] && patt[0]->id == 1 ? " back" : "", pclear & 15 ? 'C' : '-', pclear & 16 ? 'D' : '-',
                      pclear & 32 ? 'S' : '-');
             tcur = std::string(lb) + " rt" + std::to_string(patt[0] ? patt[0]->id : 0);
@@ -2373,9 +2411,10 @@ struct Vk
     }
     void close_pass()
     {
-        if (pstate == P_PENDING && pclear) begin_pass();       // clears with nothing drawn after them
+        if (pstate == P_PENDING && pclear) begin_pass(0);      // clears with nothing drawn after them (a depth clear: mode 0)
         if (pstate == P_OPEN)
         {
+            if (ds_none && patt[4]) { if (dhist.size() > 8192) dhist.clear(); dhist[pdkey] = pdseen; }
             vkCmdEndRenderPass(main_cb());
             if (vkt)
             {
@@ -2424,7 +2463,12 @@ struct Vk
             return;
         }
         ++clears_partial;
-        begin_pass();
+        if (pstate == P_OPEN && patt[4] && (bits & 48))   // a depth write
+        {
+            pdseen |= 2;
+            if (pdmode) { close_pass(); ++dsplits; target_pass(); pdcont = true; }
+        }
+        begin_pass(bits & 48 ? 3 : 0);
         VkClearAttachment ca[5];
         uint32_t n = 0;
         for (int i = 0; i < 4; ++i) if (bits & (1u << i)) ca[n++] = {VK_IMAGE_ASPECT_COLOR_BIT, (uint32_t)i, col};
@@ -2676,7 +2720,20 @@ struct Vk
                     barrier(main_cb(), t, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_SHADER_READ_BIT,
                             VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
         }
-        begin_pass();
+        // what this draw does with depth/stencil (as the pipeline below: no depth write without the test; stencil
+        // counts as a write); an open pass whose depth mode is too weak for it ends and continues in a stronger one
+        uint32_t dneed = 0;
+        if (patt[4])
+        {
+            bool zt = rs[RS_ZENABLE] != 0, st = rs[RS_STENCILENABLE] && (patt[4]->aspect() & VK_IMAGE_ASPECT_STENCIL_BIT);
+            dneed = (zt || st ? 1u : 0u) | ((zt && rs[RS_ZWRITEENABLE]) || st ? 2u : 0u);
+        }
+        if (pstate == P_OPEN && patt[4])
+        {
+            pdseen |= (uint8_t)dneed;
+            if (pdmode && ((dneed & 2) || ((dneed & 1) && pdmode == 2))) { close_pass(); ++dsplits; target_pass(); pdcont = true; }
+        }
+        begin_pass(dneed);
         VkCommandBuffer cb = main_cb();
 
         // vertex input
@@ -4057,6 +4114,9 @@ void Vk::present()
              (unsigned long long)serial, (unsigned long long)draws, (unsigned long long)drawn, (unsigned long long)skip_ff,
              (unsigned long long)skip_prog, (unsigned long long)skip_other, (unsigned long long)pass_begins,
              (unsigned long long)pass_breaks, pipelines.size(), pipe_ms, (unsigned long long)clears, (unsigned long long)clears_partial);
+        if (ds_none)
+            vlog("[vk] depth passes: %llu load+store, %llu test only, %llu untouched; %llu upgraded mid-pass\n",
+                 (unsigned long long)dpass[0], (unsigned long long)dpass[1], (unsigned long long)dpass[2], (unsigned long long)dsplits);
         if (warm_total || async_built || async_skips)
             vlog("[vk] pipeline worker: warm %llu/%llu built (%.0f ms), %llu present, %zu pending; async %llu built (%.0f ms), %llu draws "
                  "skipped; %llu duplicates\n", (unsigned long long)warm_built, (unsigned long long)warm_total, warm_ms,
@@ -4238,6 +4298,29 @@ Vk* vk_create(SDL_Window* win, int window_w, int window_h)
             vlog("[vk] no AHardwareBuffer import: frames cannot reach the app\n");
     }
 #endif
+    // depth/stencil load/store elision (pdmode): LOAD_OP_NONE / STORE_OP_NONE from VK_KHR_load_store_op_none (or the
+    // EXT, same values); FNV_VK_DEPTH_NONE=0 keeps every depth attachment LOAD + STORE
+    if (!(getenv("FNV_VK_DEPTH_NONE") && !atoi(getenv("FNV_VK_DEPTH_NONE"))))
+    {
+        auto enum_ext = (PFN_vkEnumerateDeviceExtensionProperties)gipa(v->inst, "vkEnumerateDeviceExtensionProperties");
+        if (enum_ext)
+        {
+            uint32_t n = 0;
+            enum_ext(v->pd, nullptr, &n, nullptr);
+            std::vector<VkExtensionProperties> e(n);
+            enum_ext(v->pd, nullptr, &n, e.data());
+            const char* pick = nullptr;
+            for (const char* want : {"VK_KHR_load_store_op_none", "VK_EXT_load_store_op_none"})
+                for (auto& x : e)
+                    if (!pick && !strcmp(x.extensionName, want)) pick = want;
+            if (pick && ndext < sizeof dext / sizeof dext[0])
+            {
+                dext[ndext++] = pick;
+                v->ds_none = true;
+            }
+            vlog("[vk] depth load/store elision: %s\n", pick ? pick : "no load_store_op_none extension: off");
+        }
+    }
     // extended dynamic state (1 and, for the depth-bias enable, 2) where the driver has both extension and feature
     VkPhysicalDeviceExtendedDynamicStateFeaturesEXT f_eds{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_FEATURES_EXT};
     VkPhysicalDeviceExtendedDynamicState2FeaturesEXT f_eds2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_2_FEATURES_EXT};

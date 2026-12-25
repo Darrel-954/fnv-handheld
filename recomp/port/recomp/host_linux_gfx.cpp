@@ -39,15 +39,27 @@ namespace {
 SDL_Window* g_win;
 SDL_GLContext g_ctx;
 int g_win_w = 640, g_win_h = 480;
-// the renderer: FNV_GFX_API=vulkan (gfx_vk.cpp) or gles (gfx_gles.cpp). Vulkan is the default with the Mali blob on
-// both handhelds (user request 2026-12-17; it halves the renderer thread's per-draw cost): its ICD file
-// (/usr/share/vulkan/icd.d/mali.json) or FNV_GFX_API=vulkan; the launchers set it. Without the blob (stock ROCKNIX,
-// Mesa Panfrost: PanVK untested) GLES. A Vulkan window or device that cannot be made falls back to GLES.
-bool g_vulkan = [] {
+// the renderer: Vulkan (gfx_vk.cpp) or GLES (gfx_gles.cpp), chosen when the window opens (pick_api; port.ini is
+// readable by then): an explicit FNV_GFX_API=vulkan|gles (tests), else the Display menu's Renderer (port.ini
+// renderer=, pal_display.h), else the launcher's per-device default FNV_GFX_API_DEFAULT (target.conf: the RG35XX Pro
+// runs Skyrim on GLES), else Vulkan where the Mali blob's ICD file is (/usr/share/vulkan/icd.d/mali.json; user request
+// 2026-12-17). Without the blob (stock ROCKNIX, Mesa Panfrost: PanVK untested) GLES. A Vulkan window or device that
+// cannot be made falls back to GLES.
+void glog(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
+bool g_vulkan = false;
+void pick_api()
+{
+    static bool picked;
+    if (picked) return;
+    picked = true;
+    const char* src = "FNV_GFX_API";
     const char* a = getenv("FNV_GFX_API");
-    if (a && *a) return strcmp(a, "gles") != 0;
-    return access("/usr/share/vulkan/icd.d/mali.json", R_OK) == 0;
-}();
+    if (!a || !*a) { a = portini::get("renderer"); src = "port.ini renderer"; }
+    if (!a || !*a) { a = getenv("FNV_GFX_API_DEFAULT"); src = "launcher default"; }
+    if (a && *a) g_vulkan = strcmp(a, "gles") != 0;
+    else { g_vulkan = access("/usr/share/vulkan/icd.d/mali.json", R_OK) == 0; src = "driver"; }
+    glog("[gfx] renderer %s (%s)\n", g_vulkan ? "vulkan" : "gles", src);
+}
 
 void glog(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
 void glog(const char* fmt, ...)
@@ -180,6 +192,7 @@ static void pick_win_size()
 }
 bool open_gfx_window()
 {
+    pick_api();
     if (g_vulkan)
     {
         // the Mali blob's ICD (the loader would also find PanVK's); its Wayland surfaces come from the WSI layer
@@ -631,6 +644,7 @@ void renderer_thread(void*)
         }
     }
     if (!vk) gl = gles_create(g_win_w, g_win_h);
+    g_pal_gfx_api.store(vk ? 1 : 0, std::memory_order_release);   // the Display menus' Renderer option (pal_display.h)
     D3dRing* r = pal_d3d_ring();
     pthread_setname_np(pthread_self(), "gfx");
     // where the renderer thread's time goes, logged every 300 frames: waiting for packets, the Present blit + swap,

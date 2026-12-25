@@ -1413,6 +1413,10 @@ void counter_callback(FnvCpu& s)
         portini::set("fpscounter", i ? "on" : "off"); settings::note("fps counter", i ? "on" : "off");
     });
 }
+void renderer_callback(FnvCpu& s)   // 0 = OpenGL ES, 1 = Vulkan (port.ini renderer, next start: pal_display.h)
+{
+    settings::choice<2>(s, pal_renderer_value(), [](int i) { if (i != pal_renderer_value()) pal_renderer_set(i); });
+}
 }  // namespace fpsopt
 int fnv_fps_cap()
 {
@@ -1602,7 +1606,8 @@ void f_009677f0(FnvCpu& s)   // StartMenu::CreateMenuElements (cdecl): the port'
                           cb_fc = fnv_host_register("FO3FpsCounterOption", fpsopt::counter_callback),
                           cb_res = fnv_host_register("FO3ResolutionOption", resopt::callback),
                           cb_aa = fnv_host_register("FO3AntiAliasingOption", aaopt::callback),
-                          cb_is = fnv_host_register("FO3ImageSpaceOption", imgspace_callback);
+                          cb_is = fnv_host_register("FO3ImageSpaceOption", imgspace_callback),
+                          cb_api = fnv_host_register("FO3RendererOption", fpsopt::renderer_callback);
     add_display_option(s, "Interior Lighting", cb_lt, "Full", "Fast");
     add_display_option(s, "Draw Distance", cb_dd, "Full", "Far", "Medium", "Near", "Very Near");
     fpsopt::g_list.build_fps(fpsopt::cap());
@@ -1611,6 +1616,7 @@ void f_009677f0(FnvCpu& s)   // StartMenu::CreateMenuElements (cdecl): the port'
     add_display_option(s, "FPS Counter", cb_fc, "Off", "On");
     add_choice_option(s, "Resolution", cb_res, resopt::g_list);
     add_display_option(s, "Anti-aliasing", cb_aa, "Off", "FXAA");
+    if (pal_renderer_offered()) add_display_option(s, "Renderer", cb_api, "OpenGL ES", "Vulkan");   // used at the next start
 }
 
 // ---- Texture Size = the texture streaming budget (gfx_stream.h; New Vegas: fnv_hooks.cpp texpool) -------------------

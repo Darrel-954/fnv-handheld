@@ -17,6 +17,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <climits>
 #include <exception>
 #if defined(__GLIBC__) && !defined(FNV_ANDROID)
 #include <execinfo.h>
@@ -105,6 +106,218 @@ void mem_kb(long* rss, long* swap)
         fclose(f);
     }
 }
+
+// ---- "[sys]" log line (2026-12-25, user: the New Vegas sync-wait regression was only found by watching the CPU clock
+// drop): CPU clock, CPU use, this process's CPU use, GPU clock and use, memory-bus clock and use, temperatures; each an
+// average over the interval since the previous line (time_in_state / trans_stat deltas), not an instantaneous read
+// that can land on a loading screen. Fields the kernel does not expose are left out (the H700's Mali devfreq has no
+// load; Android may deny all of it). Logged after each "[boot] stage" line; FNV_SYS_LOG=0 turns it off.
+namespace sysstat
+{
+struct FreqHist   // frequency -> cumulative time, from cpufreq time_in_state ("<kHz> <10 ms>") or devfreq trans_stat
+{
+    std::map<uint64_t, uint64_t> prev;
+    // average MHz over the interval and the share of it at the cap (the highest allowed frequency: cpufreq
+    // scaling_max_freq / devfreq max_freq; the table may list higher, e.g. the R36S's 1512 MHz step above its 1296 MHz
+    // stock cap; 0 = the highest listed); false without data
+    bool step(const std::map<uint64_t, uint64_t>& cur, uint64_t cap, double* mhz, double* at_max)
+    {
+        bool have = !prev.empty() && !cur.empty();
+        if (have)
+        {
+            double tot = 0, wsum = 0, top = 0;
+            uint64_t fmax = cap ? cap : cur.rbegin()->first;
+            for (auto& [f, t] : cur)
+            {
+                auto it = prev.find(f);
+                double d = (double)(t - (it != prev.end() && it->second <= t ? it->second : t));
+                tot += d; wsum += d * (double)f;
+                if (f >= fmax) top += d;
+            }
+            have = tot > 0;
+            if (have) { *mhz = wsum / tot; *at_max = 100.0 * top / tot; }
+        }
+        prev = cur;
+        return have;
+    }
+};
+std::map<uint64_t, uint64_t> read_time_in_state(const char* path)   // kHz -> 10 ms units
+{
+    std::map<uint64_t, uint64_t> m;
+    if (FILE* f = fopen(path, "r"))
+    {
+        unsigned long long k, t;
+        while (fscanf(f, "%llu %llu", &k, &t) == 2) m[(uint64_t)k * 1000] = t;
+        fclose(f);
+    }
+    return m;
+}
+std::map<uint64_t, uint64_t> read_trans_stat(const std::string& path)   // Hz -> ms (the last column of each row)
+{
+    std::map<uint64_t, uint64_t> m;
+    if (FILE* f = fopen(path.c_str(), "r"))
+    {
+        char line[512];
+        while (fgets(line, sizeof line, f))
+        {
+            const char* p = line;
+            while (*p == ' ' || *p == '*') ++p;
+            char* e;
+            unsigned long long hz = strtoull(p, &e, 10);
+            if (e == p || *e != ':' || !hz) continue;
+            const char* last = strrchr(line, ' ');
+            if (last) m[(uint64_t)hz] = strtoull(last + 1, nullptr, 10);
+        }
+        fclose(f);
+    }
+    return m;
+}
+int read_load(const std::string& path)   // devfreq "load": "65@520000000Hz"
+{
+    int v = -1;
+    if (FILE* f = fopen(path.c_str(), "r")) { if (fscanf(f, "%d", &v) != 1) v = -1; fclose(f); }
+    return v;
+}
+long read_long(const std::string& path)
+{
+    long v = LONG_MIN;
+    if (FILE* f = fopen(path.c_str(), "r")) { if (fscanf(f, "%ld", &v) != 1) v = LONG_MIN; fclose(f); }
+    return v;
+}
+struct Dev { std::string dir, label; FreqHist h; double load_sum = 0; int load_n = 0; };
+struct State
+{
+    bool init = false;
+    std::vector<std::pair<std::string, FreqHist>> cpu;   // cpufreq policies: time_in_state paths
+    std::vector<Dev> dev;                                 // devfreq devices: GPU, memory bus
+    std::vector<std::pair<std::string, std::string>> temp;   // thermal zone: label, temp path
+    uint64_t cpu_busy = 0, cpu_total = 0, proc_ticks = 0;
+    double proc_t = 0;
+    int ncpu = 1;
+};
+State g;
+void init()
+{
+    g.init = true;
+    g.ncpu = std::max(1, (int)sysconf(_SC_NPROCESSORS_ONLN));
+    if (DIR* d = opendir("/sys/devices/system/cpu/cpufreq"))
+    {
+        std::vector<std::string> names;
+        while (dirent* e = readdir(d)) if (!strncmp(e->d_name, "policy", 6)) names.push_back(e->d_name);
+        closedir(d);
+        std::sort(names.begin(), names.end());
+        for (auto& n : names) g.cpu.push_back({"/sys/devices/system/cpu/cpufreq/" + n + "/stats/time_in_state", {}});
+    }
+    if (DIR* d = opendir("/sys/class/devfreq"))
+    {
+        while (dirent* e = readdir(d))
+        {
+            if (e->d_name[0] == '.') continue;
+            std::string n = e->d_name;
+            std::string label = n.find("gpu") != std::string::npos ? "gpu" : n == "dmc" || n.find("dmc") != std::string::npos ? "mem" : "";
+            if (!label.empty()) g.dev.push_back({"/sys/class/devfreq/" + n, label, {}});
+        }
+        closedir(d);
+        std::sort(g.dev.begin(), g.dev.end(), [](const Dev& a, const Dev& b) { return a.label < b.label; });
+    }
+    for (int i = 0; i < 8; ++i)
+    {
+        std::string z = "/sys/class/thermal/thermal_zone" + std::to_string(i);
+        FILE* f = fopen((z + "/type").c_str(), "r");
+        if (!f) break;
+        char t[64] = {};
+        if (fgets(t, sizeof t, f)) t[strcspn(t, "\n")] = 0;
+        fclose(f);
+        std::string s = t;
+        std::string label = s.find("cpu") != std::string::npos || s.find("soc") != std::string::npos ? "cpu"
+                            : s.find("gpu") != std::string::npos ? "gpu" : "";
+        bool dup = false;
+        for (auto& p : g.temp) dup |= p.first == label;
+        if (!label.empty() && !dup) g.temp.push_back({label, z + "/temp"});
+    }
+}
+const bool on = [] { const char* e = getenv("FNV_SYS_LOG"); return !e || atoi(e); }();
+// every monitor tick (250 ms): devfreq load is the governor's latest sample only, so it is averaged over the interval
+void tick()
+{
+    if (!on) return;
+    if (!g.init) init();
+    for (auto& d : g.dev)
+    {
+        int l = read_load(d.dir + "/load");
+        if (l >= 0) { d.load_sum += l; ++d.load_n; }
+    }
+}
+void log(double now)
+{
+    if (!on) return;
+    if (!g.init) init();
+    char b[512];
+    int n = 0;
+    auto add = [&](const char* fmt, auto... a) { if (n < (int)sizeof b) n += snprintf(b + n, sizeof b - n, fmt, a...); };
+    // CPU clock per policy (one on the H700 and the R36S: all four cores share it)
+    for (size_t i = 0; i < g.cpu.size(); ++i)
+    {
+        double mhz, top;
+        std::string pol = g.cpu[i].first.substr(0, g.cpu[i].first.rfind("/stats/"));
+        long cap = read_long(pol + "/scaling_max_freq");   // kHz
+        if (g.cpu[i].second.step(read_time_in_state(g.cpu[i].first.c_str()), cap > 0 ? (uint64_t)cap * 1000 : 0, &mhz, &top))
+            add("%scpu%s %.0f MHz (%.0f%% at max)", n ? ", " : "", g.cpu.size() > 1 ? std::to_string(i).c_str() : "", mhz / 1e6, top);
+    }
+    // system CPU use (/proc/stat; all cores = 100%) and this process's (one core = 100%)
+    if (FILE* f = fopen("/proc/stat", "r"))
+    {
+        unsigned long long v[10] = {};
+        if (fscanf(f, "cpu %llu %llu %llu %llu %llu %llu %llu %llu", &v[0], &v[1], &v[2], &v[3], &v[4], &v[5], &v[6], &v[7]) == 8)
+        {
+            uint64_t idle = v[3] + v[4], tot = 0;
+            for (int i = 0; i < 8; ++i) tot += v[i];
+            uint64_t busy = tot - idle;
+            if (g.cpu_total && tot > g.cpu_total)
+                add("%sbusy %.0f%%", n ? ", " : "", 100.0 * (double)(busy - g.cpu_busy) / (double)(tot - g.cpu_total));
+            g.cpu_busy = busy; g.cpu_total = tot;
+        }
+        fclose(f);
+    }
+    if (FILE* f = fopen("/proc/self/stat", "r"))
+    {
+        char s[1024];
+        if (fgets(s, sizeof s, f))
+        {
+            const char* p = strrchr(s, ')');   // fields after the command name; utime and stime are 14 and 15
+            unsigned long long ut = 0, st = 0;
+            if (p && sscanf(p + 2, "%*c %*d %*d %*d %*d %*d %*u %*u %*u %*u %*u %llu %llu", &ut, &st) == 2)
+            {
+                uint64_t ticks = ut + st;
+                static const double hz = (double)sysconf(_SC_CLK_TCK);
+                if (g.proc_t && now > g.proc_t)
+                    add("%sgame %.0f%% of a core", n ? ", " : "", 100.0 * (double)(ticks - g.proc_ticks) / hz / (now - g.proc_t));
+                g.proc_ticks = ticks; g.proc_t = now;
+            }
+        }
+        fclose(f);
+    }
+    for (auto& d : g.dev)
+    {
+        double mhz, top;
+        long cap = read_long(d.dir + "/max_freq");   // Hz
+        bool have = d.h.step(read_trans_stat(d.dir + "/trans_stat"), cap > 0 ? (uint64_t)cap : 0, &mhz, &top);
+        int load_n = d.load_n;
+        double load = load_n ? d.load_sum / load_n : -1;   // mean of the ticks' samples
+        d.load_sum = 0; d.load_n = 0;
+        if (!have && load < 0) continue;
+        add("%s%s", n ? "; " : "", d.label.c_str());
+        if (have) add(" %.0f MHz (%.0f%% at max)", mhz / 1e6, top);
+        if (load >= 0) add(" load %.0f%%", load);
+    }
+    for (auto& t : g.temp)
+    {
+        long v = read_long(t.second);
+        if (v != LONG_MIN) add("%s%s %.0f C", n ? "; " : "", t.first.c_str(), v > 1000 ? v / 1000.0 : (double)v);
+    }
+    if (n) logf("[sys] %s\n", b);
+}
+} // namespace sysstat
 
 // ---- memory pressure for the game's reclaim GC (fnv_hooks.cpp f_00878110 raises it while g_fnv_mem_pressure) -------
 // The kernel's view, not a fixed size (2026-12-16; it was rss+swap > 700 MB):
@@ -1269,6 +1482,7 @@ int main(int argc, char** argv)
             if (__llvm_profile_write_file && tick && tick % 240 == 0) pgo_write();
             if (tick % 8 == 0) pin_sweep();             // FNV_PIN_MAIN: keep new threads off the main thread's core
             usleep(250000);
+            sysstat::tick();
             uint32_t stage = g_pal_boot.stage;
             double now = elapsed();
             uint64_t frames = g_present_count;
@@ -1328,6 +1542,7 @@ int main(int argc, char** argv)
                      stage < 5 ? names[stage] : "?", rss >> 10, swap >> 10, last_t ? nf / (now - last_t) : 0.0,
                      nf ? (draws - last_draws) / nf : 0.0, nf ? (prims - last_prims) / nf : 0.0);
 #endif
+                sysstat::log(now);   // "[sys]": clocks, CPU/GPU use, temperatures over the interval
                 last_draws = draws;
                 last_prims = prims;
                 last = stage;

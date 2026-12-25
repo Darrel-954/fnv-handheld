@@ -1189,8 +1189,26 @@ FnvCpu* fnv_host_guest_thread_cpu(uint32_t stack_size) __attribute__((weak));
 uintptr_t fnv_host_spawn(void (*fn)(void*), void* arg);
 namespace joboff
 {
-const int mode = getenv("FNV_JOB_OFFLOAD") ? atoi(getenv("FNV_JOB_OFFLOAD")) : 0;
-const bool on = mode != 0;
+// The Display menu's "Extra Worker Thread" (port.ini worker=on|off, default off; user 2026-12-25) = mode 2, applied from
+// the next job phase; FNV_JOB_OFFLOAD=<mode> overrides. `mode` / `on` are a snapshot taken at each phase start (main
+// thread, before the workers run): one phase never mixes modes, and a phase that used the helper waits for it at its
+// final barriers, so switching off between phases leaves nothing in flight.
+const int env_mode = getenv("FNV_JOB_OFFLOAD") ? atoi(getenv("FNV_JOB_OFFLOAD")) : -1;
+std::atomic<int> g_setting{-1};          // port.ini worker: -1 not read yet, 0 off, 1 on
+bool setting()
+{
+    int v = g_setting.load(std::memory_order_relaxed);
+    if (v < 0)
+    {
+        const char* w = portini::get("worker");
+        v = w && !strcmp(w, "on");
+        g_setting.store(v, std::memory_order_relaxed);
+    }
+    return v;
+}
+int mode = 0;
+bool on = false;
+void phase_snapshot() { mode = env_mode >= 0 ? env_mode : setting() ? 2 : 0; on = mode != 0; }
 // mode 1: every synchronization entry waits for the helper (H700 CPU side: phase 24.3 -> 28.6 ms, -11%: the fences at
 // entries 11/12 and 15/16, which the UI job used to run across, now stalled the workers); mode 2: only the table's final
 // barriers (entries >= 82): the UI job's output is used after the phase (the interface render on the main thread)
@@ -1256,7 +1274,7 @@ void f_006f3ea0(FnvCpu& s)
     const uint32_t ph = M32(s.esp + 4);
     if (jobev::on && ph == 1) { jobev::main_tid.store((uint32_t)gettid()); jobev::phase_t0 = fnv_host_elapsed(); }
     if (jobt::on && ph < 4) jobt::t_start[ph] = fnv_host_elapsed();
-    if (ph == 1) jobhelp_phase_start();
+    if (ph == 1) { jobhelp_phase_start(); joboff::phase_snapshot(); }
     f_006f3ea0_orig(s);
     if (ph == 1) jobhelp::started = true;
 }
@@ -1930,7 +1948,8 @@ void f_00a60c80(FnvCpu& s)
 // value*, data)); the second handles IDs 1000.. (port.ini) and passes the rest on. Without the patched movie the list has
 // 13 entries and nothing changes.
 namespace dispopt {
-const int kGame = 13, kFirstId = 1000, kCount = 5;   // + Draw Distance (movies patched before it have 4: skipped)
+const int kGame = 13, kFirstId = 1000, kCount = 7;   // + Draw Distance, Renderer, Extra Worker Thread (movies patched
+                                                     // before them have fewer entries: the missing ones are skipped)
 // Resolution and FPS Limit list the display's choices (pal_display.h), built once when the menu first asks; the
 // movie's own option arrays (the handhelds' four sizes and 20/30/60) are rewritten with them (fill_options). The labels
 // live in this file's .bss (PalChoices): guest-readable, below 4 GB.
@@ -1955,7 +1974,9 @@ int value(int k)
     case 1: { const char* v = portini::get("uiscale"); return v && !strcmp(v, "normal") ? 0 : 1; }
     case 2: { const int i = g_fps.find_fps(fpsopt::cap()); return i < 0 ? 0 : i; }
     case 3: return fnv_fps_counter() ? 1 : 0;
-    default: return drawdist::level();
+    case 4: return drawdist::level();
+    case 5: return pal_renderer_value();
+    default: return joboff::setting() ? 1 : 0;
     }
 }
 int default_value(int k)
@@ -1966,7 +1987,9 @@ int default_value(int k)
     case 1: return 1;
     case 2: { const int i = g_fps.find_fps(60); return i < 0 ? 0 : i; }
     case 3: return 1;
-    default: return 4;                     // Very Near (the handhelds' setting)
+    case 4: return 4;                      // Very Near (the handhelds' setting)
+    case 5: return pal_renderer_value();   // the device's default is whatever the launcher picked
+    default: return 0;                     // the extra worker: off (no gain measured on the H700 or the R36S)
     }
 }
 void apply(int k, int v)
@@ -1979,8 +2002,14 @@ void apply(int k, int v)
     case 1: portini::set("uiscale", v ? "large" : "normal"); what = v ? "large" : "normal"; break;
     case 2: if (v >= 0 && v < g_fps.n) { fpsopt::set_cap(g_fps.fps[v]); what = g_fps.label[v]; } break;
     case 3: portini::set("fpscounter", v ? "on" : "off"); what = v ? "fps counter on" : "fps counter off"; break;
-    default:                               // applies at once (drawdist::units reads the level every object)
+    case 4:                                // applies at once (drawdist::units reads the level every object)
         if (v >= 0 && v < 5) { drawdist::g_level = v; portini::set("drawdist", drawdist::kNames[v]); what = drawdist::kNames[v]; }
+        break;
+    case 5: if (v != pal_renderer_value()) pal_renderer_set(v ? 1 : 0); what = v ? "vulkan (next start)" : "gles (next start)"; break;
+    default:                               // from the next job phase (joboff::phase_snapshot)
+        joboff::g_setting.store(v ? 1 : 0, std::memory_order_relaxed);
+        portini::set("worker", v ? "on" : "off");
+        what = v ? "extra worker on" : "extra worker off";
         break;
     }
     char b[96];
