@@ -38,7 +38,12 @@ with rumble. No video playback (Bink is skipped).
 - Known issues: an intermittent Havok island-sort race on cell changes (mitigated by the `FNV_HAVOK_STRIP` island
   filter, default on); occasional NPC ground bobbing; the R6025 abort with a full PC `FalloutPrefs.ini`; dashed lines
   across the sky at Novac (image space on); Skyrim's world map under Vulkan: pale, terrain under fog/sky colour, ~14x12 px
-  black holes from the depth-of-field pass (GLES correct; not the depth elision or occlusion; to debug).
+  black holes from the depth-of-field pass (GLES correct; not the depth elision or occlusion; to debug); Skyrim's
+  Interior Lighting Fast darkens the loading-screen models while the player is in an interior (to fix later).
+- Skyrim Interior Lighting (pal_d3d9.cpp lightcap_map, tes5_hooks.cpp intlight, port.ini `lighting=fast|full`, default
+  fast): lighting pixel shaders with > 2 point lights get a 2-light twin from Skyrim - Shaders.bsa (constants and
+  samplers renumbered by CTAB name), bound in interiors with Fast; keeps the first two lights of the game's list, not
+  the brightest. `FNV_PS_LIGHTCAP=N` (diagnosis) uses the N-light variant everywhere; `FNV_LIGHT_LOG=1` logs switches.
 
 ## Layout
 

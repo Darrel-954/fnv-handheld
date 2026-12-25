@@ -370,6 +370,34 @@ void begin(uint32_t camera)
     cam = &cams[map_frame & 15]; active = true; ++used;
 }
 }  // namespace occ
+// ---- "Interior Lighting" Fast/Full (Display menu; user 2026-12-25, New Vegas's option by name) -------------------------
+// Fast: in interiors, lighting pixel shaders with more than 2 point lights are bound as their 2-light twin
+// (pal_d3d9.cpp lightcap_map / g_pal_lightcap_on): the extra lights are dropped, not merged (the first two of the game's
+// list stay). H700, a Riverwood house at 480x360: 14.1 -> 19.3 fps. Interior =
+// what the IsInInterior condition (0x0050bb10) reads: the player [0x01b2e8e4], its cell +0x40, the cell's flags +0x2c
+// bit 0. Takes effect at once (per SetPixelShader). lighting=fast|full in port.ini, default fast (as New Vegas).
+namespace intlight {
+int g_fast = -1;   // -1: not read yet (port.ini needs the docs path from main)
+bool fast()
+{
+    if (g_fast < 0) { const char* v = portini::get("lighting"); g_fast = !(v && !strcmp(v, "full")); }
+    return g_fast;
+}
+void frame()   // once a frame, game thread (drawdist::begin)
+{
+    bool in = false;
+    if (uint32_t pl = M32(0x01b2e8e4u))
+        if (uint32_t cell = M32(pl + 0x40)) in = (M8(cell + 0x2c) & 1) != 0;
+    const bool on = in && fast();
+    if (on != g_pal_lightcap_on)
+    {
+        g_pal_lightcap_on = on;
+        static const bool log = getenv("FNV_LIGHT_LOG") != nullptr;
+        if (log) fnv_host_log(on ? "[intlight] interior, Fast: 2-light shaders\n" : "[intlight] full lighting\n");
+    }
+}
+}  // namespace intlight
+
 namespace drawdist
 {
 const float small = getenv("FNV_SMALL_DIST") ? (float)atof(getenv("FNV_SMALL_DIST")) : 3500.f;
@@ -406,6 +434,7 @@ void begin(uint32_t camera)
 {
     if (last == g_present_count) return;
     last = g_present_count;
+    intlight::frame();
     far_cur = dist();
     active = small > 0.f || far_cur > 0.f;
     cx = LF32(camera + occ::kXlate); cy = LF32(camera + occ::kXlate + 4); cz = LF32(camera + occ::kXlate + 8);
@@ -1948,7 +1977,7 @@ void f_00a60c80(FnvCpu& s)
 // value*, data)); the second handles IDs 1000.. (port.ini) and passes the rest on. Without the patched movie the list has
 // 13 entries and nothing changes.
 namespace dispopt {
-const int kGame = 13, kFirstId = 1000, kCount = 7;   // + Draw Distance, Renderer, Extra Worker Thread (movies patched
+const int kGame = 13, kFirstId = 1000, kCount = 8;   // + Draw Distance, Renderer, Extra Worker Thread, Interior Lighting (movies patched
                                                      // before them have fewer entries: the missing ones are skipped)
 // Resolution and FPS Limit list the display's choices (pal_display.h), built once when the menu first asks; the
 // movie's own option arrays (the handhelds' four sizes and 20/30/60) are rewritten with them (fill_options). The labels
@@ -1976,7 +2005,8 @@ int value(int k)
     case 3: return fnv_fps_counter() ? 1 : 0;
     case 4: return drawdist::level();
     case 5: return pal_renderer_value();
-    default: return joboff::setting() ? 1 : 0;
+    case 6: return joboff::setting() ? 1 : 0;
+    default: return intlight::fast() ? 1 : 0;
     }
 }
 int default_value(int k)
@@ -1989,7 +2019,8 @@ int default_value(int k)
     case 3: return 1;
     case 4: return 4;                      // Very Near (the handhelds' setting)
     case 5: return pal_renderer_value();   // the device's default is whatever the launcher picked
-    default: return 0;                     // the extra worker: off (no gain measured on the H700 or the R36S)
+    case 6: return 0;                      // the extra worker: off (no gain measured on the H700 or the R36S)
+    default: return 1;                     // Interior Lighting: Fast
     }
 }
 void apply(int k, int v)
@@ -2006,10 +2037,15 @@ void apply(int k, int v)
         if (v >= 0 && v < 5) { drawdist::g_level = v; portini::set("drawdist", drawdist::kNames[v]); what = drawdist::kNames[v]; }
         break;
     case 5: if (v != pal_renderer_value()) pal_renderer_set(v ? 1 : 0); what = v ? "vulkan (next start)" : "gles (next start)"; break;
-    default:                               // from the next job phase (joboff::phase_snapshot)
+    case 6:                                // from the next job phase (joboff::phase_snapshot)
         joboff::g_setting.store(v ? 1 : 0, std::memory_order_relaxed);
         portini::set("worker", v ? "on" : "off");
         what = v ? "extra worker on" : "extra worker off";
+        break;
+    default:                               // from the next frame (intlight::frame)
+        intlight::g_fast = v ? 1 : 0;
+        portini::set("lighting", v ? "fast" : "full");
+        what = v ? "interior lighting fast" : "interior lighting full";
         break;
     }
     char b[96];

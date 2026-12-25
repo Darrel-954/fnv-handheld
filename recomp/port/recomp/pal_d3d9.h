@@ -67,6 +67,9 @@ extern std::atomic<uint32_t> g_pal_query_seq[64];
 // OP_RESIZE carries two more words when the world renders below the back buffer's size: world width, height
 // (g_pal_world_w/h, set by the Resolution option in fnv_hooks.cpp; 0 = the back buffer's size)
 extern uint32_t g_pal_world_w, g_pal_world_h;
+// Skyrim's Interior Lighting Fast (tes5_hooks.cpp intlight, game thread): pixel shaders with more than 2 point lights
+// are bound as their 2-light twin (pal_d3d9.cpp lightcap_map) while true
+extern bool g_pal_lightcap_on;
 // Buffer read-back (OP_READ_BUFFER): only a renderer that answers it sets g_pal_buf_readback (the Linux GLES one);
 // without it every vertex/index buffer keeps its CPU copy.
 extern std::atomic<bool> g_pal_buf_readback;

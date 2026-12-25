@@ -198,7 +198,7 @@ driver. If you stay on Panfrost, lower **Draw Distance** (Near) and **Resolution
   | Option | New Vegas | Fallout 3 | Skyrim | What it does |
   | --- | :-: | :-: | :-: | --- |
   | Image Space | ✓ | ✓ | | Post-processing: On, Menus (menus only) or Off (Fallout 3: On or Menus). |
-  | Interior Lighting | ✓ | ✓ | | Fast or Full. Fast caps the lights per object and gives +40% in lit interiors. |
+  | Interior Lighting | ✓ | ✓ | ✓ | Fast or Full. Fast caps the lights per object and gives +40% in lit interiors (Skyrim: +37% in a Riverwood house; objects keep two of their lights, so lit rooms look darker). |
   | Draw Distance | ✓ | ✓ | ✓ | Full, Far, Medium, Near or Very Near. Very Near culls the most and is the biggest win on the weakest GPUs. |
   | Strip Draw Distance | ✓ | | | High (the regular draw distance) or Low (3000 units while you are on the Strip, its busiest area). |
   | FPS Cap (Skyrim: FPS Limit) | ✓ | ✓ | ✓ | Steps of 10 from 20 up to the display's refresh rate (vsync's limit: 20-60 on a 60 Hz screen, 20-80 on the R36S clone, which runs at 80 Hz), that rate itself when it is not a multiple of 10 (144 Hz: ... 140, 144), then Unlimited. |
@@ -342,7 +342,8 @@ Skyrim folder). What differs from New Vegas:
   start takes about a minute to the main menu (the game reading its plugins). Tested: the main menu, saves with all
   DLC, combat, shouts, the map, voices. Known: the first shout after each start pauses briefly; the world map pans
   only from its corners; with Vulkan the world map looks pale and hazy with small black squares (GLES draws it
-  correctly: switch Renderer to OpenGL ES if it bothers you); the intro movie is black (no video playback).
+  correctly: switch Renderer to OpenGL ES if it bothers you); the intro movie is black (no video playback); Interior
+  Lighting Fast also darkens the models on loading screens while you are indoors.
 
 ## Troubleshooting
 

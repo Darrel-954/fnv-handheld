@@ -20,6 +20,7 @@ ENTRIES = [   # (label, movieType 0 slider / 1 stepper / 2 on-off, options) in m
     ("Draw Distance", 1, ["Full", "Far", "Medium", "Near", "Very Near"]),
     ("Renderer (next start)", 1, ["OpenGL ES", "Vulkan"]),
     ("Extra Worker Thread", 2, None),
+    ("Interior Lighting", 1, ["Full", "Fast"]),
 ]
 GAME_COUNT = 13
 

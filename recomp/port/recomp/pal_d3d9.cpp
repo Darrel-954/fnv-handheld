@@ -216,7 +216,8 @@ struct Surf { Tex* tex; uint32_t face, level; };
 struct Buf { uint32_t id, size, kind, usage, pool, fvf, fmt, mem; bool locked = false; uint32_t lo = 0, lsize = 0; uint32_t obj; Device* dev; bool keep = false;
              uint32_t lflags = 0; uint32_t ver = 0; };   // ver: Unlocks so far (FNV_DECIMATE keys its copies by it)   // the last Lock's flags (D3DLOCK_DISCARD 0x2000 / NOOVERWRITE 0x1000: OP_UPLOAD_BUFFER id bits)
 void dec_forget(uint32_t buf_id);   // FNV_DECIMATE: a released buffer's simplified copies go too
-struct Shader { uint32_t id, stage, tokens, bytes; uint32_t obj; Device* dev; const std::string* name = nullptr; };
+struct Shader { uint32_t id, stage, tokens, bytes; uint32_t obj; Device* dev; const std::string* name = nullptr;
+                uint32_t alt = 0; };   // alt: Skyrim's capped-light twin (Interior Lighting Fast), 0 none
 // Shader quality Low (FNV_PS_FLAT=1 / port.ini shaders=low; default off): the lit-object pixel shaders below sample s1
 // only as a tangent-space normal map (rgb * 2 - 1, normalised, dotted with the light vectors; alpha never read: checked
 // over all SLS2*.pso of shaderpackage017 with the translator). With OP_CREATE_SHADER stage bit 0x400 the renderer
@@ -681,7 +682,7 @@ void sh_Release(FnvCpu& s)
 {
     Shader* sh = (Shader*)com_host(A(0));
     uint32_t r = release(A(0));
-    if (!r) emit(OP_DESTROY, {sh->id});
+    if (!r) { emit(OP_DESTROY, {sh->id}); if (sh->alt) emit(OP_DESTROY, {sh->alt}); }
     RET(r, 1);
 }
 void dc_GetDeclaration(FnvCpu& s)
@@ -1868,23 +1869,249 @@ bool ps_trivial(const std::string* name)
     }
     return false;
 }
+#ifdef FNV_GAME_TES5
+// Interior Lighting Fast (Display menu, tes5_hooks.cpp intlight; user 2026-12-25) and FNV_PS_LIGHTCAP=N: Skyrim's lighting pixel shaders (Skyrim - Shaders.bsa, shadersfx\lighting\NNN\
+// p<technique>.fxp: "BSFX" header, then "BSPS" <u32 variant> <u32 size> <bytecode> chunks) come in variants by point
+// light count, variant bits 4-6 (0-7 lights, ~22 instructions each; bits 7-9 the shadowed lights, higher bits
+// technique flags). A shader the game creates with more than 2 lights gets a twin: the same variant with 2 lights,
+// bound instead while g_pal_lightcap_on (interiors with Fast; the objects ignore their lights past the first two in the
+// game's list; H700, a Riverwood house: +37%). FNV_PS_LIGHTCAP=N (diagnosis)
+// replaces with the N-light variant everywhere instead.
+// Each variant packs its constants differently (DirLightColor c4 with 0 lights, c6 with 1, c8 with 2), and the game
+// fills the registers of the shader it asked for: the replacement's float constants and samplers are renumbered to the
+// original's by name and element (CTAB), its def constants moved to registers the original does not use.
+// Returns SHA-1 hex -> replacement token stream, built once from the BSA's lighting folders; null when unset.
+struct LcCtab { std::map<std::string, std::pair<uint32_t, uint32_t>> f, s; bool ok = false; };   // name -> (reg, count)
+static LcCtab lc_ctab(const uint32_t* w, uint32_t nw)
+{
+    LcCtab c;
+    if (nw < 3 || (w[1] & 0xffff) != 0xfffe) return c;
+    const uint32_t L = (w[1] >> 16) & 0x7fff;
+    if (2 + L > nw || L < 8) return c;
+    const uint8_t* t = (const uint8_t*)(w + 2);
+    if (memcmp(t, "CTAB", 4)) return c;
+    t += 4;
+    const uint32_t tb = L * 4 - 4;
+    uint32_t hd[5];
+    memcpy(hd, t, 20);
+    for (uint32_t i = 0; i < hd[3]; ++i)
+    {
+        const uint32_t o = hd[4] + i * 20;
+        if (o + 20 > tb) return c;
+        uint32_t nm;
+        uint16_t rs, ri, rc;
+        memcpy(&nm, t + o, 4); memcpy(&rs, t + o + 4, 2); memcpy(&ri, t + o + 6, 2); memcpy(&rc, t + o + 8, 2);
+        if (nm >= tb) return c;
+        std::string name((const char*)t + nm, strnlen((const char*)t + nm, tb - nm));
+        if (rs == 2) c.f[name] = {ri, rc};
+        else if (rs == 3) c.s[name] = {ri, rc};
+    }
+    c.ok = true;
+    return c;
+}
+static bool lc_remap(std::vector<uint32_t>& w, const LcCtab& to, const LcCtab& from)   // w uses 'from'; rewrite for 'to'
+{
+    if (!to.ok || !from.ok) return false;
+    std::map<uint32_t, uint32_t> fm, sm;
+    std::vector<bool> used(256, false);
+    for (auto& [n, r] : to.f) for (uint32_t k = 0; k < r.second && r.first + k < 256; ++k) used[r.first + k] = true;
+    for (auto& [n, r] : from.f)
+    {
+        auto it = to.f.find(n);
+        if (it == to.f.end() || r.second > it->second.second) return false;
+        for (uint32_t k = 0; k < r.second; ++k) fm[r.first + k] = it->second.first + k;
+    }
+    for (auto& [n, r] : from.s)
+    {
+        auto it = to.s.find(n);
+        if (it == to.s.end()) return false;
+        sm[r.first] = it->second.first;
+    }
+    auto type = [](uint32_t t) { return ((t >> 28) & 7) | ((t >> 8) & 0x18); };
+    uint32_t next = 0;
+    auto fix = [&](uint32_t& t) {
+        const uint32_t ty = type(t), n = t & 0x7ff;
+        std::map<uint32_t, uint32_t>* mp = ty == 2 ? &fm : ty == 10 ? &sm : nullptr;
+        if (!mp) return true;
+        auto it = mp->find(n);
+        if (it == mp->end()) return false;
+        t = (t & ~0x7ffu) | it->second;
+        return true;
+    };
+    // def'd registers first: each gets a register the original's constants do not occupy
+    for (size_t i = 1; i < w.size();)
+    {
+        const uint32_t op = w[i] & 0xffff;
+        if (op == 0xffff) break;
+        if (op == 0xfffe) { i += 1 + ((w[i] >> 16) & 0x7fff); continue; }
+        const size_t len = (w[i] >> 24) & 0xf;
+        if (op == 81 && i + 1 < w.size() && type(w[i + 1]) == 2)
+        {
+            const uint32_t n = w[i + 1] & 0x7ff;
+            if (fm.count(n)) return false;   // a def over a CTAB constant: not expected
+            while (next < 256 && used[next]) ++next;
+            if (next >= 224) return false;
+            used[next] = true;
+            fm[n] = next;
+        }
+        i += 1 + len;
+    }
+    for (size_t i = 1; i < w.size();)
+    {
+        const uint32_t op = w[i] & 0xffff;
+        if (op == 0xffff) break;
+        if (op == 0xfffe) { i += 1 + ((w[i] >> 16) & 0x7fff); continue; }
+        const size_t len = (w[i] >> 24) & 0xf;
+        if (i + 1 + len > w.size()) return false;
+        uint32_t* a = w.data() + i + 1;
+        if (op == 31) { if (!fix(a[1])) return false; }                       // dcl: usage token, register
+        else if (op == 81 || op == 47 || op == 48) { if (!fix(a[0])) return false; }   // def/defb/defi: register, values
+        else
+            for (size_t k = 0; k < len; ++k)
+            {
+                if ((a[k] & 0x2000) && type(a[k]) == 2) return false;          // relative constant addressing
+                if (!fix(a[k])) return false;
+                if (a[k] & 0x2000) ++k;                                         // the relative-address token
+            }
+        i += 1 + len;
+    }
+    return true;
+}
+static const std::unordered_map<std::string, std::vector<uint32_t>>* lightcap_map()
+{
+    static const char* e = getenv("FNV_PS_LIGHTCAP");
+    static std::unordered_map<std::string, std::vector<uint32_t>> m;
+    static std::once_flag once;
+    std::call_once(once, [] {
+        const uint32_t cap = e ? (uint32_t)atoi(e) & 7 : 2u;
+        const auto t0 = std::chrono::steady_clock::now();
+        FILE* f = nullptr;
+        for (const char* p : {"Data/Skyrim - Shaders.bsa", "data/Skyrim - Shaders.bsa", "Data/skyrim - shaders.bsa"})
+            if ((f = fopen(p, "rb"))) break;
+        if (!f) { fnv_host_log("[shader] FNV_PS_LIGHTCAP: Skyrim - Shaders.bsa not found\n"); return; }
+        auto rd = [&](long off, void* p, size_t n) { return fseek(f, off, SEEK_SET) == 0 && fread(p, 1, n, f) == n; };
+        uint32_t hd[9];
+        if (!rd(0, hd, sizeof hd) || memcmp(hd, "BSA\0", 4) || hd[1] != 104) { fclose(f); return; }
+        const uint32_t folders = hd[4], aflags = hd[3];
+        std::vector<uint8_t> fr(folders * 16u);
+        if (!rd(hd[2], fr.data(), fr.size())) { fclose(f); return; }
+        long pos = (long)hd[2] + (long)fr.size();   // file record blocks follow the folder records, in folder order
+        uint32_t files = 0, replaced = 0, unmapped = 0;
+        for (uint32_t i = 0; i < folders; ++i)
+        {
+            uint32_t count;
+            memcpy(&count, fr.data() + i * 16 + 8, 4);
+            std::string name;
+            if (aflags & 1)
+            {
+                uint8_t len = 0;
+                rd(pos, &len, 1);
+                name.resize(len);
+                rd(pos + 1, &name[0], len);
+                pos += 1 + len;
+                if (!name.empty() && name.back() == 0) name.pop_back();
+            }
+            std::vector<uint8_t> recs(count * 16u);
+            rd(pos, recs.data(), recs.size());
+            pos += (long)recs.size();
+            if (name.find("lighting") == std::string::npos) continue;
+            for (uint32_t k = 0; k < count; ++k)
+            {
+                uint32_t sz, off;
+                memcpy(&sz, recs.data() + k * 16 + 8, 4);
+                memcpy(&off, recs.data() + k * 16 + 12, 4);
+                if (((aflags & 4) != 0) != ((sz & 0x40000000u) != 0)) continue;   // compressed: not expected here
+                sz &= 0x3fffffffu;
+                std::vector<uint8_t> d(sz);
+                if (!rd(off, d.data(), sz)) continue;
+                size_t b = 0;
+                if (aflags & 0x100) b = 1 + (size_t)d[0];   // embedded file name
+                std::map<uint32_t, std::pair<size_t, uint32_t>> ps;   // variant -> (byte offset, words)
+                for (size_t o = b; o + 16 <= d.size(); ++o)
+                {
+                    if (memcmp(d.data() + o, "BSPS", 4)) continue;
+                    uint32_t var, len, w0;
+                    memcpy(&var, d.data() + o + 4, 4);
+                    memcpy(&len, d.data() + o + 8, 4);
+                    memcpy(&w0, d.data() + o + 12, 4);
+                    if (w0 != 0xFFFF0300u || o + 12 + len > d.size()) continue;
+                    uint32_t nw = 1;
+                    while (nw * 4 <= len) { uint32_t w; memcpy(&w, d.data() + o + 12 + (nw - 1) * 4, 4); if (w == 0x0000FFFFu) break; ++nw; }
+                    ps[var] = {o + 12, nw};
+                    o += 11 + len;
+                }
+                ++files;
+                for (auto& [var, at] : ps)
+                {
+                    if (((var >> 4) & 7) <= cap) continue;
+                    auto t = ps.find((var & ~0x70u) | (cap << 4));
+                    if (t == ps.end()) continue;
+                    uint32_t h[5];
+                    sha1(d.data() + at.first, at.second * 4, h);
+                    char key[48];
+                    snprintf(key, sizeof key, "%08x%08x%08x%08x%08x", h[0], h[1], h[2], h[3], h[4]);
+                    std::vector<uint32_t> ow(at.second), r(t->second.second);
+                    memcpy(ow.data(), d.data() + at.first, ow.size() * 4);
+                    memcpy(r.data(), d.data() + t->second.first, r.size() * 4);
+                    if (!lc_remap(r, lc_ctab(ow.data(), (uint32_t)ow.size()), lc_ctab(r.data(), (uint32_t)r.size()))) { ++unmapped; continue; }
+                    m[key] = std::move(r);
+                    ++replaced;
+                }
+            }
+        }
+        fclose(f);
+        char b[160];
+        snprintf(b, sizeof b, "[shader] light cap %u%s: %u lighting files, %u pixel shaders get a %u-light variant (%u not remappable), %.0f ms\n",
+                 cap, e ? " (FNV_PS_LIGHTCAP: everywhere)" : "", files, replaced, cap, unmapped,
+                 std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+        fnv_host_log(b);
+    });
+    return &m;
+}
+#endif
 uint32_t new_shader(Device* d, uint32_t stage, uint32_t tokens)
 {
     static ComClass* cv = com_class("IDirect3DVertexShader9", {{"Release", sh_Release}, {"GetDevice", any_GetDevice}, {"GetFunction", sh_GetFunction}});
     static ComClass* cp = com_class("IDirect3DPixelShader9", {{"Release", sh_Release}, {"GetDevice", any_GetDevice}, {"GetFunction", sh_GetFunction}});
     uint32_t n = 1;
     while (n < (1u << 18) && M32(tokens + (n - 1) * 4) != 0x0000FFFFu) ++n;
+    const uint8_t* src = (const uint8_t*)gbuf(tokens);
+    uint32_t alt = 0;
+#ifdef FNV_GAME_TES5
+    if (stage == 1)
+        if (auto* lc = lightcap_map())
+        {
+            uint32_t h0[5];
+            sha1(src, n * 4, h0);
+            char key[48];
+            snprintf(key, sizeof key, "%08x%08x%08x%08x%08x", h0[0], h0[1], h0[2], h0[3], h0[4]);
+            auto it = lc->find(key);
+            if (it != lc->end())
+            {
+                if (getenv("FNV_PS_LIGHTCAP")) { src = (const uint8_t*)it->second.data(); n = (uint32_t)it->second.size(); }
+                else
+                {   // the twin: created next to the game's shader, bound by set_shader while g_pal_lightcap_on
+                    alt = g_next_id.fetch_add(1);
+                    const uint32_t an = (uint32_t)it->second.size();
+                    uint32_t ah[5];
+                    sha1((const uint8_t*)it->second.data(), an * 4, ah);
+                    emit(OP_CREATE_SHADER, {alt, 1u, ah[0], ah[1], ah[2], ah[3], ah[4], an * 4}, it->second.data(), an * 4);
+                }
+            }
+        }
+#endif
     Shader* sh = new Shader{g_next_id.fetch_add(1), stage, 0, n * 4, 0, d};
+    sh->alt = alt;
     sh->tokens = low_u32(low_alloc(n * 4));
-    memcpy((void*)(uintptr_t)sh->tokens, gbuf(tokens), n * 4);
+    memcpy((void*)(uintptr_t)sh->tokens, src, n * 4);
     uint32_t h[5];
-    sha1((const uint8_t*)gbuf(tokens), n * 4, h);
+    sha1(src, n * 4, h);
     sh->obj = com_new(stage ? cp : cv, sh);
     sh->name = shader_name(h);
     uint32_t flags = stage == 1 && is_water_ps(h) ? 0x100u : 0u;   // water surface pixel shader
     if (stage == 1 && ps_trivial(sh->name)) flags |= 0x200u;
     if (stage == 1 && ps_flat(sh->name)) flags |= 0x400u;
-    emit(OP_CREATE_SHADER, {sh->id, stage | flags, h[0], h[1], h[2], h[3], h[4], n * 4}, gbuf(tokens), n * 4);
+    emit(OP_CREATE_SHADER, {sh->id, stage | flags, h[0], h[1], h[2], h[3], h[4], n * 4}, src, n * 4);
     static const bool names = getenv("FNV_SHADER_NAMES") != nullptr;   // the renderer's shader ids ([vkt] "vs N ps N") -> package names
     if (names)
     {
@@ -1900,7 +2127,9 @@ void set_shader(FnvCpu& s, uint32_t stage)
 {
     Device* d = D(s);
     (stage ? d->ps : d->vs) = A(1);
-    emit(OP_SET_SHADER, {stage, A(1) ? ((Shader*)com_host(A(1)))->id : 0});
+    uint32_t id = 0;
+    if (A(1)) { const Shader* sh = (const Shader*)com_host(A(1)); id = stage && sh->alt && g_pal_lightcap_on ? sh->alt : sh->id; }
+    emit(OP_SET_SHADER, {stage, id});
     if (g_ps_stats && stage && A(1))
     {
         Shader* sh = (Shader*)com_host(A(1));
@@ -2284,6 +2513,7 @@ void pal_d3d9_shader_package(const char* path)
 
 // OP_OCC_MARK: see pal_d3d9.h; the occlusion depth map is taken here instead of after the transparent passes (glass)
 uint32_t g_pal_world_w, g_pal_world_h;
+bool g_pal_lightcap_on = false;
 #include "pal_display.h"
 PalDisplay g_pal_display;   // pal_display.h: filled by the front end when its window opens
 std::atomic<int> g_pal_gfx_api{-1};   // pal_display.h: the running renderer (0 GLES, 1 Vulkan; -1 no choice here)
