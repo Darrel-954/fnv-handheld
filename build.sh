@@ -498,8 +498,9 @@ for f in "$GAME"/Data/*; do
 done
 copy $W/textures2.etc2pack "$F/textures.etc2pack"
 if [ $GID = tes5 ]; then
-  # the port's Display options (Resolution, Interface Size, FPS Limit, FPS Counter, Draw Distance) added to the Journal
-  # movie from your Interface archive: Data/Interface/quest_journal.swf, loaded ahead of the archived one
+  # the port's Display options (Resolution, Interface Size, FPS Limit, FPS Counter, Draw Distance, Renderer, Extra Worker
+  # Thread) added to the Journal movie from your Interface archive: Data/Interface/quest_journal.swf, loaded ahead of the
+  # archived one; made again on every build (setup/update.sh included), so an update brings new entries
   mkdir -p "$F/Data/Interface"
   python3 -I scripts/tes5/patch_journal.py "$GAME/Data/Skyrim - Interface.bsa" "$F/Data/Interface/quest_journal.swf"
 fi
