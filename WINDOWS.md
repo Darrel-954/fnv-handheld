@@ -15,7 +15,8 @@ Linux), a Linux environment that is part of Windows 10 and 11. You set WSL up on
 - **16 GB of RAM** recommended. 8 GB works, but the build is slower.
 - **About 30 GB of free space on C:**. WSL's Linux disk grows by about 15 GB during the build, and the result is about
   9 GB.
-- Fallout: New Vegas or Fallout 3 (Game of the Year Edition) installed from **Steam**, unmodified.
+- Fallout: New Vegas, Fallout 3 (Game of the Year Edition) or Skyrim (the 2011 edition, not Special Edition) installed
+  from **Steam**, unmodified (New Vegas from GOG also works).
 
 ## 1. Install WSL (once)
 
@@ -52,7 +53,7 @@ the 9 GB result.
 
 Double-click **`build.bat`** in that folder.
 
-1. It asks which game you are building: type 1 for Fallout: New Vegas or 2 for Fallout 3, then Enter.
+1. It asks which game you are building: type 1 for Fallout: New Vegas, 2 for Fallout 3 or 3 for Skyrim, then Enter.
    Then it asks where the game is installed. If it found the game in your Steam library, press Enter to use that.
    Otherwise, in Steam, right-click the game > **Manage** > **Browse local files**, copy the path from Explorer's
    address bar, paste it into the window (right-click pastes) and press Enter.
@@ -66,8 +67,8 @@ Double-click **`build.bat`** in that folder.
    the SD card".
 
 From a command prompt you can also pass the folder: `build.bat "D:\SteamLibrary\steamapps\common\Fallout New Vegas"`
-(the game is then known from the folder; `set FNV_BUILD_GAME=fo3` also answers the first question). Fallout 3's
-result is `output\Fallout 3.sh` and `output\fo3`.
+(the game is then known from the folder; `set FNV_BUILD_GAME=fo3` or `tes5` also answers the first question).
+Fallout 3's result is `output\Fallout 3.sh` and `output\fo3`, Skyrim's `output\Skyrim.sh` and `output\skyrim`.
 
 ### What happens inside
 

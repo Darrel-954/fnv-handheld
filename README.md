@@ -3,7 +3,7 @@
 **This port was vibecoded: it was written with AI assistance, mainly by Claude (Anthropic), with some secondary work
 by Qwen 4 A3B.**
 
-A native port of Fallout: New Vegas to ARM Linux handhelds running ROCKNIX, ArkOS, ZyperOS or andr36oid's
+A native port of Fallout: New Vegas (and of Fallout 3 and Skyrim, see below) to ARM Linux handhelds running ROCKNIX, ArkOS, ZyperOS or andr36oid's
 dArkOS session. It runs as a **static
 recompilation**: your copy of `FalloutNV.exe` is translated to C++ on your PC and compiled for the handheld. Windows,
 Direct3D 9, DirectSound and the rest are replaced by a small platform layer (SDL2, OpenGL ES 3 or Vulkan, the system's
@@ -16,7 +16,7 @@ into a folder you copy to the SD card. Everything it generates stays on your mac
 | --- | --- |
 | Tested device | Anbernic RG35XX Pro (Allwinner H700, Mali-G31, 1 GB RAM), ROCKNIX with its 64-bit userland |
 | Graphics driver | Mali blob (full speed, needs a custom ROCKNIX build, see "Graphics driver" below) or Mesa Panfrost (stock ROCKNIX, same binary, roughly half the frame rate) |
-| Frame rate (Mali blob) | 20-30 fps outdoors at 640x480 with the built-in low preset, ~24 in busy interiors, ~29 on the Strip |
+| Frame rate (Mali blob) | About 25 fps outdoors (Goodsprings) and ~24 in busy interiors (Prospector Saloon), ~15 on the Strip (its busiest area), with the starting settings (world at 480x360 under a 640x480 interface) |
 | Content | Base game and all DLC (Dead Money, Honest Hearts, Old World Blues, Lonesome Road, Gun Runners' Arsenal, Courier's Stash), sound, voices, music, radio, controller with rumble |
 | Missing | Video playback (Bink intro videos are skipped). Mods are untested (plugins only, no script extenders). |
 
@@ -171,18 +171,22 @@ driver. If you stay on Panfrost, lower **Draw Distance** (Near) and **Resolution
   printed on the device.
 - **Quit**: from the game's menu, or hold the Menu/guide button for 2 seconds.
 - **Settings > Display** has options added by the port:
-  - **Image Space**: post-processing: on, or menus only.
+  - **Image Space**: post-processing: On, Menus (menus only) or Off.
   - **Interior Lighting**: Fast or Full. Fast caps the lights per object and gives +40% in lit interiors.
   - **Draw Distance**: Full, Far, Medium, Near or Very Near. Very Near (5000 units) culls the most geometry and is the
     biggest frame-rate win on the weakest GPUs.
   - **Strip Draw Distance**: High (the regular draw distance) or Low (3000 units while you are on the Strip, its
     busiest area).
-  - **FPS Cap**: 20, 30 or 60.
+  - **FPS Cap**: whole fractions of the display's refresh rate (20, 30 or 60 on a 60 Hz screen; more steps on a
+    120 Hz one such as the R36S clone's) or Unlimited.
   - **FPS Counter**: on or off.
-  - **Resolution**: 640x480, 480x360 (default), 400x300 or 320x240. The world renders at this size and is scaled to
-    the screen; menus, the HUD and text stay at the screen's full 640x480. It takes effect the next time the game
-    starts.
+  - **Resolution**: 640x480, 480x360 (default), 400x300 or 320x240 (plus the display's own modes where it reports
+    more). The world renders at this size and is scaled to the screen; menus, the HUD and text stay at the screen's full
+    640x480. It takes effect the next time the game starts.
   - **Anti-aliasing**: FXAA (default) or Off.
+  - **Renderer**: OpenGL ES or Vulkan. It takes effect the next time the game starts. The default comes from the device
+    profile (Vulkan where the Mali blob's Vulkan driver exists); setting `FNV_GFX_API=gles|vulkan` before starting
+    overrides both.
   - **Texture Size** (the game's own option): the size of the streamed-texture pool, Small 32 MB (default), Medium
     64 MB or Large 96 MB. It applies at once. On a 1 GB device keep Small: Large made the RG35XX Pro swap.
 - **Starting settings**: a new install starts with the settings used on the tested device of its profile
@@ -199,8 +203,9 @@ driver. If you stay on Panfrost, lower **Draw Distance** (Near) and **Resolution
 
 ## Memory
 
-The game is tight on a 1 GB device: ROCKNIX's zram swap must stay enabled. The port starts the game's own memory
-cleanup at 700 MB and stops EmulationStation while you play (it restarts when you quit).
+The game is tight on a 1 GB device: ROCKNIX's zram swap must stay enabled. The port runs the game's own memory cleanup
+when the system runs short (the kernel's memory-pressure figure where it has one, else free memory and swap use, plus
+a periodic cleanup above 650 MB) and stops EmulationStation while you play (it restarts when you quit).
 
 ## R36S clones (RK3326 / ArkOS)
 
@@ -212,9 +217,9 @@ Two things make the clone different:
 
 - **glibc.** ArkOS ships glibc 2.30, but the port's binary is built against the Arm toolchain's glibc 2.42. The build
   therefore bundles that runtime in the game folder (`fnv/glibc/`, reached through `$ORIGIN`), so the game runs on any
-  aarch64 distribution — including debloated ones like dArkOSen that ship no `/opt/glibc-2.42`. On ArkOS proper the
-  existing `/opt/glibc-2.42/64` still wins via the launcher's library path; either way the whole glibc family (libc,
-  libm, libpthread, ...) stays 2.42-consistent. The bundled files are unmodified glibc 2.42; the C++ runtime is linked statically so nothing in the bundle
+  aarch64 distribution — including debloated ones like dArkOSen that ship no `/opt/glibc-2.42`. The launcher runs the
+  game through the bundled loader with the bundle first in the library path (an existing `/opt/glibc-2.42/64` comes
+  after it; both are the same 2.42), so the whole glibc family (libc, libm, libpthread, ...) stays 2.42-consistent. The bundled files are unmodified glibc 2.42; the C++ runtime is linked statically so nothing in the bundle
   needs symlinks (SD-card filesystems have none). See `setup/glibc-NOTICE.md` for the licensing.
 - **Display and front end.** The console display means SDL uses the `kmsdrm` video driver, and EmulationStation
   (`emulationstation.service`) holds the DRM master, so it is stopped around the run and the game runs in its own
@@ -238,8 +243,8 @@ The launcher (`fnv/play.sh` and the ports entry) reads the ArkOS profile (`fnv/t
 `setup/targets/r36s-arkos.sh`), which sets up what the clone needs:
 
 - `SDL_VIDEODRIVER=kmsdrm` — DRM/KMS console video (no Wayland on ArkOS).
-- `LD_LIBRARY_PATH=/opt/glibc-2.42/64/lib` for the game only — run the whole glibc family from the device's 2.42
-  runtime (the system's own programs keep the system glibc).
+- `LD_LIBRARY_PATH` with the bundled `fnv/glibc/` first (then `/opt/glibc-2.42/64/lib` where it exists) for the game
+  only — the whole glibc family from one 2.42 runtime (the system's own programs keep the system glibc).
 - `SDL_GAMECONTROLLERCONFIG_FILE` — points at ArkOS's PortMaster game-controller database so the "GO-Super Gamepad"
   maps correctly (A/B and Start/Select). Without it the pad comes up with swapped buttons.
 - The ports entry runs the game in its own systemd unit, because EmulationStation is stopped around the run and would
@@ -248,8 +253,8 @@ The launcher (`fnv/play.sh` and the ports entry) reads the ArkOS profile (`fnv/t
   unit that runs as the same user (`sudo systemd-run --uid`, ArkOS's user has passwordless sudo). Without this
   fallback the game would not start from the menu after a reboot.
 - Graphics default to **Vulkan** here, with the system's multiarch folders (where the blob's Vulkan driver is) added
-  after the `/opt` glibc. On the clone it is 3-32% faster than GLES (the RK3326's CPU pays more per GLES draw). Set
-  `FNV_GFX_API=gles` to use GLES.
+  after the glibc runtime. On the clone it is 3-32% faster than GLES (the RK3326's CPU pays more per GLES draw).
+  Settings > Display > Renderer switches to GLES (next start).
 
 Quit from the game menu, or hold the guide/menu button for 2 seconds. EmulationStation restarts when the game exits.
 
@@ -309,11 +314,14 @@ Skyrim folder). Everything else works as for New Vegas, with these differences:
 - **Build:** -O2 with profile-guided optimisation from Skyrim play on the RG35XX Pro (`profiles/tes5.proftext`). The
   texture pack is about 2.7 GB; `Skyrim - Textures.bsa` is cut to its small levels (`Skyrim - Textures_s.bsa`) and the
   rest streams from the pack with a 32 MB budget. The build also adds the port's options to System > Settings >
-  Display (Resolution, Interface Size, FPS Limit, FPS Counter, Draw Distance) by patching the Journal menu from your
-  `Skyrim - Interface.bsa` into `Data/Interface/quest_journal.swf`. A shader list (`profiles/tes5.glprograms.txt`: the
+  Display (Resolution, Interface Size, FPS Limit, FPS Counter, Draw Distance, Renderer, Extra Worker Thread) by
+  patching the Journal menu from your `Skyrim - Interface.bsa` into `Data/Interface/quest_journal.swf` (made again on
+  every build and update, so new options arrive with an update). A shader list (`profiles/tes5.glprograms.txt`: the
   game's shader hashes, found by a tour of every cell) goes in as `glprograms.txt`: with GLES the game compiles those
   shaders in the background from the main menu on, instead of while you play.
-- **Renderer:** Vulkan on the R36S (ArkOS), GLES on the RG35XX Pro (Vulkan's buffer pool cost ~110 MB there).
+- **Renderer:** Vulkan on the R36S, GLES on the RG35XX Pro (Vulkan is GPU-bound there: ~19 vs ~24 fps in Riverwood).
+  Settings > Display > Renderer changes it (next start). **Extra Worker Thread** runs the interface job on a helper
+  thread; it measured no gain on either device and is off by default.
 - **Status:** a newer, experimental port, playable with the lowest settings: about 17-30 fps on the RG35XX Pro
   (Mali blob) and 18-21 fps on an R36S clone (dArkOS, Vulkan), 640x480 interface with the world at 320x240. The first start takes
   about a minute to the main menu (the game reading its plugins). Tested: the
@@ -373,13 +381,15 @@ were solved.
     - `host_linux*.cpp`: process, window, input
     - `gfx_gles.cpp` and `gfx_d3dbc.cpp`: D3D9 → GLES 3, with a shader translator
     - `gfx_vk.cpp` and `gfx_vk_glsl.cpp`: D3D9 → Vulkan, reusing the translator's output. Each device profile picks
-      the renderer (`T_GFX_API` in `setup/targets/`): Vulkan on both the RG35XX Pro and the R36S clone (it halves the
-      CPU cost of each draw call). `FNV_GFX_API=gles` or `vulkan` overrides it; without the Mali blob's Vulkan driver
-      (stock ROCKNIX with Panfrost) the port uses GLES. The
+      the default renderer (`T_GFX_API` in `setup/targets/`, `T_GFX_API_TES5` for Skyrim): Vulkan on both the RG35XX Pro
+      and the R36S clone (it halves the CPU cost of each draw call), GLES for Skyrim on the RG35XX Pro. The Display
+      menu's Renderer option (port.ini `renderer=`) overrides the default, `FNV_GFX_API=gles|vulkan` overrides both;
+      without the Mali blob's Vulkan driver (stock ROCKNIX with Panfrost) the port uses GLES. The
       first visit to an area stutters while shaders and pipelines compile; they are cached in `vkshaders/`.
     - `pal_*.cpp`: Win32, DirectSound, DirectShow and XInput emulation
     - `fnv_hooks.cpp`: game-specific fixes, the added menu options, and parallel scene culling (the game thread and
-      two workers split the per-frame visibility walk, interiors included; `FNV_PCULL=0` turns it off)
+      two workers split the per-frame visibility walk, interiors included; `FNV_PCULL=0` turns it off);
+      `fo3_hooks.cpp` and `tes5_hooks.cpp`: the same for Fallout 3 and Skyrim
   - `recomp/tools/recomp_build_linux.py`: the build (armhf, aarch64 and i686 targets; PGO and LTO options).
   - `recomp/tools/texpack/`: the ETC2 texture packer. `recomp/tools/mobile_archives.py` shrinks the archives.
 - `scripts/device/`: the launcher, plus test and benchmark scripts that run on the device.

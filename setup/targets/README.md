@@ -5,7 +5,8 @@ that have a profile for the chosen device. To support another distribution (or d
 it a new name and adjust the values below; nothing else in the repository needs to change.
 
 The file is read twice: by `build.sh` on the PC (to build the binary and to install), and on the device, where it is
-copied as `fnv/target.conf` and read by `fnv/play.sh` and the ports entry `Fallout New Vegas.sh`. Use plain sh
+copied as `fnv/target.conf` (`fo3/`, `skyrim/` for the other games) and read by the game folder's `play.sh` and its
+ports entry. Use plain sh
 assignments only (no bash features, no commands run at load time).
 
 | Variable | Meaning |
@@ -32,5 +33,7 @@ files on the tested device. An installed game keeps its own: `--deploy` never ov
 
 Fallout 3 reads `<device>-<distro>.fo3.settings/` the same way, into `fo3/docs/My Games/Fallout3/` (so far only
 `port.ini`: the same options as New Vegas without the Strip draw distance; Image Space has no switch in Fallout 3).
-The profile itself (`<device>-<distro>.sh`) is shared by both games.
+Skyrim reads `<device>-<distro>.tes5.settings/` (into `skyrim/docs/My Games/Skyrim/`; none exist yet: Skyrim's INI
+files come from `Skyrim_default.ini` and the port's low preset on the first start). The profile itself
+(`<device>-<distro>.sh`) is shared by all three games.
 

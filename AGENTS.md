@@ -1,7 +1,7 @@
 # FNV on a handheld: contributor notes
 
-Fallout: New Vegas (your own Steam or GOG copy) running natively on an **Anbernic RG35XX Pro** and on R36S-style
-clones. It uses the static recompilation from [SgtMetz/fnv-web-recomp](https://github.com/SgtMetz/fnv-web-recomp),
+Fallout: New Vegas (your own Steam or GOG copy), and with the same runtime Fallout 3 and Skyrim (2011), running natively
+on an **Anbernic RG35XX Pro** and on R36S-style clones. It uses the static recompilation from [SgtMetz/fnv-web-recomp](https://github.com/SgtMetz/fnv-web-recomp),
 built on [momusdigital/fnv_decomp](https://github.com/momusdigital/fnv_decomp). The goal is to see how far it can be
 pushed on a 1 GB Mali-G31 handheld; "potato" quality is expected.
 
@@ -14,17 +14,23 @@ install or play the game.
 Playable from the Ports menu on both devices: base game and all DLC, sound effects, voices, music, radio, controller
 with rumble. No video playback (Bink is skipped).
 
-- Renderer: **Vulkan by default** where the Mali blob's Vulkan ICD exists (GLES with `FNV_GFX_API=gles`, and on
-  Mesa/Panfrost). ETC2 texture pack with **texture streaming by default**: mip chains up to 1024 px loaded into a
+- Renderer: chosen per device profile (`T_GFX_API`, Skyrim `T_GFX_API_TES5`; the launchers pass it as
+  `FNV_GFX_API_DEFAULT`): **Vulkan** where the Mali blob's Vulkan ICD exists, except Skyrim on the RG35XX Pro (GLES);
+  GLES on Mesa/Panfrost. Each game's Settings > Display > **Renderer** (port.ini `renderer=`, next start) overrides the
+  default; an explicit `FNV_GFX_API=gles|vulkan` overrides both. Vulkan skips depth/stencil loads and stores a pass
+  does not need (`VK_KHR_load_store_op_none`; `FNV_VK_DEPTH_NONE=0` off). ETC2 texture pack with **texture streaming by default**: mip chains up to 1024 px loaded into a
   fixed pool (Settings > Texture Size; Small = 32 MB is the recommended default on 1 GB devices).
 - **Parallel scene culling on by default** (`FNV_PCULL=3`): the game thread plus two workers split the main culling
   pass, including interior portal rooms and NPC heads.
 - Native-resolution interface (640x480) with a lower world resolution (menu Resolution, 480x360 default), FXAA,
   8-bit HDR targets on the H700 launcher, command ring 16 MB (`FNV_RING_MB=16`).
 - Shipping build: **aarch64 + PGO + graphics** (`fnv_a64gfx`). armhf and i686 builds still work for experiments.
-- Typical frame rates with saved settings (320x240 world to isolate the CPU): H700 GLES Strip ~14, gate ~24.6,
-  Ultra-Luxe ~19; clone Vulkan Strip ~13.4, Ultra-Luxe ~14.5, saloon ~23.6. Both devices are mostly game-thread-bound
-  once the renderer uses Vulkan.
+- Typical frame rates with saved settings (2026-12-20, 320x240 world to isolate the CPU): H700 GLES Strip ~14, gate
+  ~24.6, Ultra-Luxe ~19; clone Vulkan Strip ~13.4, Ultra-Luxe ~14.5, saloon ~23.6. Both devices are mostly
+  game-thread-bound once the renderer uses Vulkan.
+- A `[sys]` log line every 5 s: CPU clock (average and share at its cap), system and game CPU use, GPU / memory-bus
+  clock and load where the kernel exposes them, temperatures, each averaged over the interval (`FNV_SYS_LOG=0` off).
+  Check it before blaming code for an fps change: the R36S throttles under load.
 - Pixel shaders run at half precision (mediump) except those that square an interpolated vector (normalize it, or
   dot it with itself), which overflow fp16 past ~256 units: the water "disc seam" and pale far water.
   `FNV_HIGHP_RULE=2` restores the broader 2026-12-20 rule (it also covered the common lit surface shaders: -3.5% on
@@ -46,8 +52,8 @@ with rumble. No video playback (Bink is skipped).
 | `fnv_decomp/` | Clone of the decompilation (names, `build/units.json`, `build/image_check.json`), not tracked. |
 | `toolchains/`, `sysroot-aarch64*/`, `dl/`, `venv/`, `wineprefix/` | Downloaded tools / sysroots / caches, not tracked. `build.sh` fetches what it needs. |
 | `setup/targets/<device>-<distro>.sh` | One profile per device/distribution pair (`T_*` variables; see `setup/targets/README.md`). The profile is copied to `fnv/target.conf` and read by the launcher on the device. |
-| `scripts/` | `build_deploy.sh`, `remote_bench.sh`, `symprof.py`, `stack_profile.py`, `make_order.py`. `device/`: `play.sh` + `Fallout New Vegas.sh` (ports-menu launcher; Fallout 3's in `device/fo3/`) and test scripts (`devgfx.sh`, `gfxrun.sh`, `devbench.sh`, `devprof.sh`, `route.sh`, `sky.sh`, `census.sh`, ...). |
-| `profiles/` | Link order files. PGO profiles live in `recomp/out/recomp/merged_*.profdata` (not tracked); the public build uses `profiles/a64gfx.proftext`. |
+| `scripts/` | `build_deploy.sh`, `remote_bench.sh`, `symprof.py`, `stack_profile.py`, `make_order.py`. `device/`: `play.sh` + `Fallout New Vegas.sh` (ports-menu launcher; Fallout 3's in `device/fo3/`, Skyrim's in `device/tes5/`) and test scripts (`devgfx.sh`, `gfxrun.sh`, `devbench.sh`, `devprof.sh`, `route.sh`, `sky.sh`, `census.sh`, ...). `tes5/patch_journal.py`: Skyrim's Display options. |
+| `profiles/` | PGO profiles as text (`a64gfx.proftext` New Vegas, `tes5.proftext` Skyrim; paths written as `@ROOT@`), `tes5.glprograms.txt` (Skyrim's GLES program warm-up list: shader hashes only), link order files. |
 
 The device folder (`fnv/`) holds `fnv_a64gfx` (the play build, stripped), `FalloutNV.exe`, the INIs, `play.sh`,
 `textures.etc2pack`, `shadercache/`, `docs/` (the game's My Games folder: saves, `Fallout.ini`, `port.ini` with the
@@ -82,7 +88,11 @@ small levels (`Skyrim - Textures_s.bsa`, the rest streams from the ETC2 pack), p
 tour and play, no game data). Per-target renderer for Skyrim: `T_GFX_API_TES5` (else `T_GFX_API`). Skyrim lifts fold
 small displacements into guest loads/stores (`recomp/tools/recomp.py` ea_fold, `FNV_EA` in fnv_recomp.h; New Vegas's
 output is unchanged; `FNV_EA_FOLD=0` off) and use inline atomics on aarch64; the HUD compass update runs every 2nd
-frame (`FNV_COMPASS_EVERY`); `FNV_JOB_OFFLOAD` (UI job on a helper thread) is an experiment, off. PGO profile writes
+frame (`FNV_COMPASS_EVERY`); the UI job can run on a helper thread (Display > Extra Worker Thread, port.ini `worker=`,
+switched per job phase; `FNV_JOB_OFFLOAD=<mode>` overrides): no gain measured on the RG35XX Pro or the R36S, off by
+default. The Journal patch adds Resolution, Interface Size, FPS Limit, FPS Counter, Draw Distance, Renderer and Extra
+Worker Thread (IDs 1000-1006 in tes5_hooks.cpp `dispopt`; movies patched by older builds lack the newer entries, which
+are then skipped; every build regenerates the movie). PGO profile writes
 replace the file (they used to stack snapshots); the presets keep the stock 5x5 loaded cells. The native
 Android app (Skyrim only) lives in the private tree and is not part of this repository yet.
 
@@ -351,11 +361,9 @@ renderer-thread-bound (~45 us per draw in the driver).
   set per draw. H700 Strip: 156 -> 118 pipelines, but Mali compiles each one slower (cold total 10.1 vs 9.9 s) and
   fps is equal, so no gain while the warm-up already moves compiles to the menu. A
   **shipped pipeline list** (`vkpipelines.txt`, recorded on a tour) would remove the first-session compile stalls
-  for new installs; it names game shader hashes, so whether to ship it is undecided.
+  for new installs; it names game shader hashes, as Skyrim's shipped GLES list (`profiles/tes5.glprograms.txt`) does.
 - **Compressed sound buffers** (the Xbox 360 keeps its sounds as XMA in memory): the game's DirectSound buffers are
   PCM, 11-26 MB resident; storing them compressed (e.g. 4:1 ADPCM) and decoding in the mixer would free ~8-20 MB.
-- **PGO profile refresh** from real graphics play (exteriors, interiors, combat, menus); the current profile is
-  headless-porch biased.
 - **Dynamic resolution**: scale the 3D view between e.g. 360p and 480x360 by GPU time (HUD stays native). Best
   quality/fps trade for a GPU-bound device.
 - Registration decision precompute and water visibility scan (AI/obstacle thread) need RE proof first.
