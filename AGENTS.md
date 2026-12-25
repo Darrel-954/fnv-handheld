@@ -75,12 +75,15 @@ Skyrim 2011 (`TESV.exe` 1.9.32.0.8, Steam; SE/AE are a different game) builds wi
 `recomp/port/recomp/tes5_hooks.cpp` + `tes5_hooks.txt`, `-DFNV_GAME_TES5`, outputs `recomp/out/recomp_tes5/`,
 `game/tes5/`, `work/tes5/`, `output/skyrim/` + `output/Skyrim.sh`, binary `tes5_a64gfx`, launchers
 `scripts/device/tes5/`. `build.sh` (game 3 / `--game tes5`) runs Steamless (sha256 pinned before and after),
-builds -O2 with PGO from `profiles/tes5.proftext` (RG35XX Pro play, GLES: the Vulkan renderer has almost no counts
-in it, so it is compiled as cold code; a Vulkan session merged in is planned), cuts `Skyrim - Textures.bsa` to its
+builds -O2 with PGO from `profiles/tes5.proftext` (an RG35XX Pro GLES session and an R36S Vulkan session, merged), cuts `Skyrim - Textures.bsa` to its
 small levels (`Skyrim - Textures_s.bsa`, the rest streams from the ETC2 pack), patches the Journal menu
 (`scripts/tes5/patch_journal.py` -> `Data/Interface/quest_journal.swf`: the Display options) and copies
 `profiles/tes5.glprograms.txt` as `glprograms.txt` (GLES program warm-up list: the game's shader hashes from a cell
-tour and play, no game data). Per-target renderer for Skyrim: `T_GFX_API_TES5` (else `T_GFX_API`). The native
+tour and play, no game data). Per-target renderer for Skyrim: `T_GFX_API_TES5` (else `T_GFX_API`). Skyrim lifts fold
+small displacements into guest loads/stores (`recomp/tools/recomp.py` ea_fold, `FNV_EA` in fnv_recomp.h; New Vegas's
+output is unchanged; `FNV_EA_FOLD=0` off) and use inline atomics on aarch64; the HUD compass update runs every 2nd
+frame (`FNV_COMPASS_EVERY`); `FNV_JOB_OFFLOAD` (UI job on a helper thread) is an experiment, off. PGO profile writes
+replace the file (they used to stack snapshots); the presets keep the stock 5x5 loaded cells. The native
 Android app (Skyrim only) lives in the private tree and is not part of this repository yet.
 
 By hand: as below with `FNV_GAME=fo3` exported and `--exe $P/game/fo3/Fallout3.exe`; outputs under `out/recomp_fo3/`.

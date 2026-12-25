@@ -29,6 +29,7 @@ const char* (*g_pal_ini_port_hook)(const char* app, const char* key) = nullptr; 
 
 int64_t g_pal_mem[PAL_MEM_COUNT];
 
+void fnv_host_note_tid(uint32_t tid) __attribute__((weak));   // host_linux.cpp (the stack sampler's lock owner)
 namespace {
 int strcasecmp_portable(const char* a, const char* b);
 // ---- last error -------------------------------------------------------------------------------------------------
@@ -95,7 +96,7 @@ std::atomic<uint32_t> g_next_tid{0x100};
 thread_local uint32_t t_tid;
 uint32_t cur_tid()
 {
-    if (!t_tid) t_tid = g_next_tid.fetch_add(4);
+    if (!t_tid) { t_tid = g_next_tid.fetch_add(4); if (::fnv_host_note_tid) ::fnv_host_note_tid(t_tid); }
     return t_tid;
 }
 

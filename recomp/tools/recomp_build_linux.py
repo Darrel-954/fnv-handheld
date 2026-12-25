@@ -97,6 +97,11 @@ CFLAGS = TARGET + [os.environ.get('FNV_OPT', '-O2'), '-fno-strict-aliasing', '-f
 if ANDROID:      # position-independent (a shared library); the launcher picks its address
     CFLAGS = [('-fPIC' if f == '-fno-pie' else f) for f in CFLAGS] + ['-DFNV_ANDROID=1']
 CFLAGS += [] if game.FNV else ['-DFNV_GAME_FO3=1'] if game.FO3 else ['-DFNV_GAME_TES5=1']
+# Skyrim on the aarch64 handhelds (A53/A35: no LSE atomics): the atomics inline (LL/SC) instead of calling the outline
+# helpers, which test for LSE on every call (atomic adds were 4.7% of the clone's main thread; part of the +2.6% CPU-side
+# change of 2026-12-25 with the culling and displacement-folding changes). FNV_OUTLINE_ATOMICS=1 keeps the helpers.
+if AARCH64 and game.TES5 and os.environ.get('FNV_OUTLINE_ATOMICS') != '1':
+    CFLAGS += ['-mno-outline-atomics']
 CFLAGS += os.environ.get('FNV_CFLAGS', '').split()       # experiments, e.g. FNV_CFLAGS=-mthumb FNV_VARIANT=thumb
 if GFX and ANDROID:   # the front end over port/recomp/android_sdl (EGL, no SDL); Vulkan headers for gfx_vk.cpp
     CFLAGS += ['-DFNV_GFX=1', '-isystem', str(ROOT / 'port/recomp/android_sdl'),

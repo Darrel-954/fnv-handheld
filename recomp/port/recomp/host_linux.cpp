@@ -17,6 +17,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <exception>
+#if defined(__GLIBC__) && !defined(FNV_ANDROID)
+#include <execinfo.h>
+#endif
 #include <sys/mman.h>
 #include <sys/personality.h>
 #include <sys/resource.h>
@@ -188,8 +192,10 @@ struct HostThread
 {
     FnvCpu cpu;
     uint32_t teb, stack_lo, stack_hi;
+    uint32_t gtid = 0;        // the guest thread id (GetCurrentThreadId), once asked: the stack sampler's lock owner
 };
 thread_local HostThread* t_ht;
+void fnv_host_note_tid(uint32_t tid) { if (t_ht) t_ht->gtid = tid; }
 HostThread* g_main_ht;
 HostThread* g_all_threads[64];
 
@@ -200,6 +206,17 @@ HostThread* g_all_threads[64];
 // 64-bit hosts (the handhelds' aarch64 userland; x86_64 = a PC graphics build for testing): guest memory in a low
 // arena below 4 GB, brk pinned (see main)
 extern "C" void __llvm_profile_write_file(void) __attribute__((weak));   // PGO-instrumented builds only
+// Every profile write replaces the file: compiler-rt truncates it once at start-up and appends each later write, so the
+// minute-by-minute writes stacked cumulative snapshots (10-18 per session, 2026-12-25) that llvm-profdata then summed
+// (code early in a session counted many times). LLVM_PROFILE_FILE names with % patterns are left alone.
+static void pgo_write()
+{
+    if (!__llvm_profile_write_file) return;
+    const char* f = getenv("LLVM_PROFILE_FILE");
+    if (!f || !*f) f = "default.profraw";
+    if (!strchr(f, '%')) if (FILE* t = fopen(f, "wb")) fclose(t);
+    __llvm_profile_write_file();
+}
 #if defined(__aarch64__) || defined(__x86_64__)
 #define FNV_HOST64 1
 #else
@@ -769,6 +786,16 @@ void on_crash(int sig, siginfo_t* si, void* uc)
 #endif
     logf("[linux] signal %d (%s) at host pc %p (return %p), fault address %p, thread %s\n", sig, strsignal(sig),
          (void*)pc, (void*)ra, si->si_addr, t_ht == g_main_ht ? "main" : "other");
+#if defined(__GLIBC__) && !defined(FNV_ANDROID)
+    if (sig == SIGABRT)
+    {
+        // an abort() names no faulting code (pc is in libc): the host call stack, resolved offline against the
+        // unstripped binary (sporadic renderer-thread abort during Vulkan start-up on the R36S, 2026-12-25)
+        void* bt[32];
+        int n = backtrace(bt, 32);
+        for (int i = 0; i < n; ++i) logf("[linux]   host frame %d: %p\n", i, bt[i]);
+    }
+#endif
     if (t_ht)
     {
         FnvCpu& s = t_ht->cpu;
@@ -777,7 +804,7 @@ void on_crash(int sig, siginfo_t* si, void* uc)
         dump_guest_stack(s, t_ht, 24);
     }
     fflush(nullptr);
-    if (__llvm_profile_write_file) { logf("[pgo] crash: writing the profile\n"); fflush(nullptr); __llvm_profile_write_file(); }
+    if (__llvm_profile_write_file) { logf("[pgo] crash: writing the profile\n"); fflush(nullptr); pgo_write(); }
     _exit(5);
 }
 
@@ -933,33 +960,67 @@ __attribute__((weak)) void fnv_linux_frontend_start() {}
 // cpu.esp is written back at calls, so a leaf body's own frame may be missing: the callers are exact.
 void fnv_linux_stack_profile(const char* path)
 {
+    // FNV_STACK_ALL=1 (2026-12-25): every guest thread, each sample tagged 0x80000000 | thread slot before its count
+    // (the AI workers' jobs, e.g. the UI step on a worker); otherwise the main thread only (untagged). The chain is the
+    // guest return addresses found on the stack (innermost first), as of the thread's last register write-back (calls).
     struct Args { std::string path; };
     fnv_host_spawn([](void* p) {
         std::string path = ((Args*)p)->path;
         delete (Args*)p;
         double secs = getenv("FNV_STACK_SECONDS") ? atof(getenv("FNV_STACK_SECONDS")) : 60;
+        const bool all = getenv("FNV_STACK_ALL") && atoi(getenv("FNV_STACK_ALL"));
+#ifdef FNV_GAME_TES5
+        const uint32_t text_hi = 0x01060000u;
+#else
+        const uint32_t text_hi = 0x00fdf000u;
+#endif
+#ifdef FNV_GAME_TES5
+        // Skyrim's boot stage stays "main" (no porch): a fixed delay after start (FNV_STACK_DELAY seconds, default 70)
+        while (!g_main_ht) usleep(100000);
+        usleep((useconds_t)((getenv("FNV_STACK_DELAY") ? atof(getenv("FNV_STACK_DELAY")) : 70.0) * 1e6));
+#else
         while (g_pal_boot.stage < kBootPorch || !g_main_ht) usleep(100000);
         usleep(10u * 1000000u);
-        logf("[profile] sampling the main thread's guest stack for %.0f s\n", secs);
+#endif
+        logf("[profile] sampling %s guest stack for %.0f s\n", all ? "every thread's" : "the main thread's", secs);
         std::vector<uint32_t> buf;
         buf.reserve(16u << 20);
         double end = elapsed() + secs;
         uint32_t samples = 0;
-        while (elapsed() < end)
-        {
-            HostThread* ht = g_main_ht;
+        // FNV_STACK_LOCK=<address>: a spin lock (owner thread id at +0, e.g. Skyrim's BSSpinLock): every round starts
+        // with 0xC0000000 | the owner's thread slot (0xff: free or unknown), to see what the holder does
+        const uint32_t lock = getenv("FNV_STACK_LOCK") ? (uint32_t)strtoul(getenv("FNV_STACK_LOCK"), nullptr, 0) : 0;
+        auto walk = [&](HostThread* ht, uint32_t tag) {
             uint32_t esp = __atomic_load_n(&ht->cpu.esp, __ATOMIC_RELAXED), chain[96];
             uint32_t n = 0;
             for (uint32_t q = esp & ~3u; q >= ht->stack_lo && q + 4 <= ht->stack_hi && n < 96; q += 4)
             {
                 uint32_t v = M32(q);
-                if (v < g_image_lo + 0x1006 || v >= 0x00fdf000u) continue;
+                if (v < g_image_lo + 0x1006 || v >= text_hi) continue;
                 bool call = M8(v - 5) == 0xe8 || (M8(v - 6) == 0xff && (M8(v - 5) & 0x38) == 0x10) ||
                             (M8(v - 3) == 0xff && (M8(v - 2) & 0xf8) == 0x50) || (M8(v - 2) == 0xff && (M8(v - 1) & 0xf8) == 0xd0);
                 if (call) chain[n++] = v;
             }
+            if (tag) buf.push_back(tag);
             buf.push_back(n);
             buf.insert(buf.end(), chain, chain + n);
+        };
+        while (elapsed() < end)
+        {
+            if (lock)
+            {
+                const uint32_t owner = __atomic_load_n((uint32_t*)(uintptr_t)lock, __ATOMIC_RELAXED);
+                uint32_t slot = 0xff;
+                for (uint32_t i = 0; owner && i < 64; ++i)
+                    if (g_all_threads[i] && g_all_threads[i]->gtid == owner) { slot = i; break; }
+                buf.push_back(0xC0000000u | slot);
+            }
+            if (all)
+            {
+                for (uint32_t i = 0; i < 64; ++i)
+                    if (HostThread* ht = g_all_threads[i]) walk(ht, 0x80000000u | i);
+            }
+            else walk(g_main_ht, 0);
             ++samples;
             usleep(1000);
         }
@@ -1109,6 +1170,15 @@ int main(int argc, char** argv)
     stack_t ss = {altstack, 0, sizeof altstack};
     sigaltstack(&ss, nullptr);
     for (int sig : {SIGSEGV, SIGILL, SIGFPE, SIGABRT}) sigaction(sig, &sa, nullptr);
+    // an uncaught C++ exception (std::bad_alloc, a std::thread or container error) ends in abort(): log what it was
+    std::set_terminate([] {
+        const char* what = "unknown";
+        try { if (auto e = std::current_exception()) std::rethrow_exception(e); else what = "no exception (terminate)"; }
+        catch (const std::exception& x) { logf("[linux] terminate: uncaught %s\n", x.what()); }
+        catch (...) { logf("[linux] terminate: uncaught %s exception\n", what); }
+        fflush(nullptr);
+        abort();
+    });
     sa.sa_sigaction = on_bus;
     sigaction(SIGBUS, &sa, nullptr);
 #if defined(__i386__)
@@ -1193,10 +1263,10 @@ int main(int argc, char** argv)
         if (__llvm_profile_write_file) signal(SIGTERM, [](int) { g_term = 1; });
         for (int tick = 0;; ++tick)
         {
-            if (g_term) { logf("[pgo] SIGTERM: writing the profile\n"); fflush(nullptr); __llvm_profile_write_file(); _exit(0); }
-            // and every minute: the counters are cumulative, so a rare crash on a long collection route (the
-            // teleport-time pool race, docs/skyrim.md) keeps everything up to the last write
-            if (__llvm_profile_write_file && tick && tick % 240 == 0) __llvm_profile_write_file();
+            if (g_term) { logf("[pgo] SIGTERM: writing the profile\n"); fflush(nullptr); pgo_write(); _exit(0); }
+            // and every minute (each write replaces the file: pgo_write): the counters are cumulative, so a rare crash on
+            // a long collection route (the teleport-time pool race, docs/skyrim.md) keeps everything up to the last write
+            if (__llvm_profile_write_file && tick && tick % 240 == 0) pgo_write();
             if (tick % 8 == 0) pin_sweep();             // FNV_PIN_MAIN: keep new threads off the main thread's core
             usleep(250000);
             uint32_t stage = g_pal_boot.stage;
@@ -1283,7 +1353,7 @@ int main(int argc, char** argv)
                     logf("[bench]   host pc %08x: %u\n", g_align_pc[i].load(), g_align_n[i].load());
 #endif
                 fflush(nullptr);
-                if (__llvm_profile_write_file) __llvm_profile_write_file();   // instrumented PGO builds: flush before _exit
+                pgo_write();   // instrumented PGO builds: flush before _exit
                 _exit(0);
             }
         }

@@ -46,6 +46,20 @@ extern "C" void fnv_trace_enter(uint32_t addr);
 #define FNV_ENTER(a) ((void)0)
 #endif
 
+// Guest addresses with a displacement (2026-12-25, Skyrim lifts only: tools/recomp.py ea_fold): FNV_EA(base, disp) is the
+// host pointer base + sign-extended disp computed in 64 bits, so the compiler folds the displacement into the load or
+// store (`ldr w0, [x1, #0x4c]`) instead of a 32-bit add first; for a valid guest pointer (below 0xF7000000, small or
+// negative displacements) it is the same address. Used as a value (lea, arithmetic) it converts to the wrapped 32-bit
+// address. fnv_ptr() is the access macros' address: a plain 32-bit address zero-extends exactly as before.
+struct FnvEA
+{
+    uintptr_t p;
+    __attribute__((always_inline)) constexpr operator uint32_t() const { return (uint32_t)p; }
+};
+#define FNV_EA(base, disp) (FnvEA{(uintptr_t)(uint32_t)(base) + (uintptr_t)(intptr_t)(int32_t)(disp)})
+__attribute__((always_inline)) static inline uintptr_t fnv_ptr(uint32_t a) { return a; }
+__attribute__((always_inline)) static inline uintptr_t fnv_ptr(FnvEA e) { return e.p; }
+
 #if defined(__arm__)
 // 32-bit ARM: x86 code makes unaligned accesses freely. Plain LDR/STR/LDRH tolerate that, but LDRD/LDM/VLDR (which
 // the compiler picks for 64-bit, float and adjacent loads it assumes aligned) fault, and arm64 kernels do not fix
@@ -62,16 +76,16 @@ typedef double __attribute__((aligned(4), may_alias)) fnv_f64u;
 typedef float __attribute__((aligned(1), may_alias)) fnv_f32u;
 typedef double __attribute__((aligned(1), may_alias)) fnv_f64u;
 #endif
-#define M8(a) (*(uint8_t*)(uintptr_t)(uint32_t)(a))
-#define M16(a) (*(fnv_u16u*)(uintptr_t)(uint32_t)(a))
-#define M32(a) (*(fnv_u32u*)(uintptr_t)(uint32_t)(a))
-#define M64(a) (*(fnv_u64u*)(uintptr_t)(uint32_t)(a))
-#define MF(a) (*(fnv_f32u*)(uintptr_t)(uint32_t)(a))
-#define MD(a) (*(fnv_f64u*)(uintptr_t)(uint32_t)(a))
+#define M8(a) (*(uint8_t*)fnv_ptr(a))
+#define M16(a) (*(fnv_u16u*)fnv_ptr(a))
+#define M32(a) (*(fnv_u32u*)fnv_ptr(a))
+#define M64(a) (*(fnv_u64u*)fnv_ptr(a))
+#define MF(a) (*(fnv_f32u*)fnv_ptr(a))
+#define MD(a) (*(fnv_f64u*)fnv_ptr(a))
 typedef float __attribute__((aligned(1), may_alias)) fnv_f32b;
 typedef double __attribute__((aligned(1), may_alias)) fnv_f64b;
-#define MFU(a) (*(fnv_f32b*)(uintptr_t)(uint32_t)(a))       // byte-safe (tools/recomp.py unaligned_fp)
-#define MDU(a) (*(fnv_f64b*)(uintptr_t)(uint32_t)(a))
+#define MFU(a) (*(fnv_f32b*)fnv_ptr(a))       // byte-safe (tools/recomp.py unaligned_fp)
+#define MDU(a) (*(fnv_f64b*)fnv_ptr(a))
 #elif defined(FNV_MEM_ACQREL)
 // x86 ordering for every guest access (build with FNV_CFLAGS=-DFNV_MEM_ACQREL, aarch64): loads are load-acquire
 // (LDAR), stores store-release (STLR), which gives x86's load-load, load-store and store-store order (TSO minus the
@@ -106,24 +120,24 @@ template <typename T> struct FnvAR
     T operator++(int) const { T o = *this; *this = (T)(o + 1); return o; }
     T operator--(int) const { T o = *this; *this = (T)(o - 1); return o; }
 };
-#define M8(a) (FnvAR<uint8_t>{(uintptr_t)(uint32_t)(a)})
-#define M16(a) (FnvAR<uint16_t>{(uintptr_t)(uint32_t)(a)})
-#define M32(a) (FnvAR<uint32_t>{(uintptr_t)(uint32_t)(a)})
-#define M64(a) (FnvAR<uint64_t>{(uintptr_t)(uint32_t)(a)})
-#define MF(a) (FnvAR<float>{(uintptr_t)(uint32_t)(a)})
-#define MD(a) (FnvAR<double>{(uintptr_t)(uint32_t)(a)})
+#define M8(a) (FnvAR<uint8_t>{fnv_ptr(a)})
+#define M16(a) (FnvAR<uint16_t>{fnv_ptr(a)})
+#define M32(a) (FnvAR<uint32_t>{fnv_ptr(a)})
+#define M64(a) (FnvAR<uint64_t>{fnv_ptr(a)})
+#define MF(a) (FnvAR<float>{fnv_ptr(a)})
+#define MD(a) (FnvAR<double>{fnv_ptr(a)})
 #define MFU(a) MF(a)
 #define MDU(a) MD(a)
 #define FNV_STACK32(a) (*(uint32_t*)(uintptr_t)(uint32_t)(a))
 #else
 #define MFU(a) MF(a)
 #define MDU(a) MD(a)
-#define M8(a) (*(uint8_t*)(uintptr_t)(uint32_t)(a))
-#define M16(a) (*(uint16_t*)(uintptr_t)(uint32_t)(a))
-#define M32(a) (*(uint32_t*)(uintptr_t)(uint32_t)(a))
-#define M64(a) (*(uint64_t*)(uintptr_t)(uint32_t)(a))
-#define MF(a) (*(float*)(uintptr_t)(uint32_t)(a))
-#define MD(a) (*(double*)(uintptr_t)(uint32_t)(a))
+#define M8(a) (*(uint8_t*)fnv_ptr(a))
+#define M16(a) (*(uint16_t*)fnv_ptr(a))
+#define M32(a) (*(uint32_t*)fnv_ptr(a))
+#define M64(a) (*(uint64_t*)fnv_ptr(a))
+#define MF(a) (*(float*)fnv_ptr(a))
+#define MD(a) (*(double*)fnv_ptr(a))
 #endif
 #ifndef FNV_STACK32
 #define FNV_STACK32(a) M32(a)
@@ -200,8 +214,8 @@ inline void fnv_store_release0(uint32_t a)
     if (a & 3u) { __atomic_thread_fence(__ATOMIC_RELEASE); M32(a) = 0u; }      // atomics need natural alignment
     else __atomic_store_n((uint32_t*)(uintptr_t)a, 0u, __ATOMIC_RELEASE);
 }
-#define MREL(a, v) do { uint32_t a__ = (uint32_t)(a), v__ = (uint32_t)(v); \
-    if (__builtin_expect(v__ == 0u && fnv_weak_memory, 0)) fnv_store_release0(a__); else M32(a__) = v__; } while (0)
+#define MREL(a, v) do { auto a__ = (a); uint32_t v__ = (uint32_t)(v); \
+    if (__builtin_expect(v__ == 0u && fnv_weak_memory, 0)) fnv_store_release0((uint32_t)a__); else M32(a__) = v__; } while (0)
 #define PUSH(v) do { uint32_t v__ = (uint32_t)(v); s.esp -= 4; FNV_STACK32(s.esp) = v__; } while (0)
 #define POP() (s.esp += 4, FNV_STACK32(s.esp - 4))
 #define ST(i) (s.st[s.depth - 1 - (i)])

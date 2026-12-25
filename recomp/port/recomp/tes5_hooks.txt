@@ -35,3 +35,4 @@
 00a60c80   # BSScaleformManager::LoadMovie(menu, view&, name, scale mode, alpha): bigger menus on 4:3 (FNV_UI_SCALEMODE)
 008a9a00   # Journal settings: RequestDisplayOptions handler: fill the port's entries (ID 1000..) from port.ini
 008aa940   # Journal settings: OptionChange handler: the port's entries (ID 1000..) to port.ini
+0074ffc0   # the HUD compass quest-target update (PlayerCharacter, from the HUD update 0x00863b40): every 2nd frame

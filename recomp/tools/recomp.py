@@ -149,6 +149,35 @@ TES5_AFTER = {
 GAME_AFTER = FO3_AFTER if game.FO3 else TES5_AFTER if game.TES5 else {}
 
 
+# ---- displacement folding (2026-12-25, Skyrim lifts) -----------------------------------------------------------------
+# A guest access [regs + disp] was M32((uint32_t)(0u + s.ecx + 0x4u)): the 32-bit sum (x86 wraps at 4 GB) costs an add
+# before every displaced load or store on aarch64. FNV_EA(base, disp) (port/recomp/fnv_recomp.h) adds the sign-extended
+# displacement in 64 bits, which the compiler folds into the access; the same address for every valid guest pointer
+# (the arena ends at 0xF7000000) with a field-sized displacement (|disp| < 64 KB; larger ones are a global's address
+# with an index register, whose sum can be "negative"). Only the access macros' address arguments change:
+# lea and other value uses keep the 32-bit expression. FNV_EA_FOLD=0: off.
+_EA_RE = re.compile(r'\b(M8|M16|M32|M64|MF|MD|MFU|MDU|MREL)\(\(uint32_t\)\(0u ((?:[+-] s\.[a-z]+(?:\*[1248])? )+)([+-]) (0x[0-9a-f]+)u\)')
+
+
+def ea_fold(text):
+    def rep(m):
+        d = int(m.group(4), 16)
+        if m.group(3) == '-':
+            d = -d
+        d = ((d + 0x80000000) & 0xffffffff) - 0x80000000
+        if not -0x10000 < d < 0x10000:
+            # a global's address as the displacement with a register index ([eax*4 + 0x1b3e580], a negative index):
+            # the 32-bit sum wraps back below 4 GB, a 64-bit one does not (PC: fault at 0x101b3e580 at start-up)
+            return m.group(0)
+        return '%s(FNV_EA(0u %s, %d)' % (m.group(1), m.group(2).strip(), d)
+    n = [0]
+    def count(m):
+        r = rep(m)
+        n[0] += r != m.group(0)
+        return r
+    return _EA_RE.sub(count, text), n[0]
+
+
 class Recompiler(ls.Lifter):
     def __init__(self, exe, text, starts, sizes, names):
         self.starts = starts                  # sorted function starts (recipe)
@@ -521,6 +550,12 @@ class Recompiler(ls.Lifter):
                         n_f += 1
                         n_a += n
             print('ssp: %d accesses promoted in %d functions' % (n_a, n_f), flush=True)
+        if game.TES5 and os.environ.get('FNV_EA_FOLD', '1') != '0':   # Skyrim only: New Vegas's output stays as it is
+            n_ea = 0
+            for a in lifted:
+                lifted[a], k = ea_fold(lifted[a])
+                n_ea += k
+            print('ea_fold: %d guest accesses with a 64-bit displacement' % n_ea, flush=True)
         summ = {} if os.environ.get('FNV_X87_DYNAMIC') else x87_static.summaries(lifted, skip=lambda a: a >= CRT_LO)
         self.x87_stats = [0, 0]
         jobs = lift_jobs()

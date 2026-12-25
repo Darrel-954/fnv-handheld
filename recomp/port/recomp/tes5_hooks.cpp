@@ -246,7 +246,13 @@ bool load_map()
     }
     return true;
 }
-bool occluded(uint32_t b)
+// The bound's box corners projected (2026-12-25): the projection is linear, so the centre's clip x / y / w plus the
+// three per-axis steps give the 8 corners by additions and one reciprocal each, instead of 8 matrix products and 16
+// divisions (the culling wrapper was 6.4% of the clone's main thread, ~6,000 objects a frame). Rounding can differ from
+// the per-corner form in the last bits; FNV_OCC_CHECK=1 runs both and counts differing decisions.
+const bool occ_check = getenv("FNV_OCC_CHECK") && atoi(getenv("FNV_OCC_CHECK"));
+uint32_t check_n = 0, check_diff = 0;
+bool occluded_impl(uint32_t b, bool ref)
 {
     const Cam& k = *cam;
     const float* m = k.m;
@@ -256,13 +262,30 @@ bool occluded(uint32_t b)
     float dn = wc - r;
     if (dn < k.n * 4.f + 32.f) return false;
     float x0 = 1e30f, x1 = -1e30f, y0 = 1e30f, y1 = -1e30f;
-    for (int i = 0; i < 8; ++i)
+    if (ref)
+        for (int i = 0; i < 8; ++i)
+        {
+            float px = cx + (i & 1 ? r : -r), py = cy + (i & 2 ? r : -r), pz = cz + (i & 4 ? r : -r);
+            float W = m[12] * px + m[13] * py + m[14] * pz + m[15];
+            if (W < k.n) return false;
+            float X = (m[0] * px + m[1] * py + m[2] * pz + m[3]) / W, Y = (m[4] * px + m[5] * py + m[6] * pz + m[7]) / W;
+            x0 = fminf(x0, X); x1 = fmaxf(x1, X); y0 = fminf(y0, Y); y1 = fmaxf(y1, Y);
+        }
+    else
     {
-        float px = cx + (i & 1 ? r : -r), py = cy + (i & 2 ? r : -r), pz = cz + (i & 4 ? r : -r);
-        float W = m[12] * px + m[13] * py + m[14] * pz + m[15];
-        if (W < k.n) return false;
-        float X = (m[0] * px + m[1] * py + m[2] * pz + m[3]) / W, Y = (m[4] * px + m[5] * py + m[6] * pz + m[7]) / W;
-        x0 = fminf(x0, X); x1 = fmaxf(x1, X); y0 = fminf(y0, Y); y1 = fmaxf(y1, Y);
+        // nearest corner first: if any corner is behind the near plane the test gives up, as the per-corner loop does
+        const float aw = r * (fabsf(m[12]) + fabsf(m[13]) + fabsf(m[14]));
+        if (wc - aw < k.n) return false;
+        const float xc = m[0] * cx + m[1] * cy + m[2] * cz + m[3], yc = m[4] * cx + m[5] * cy + m[6] * cz + m[7];
+        const float dx[3] = {r * m[0], r * m[1], r * m[2]}, dy[3] = {r * m[4], r * m[5], r * m[6]}, dw[3] = {r * m[12], r * m[13], r * m[14]};
+        for (int i = 0; i < 8; ++i)
+        {
+            const float s0 = i & 1 ? 1.f : -1.f, s1 = i & 2 ? 1.f : -1.f, s2 = i & 4 ? 1.f : -1.f;
+            const float W = wc + s0 * dw[0] + s1 * dw[1] + s2 * dw[2];
+            const float iw = 1.f / W;
+            const float X = (xc + s0 * dx[0] + s1 * dx[1] + s2 * dx[2]) * iw, Y = (yc + s0 * dy[0] + s1 * dy[1] + s2 * dy[2]) * iw;
+            x0 = fminf(x0, X); x1 = fmaxf(x1, X); y0 = fminf(y0, Y); y1 = fmaxf(y1, Y);
+        }
     }
     if (x0 < -1.f || x1 > 1.f || y0 < -1.f || y1 > 1.f) return false;
     int W0 = (int)lw[0], H0 = (int)lh[0];
@@ -287,6 +310,22 @@ bool occluded(uint32_t b)
         fnv_host_log(b);
     }
     return dn > dmax * 1.02f + 16.f;
+}
+bool occluded(uint32_t b)
+{
+    const bool r = occluded_impl(b, false);
+    if (occ_check)
+    {
+        ++check_n;
+        if (occluded_impl(b, true) != r) ++check_diff;
+        if ((check_n & 0xfffff) == 0)
+        {
+            char t[120];
+            snprintf(t, sizeof t, "[occ] check: %u tests, %u decisions differ from the per-corner form\n", check_n, check_diff);
+            fnv_host_log(t);
+        }
+    }
+    return r;
 }
 // the main camera's first test of a frame: camera of this frame, the newest usable map
 void begin(uint32_t camera)
@@ -393,12 +432,22 @@ namespace maincam
 uint32_t cam = 0, checked = 0, sky_scene = 0;
 bool in_sky = false;
 const bool off = getenv("FNV_CULL") && !atoi(getenv("FNV_CULL"));   // FNV_CULL=0: no occlusion / distance tests
+// the cameras found not to be the main view: several alternate (shadow, water, portal cameras), and a single "last
+// checked" slot made every alternation rebuild and compare the camera's name (2026-12-25)
+uint32_t others[8] = {};
+uint32_t others_next = 0, others_frame = ~0u;
 inline bool is_main(uint32_t c)
 {
     if (c == cam) return true;
-    if (!c || c == checked) return false;
-    checked = c;
+    if (!c) return false;
+    if (others_frame != g_present_count)              // forgotten every frame: a freed camera's address can be reused
+    {
+        others_frame = g_present_count;
+        for (uint32_t& o : others) o = 0;
+    }
+    for (uint32_t o : others) if (o == c) return false;
     if (tes5_name(c) == "WorldRoot Camera") { cam = c; return true; }
+    others[others_next++ & 7] = c;
     return false;
 }
 }  // namespace maincam
@@ -498,6 +547,7 @@ void f_00b07c80(FnvCpu& s)
 // expects (the list was emptied or changed elsewhere) and dropped at every frame. FNV_SORT_FAST=0: the original walk;
 // FNV_SORT_CHECK=1: every insertion point compared with a full walk; FNV_SORT_LOG: counts.
 #include <unordered_map>
+#include <condition_variable>
 #include <algorithm>
 namespace passsort
 {
@@ -1128,6 +1178,77 @@ void f_00a58ff0(FnvCpu& s)
     f_00a58ff0_orig(s);
 }
 namespace jobhelp { extern bool started; }
+// ---- the UI job on a helper thread (FNV_JOB_OFFLOAD=1, 2026-12-25) -----------------------------------------------------
+// The AI phase is paced by long single jobs (gantt, docs/skyrim.md 33). The UI job 0x006f40e0 (~8 ms on the H700: the
+// HUD update incl. the compass, then each menu's movie advance) is a plain entry (9) whose segment up to the barrier at
+// entries 20/21 is work-bound on the two workers. Here the worker that claims it hands it to a helper guest thread in
+// the workers' thread group (0x00a58e20(0): its events are the workers' ones) and goes on with the next entries; every
+// synchronization entry waits until the helper is idle, so a barrier still means "everything before it is done".
+// If the helper is still busy (it never is at entry 9), the job runs inline.
+FnvCpu* fnv_host_guest_thread_cpu(uint32_t stack_size) __attribute__((weak));
+uintptr_t fnv_host_spawn(void (*fn)(void*), void* arg);
+namespace joboff
+{
+const int mode = getenv("FNV_JOB_OFFLOAD") ? atoi(getenv("FNV_JOB_OFFLOAD")) : 0;
+const bool on = mode != 0;
+// mode 1: every synchronization entry waits for the helper (H700 CPU side: phase 24.3 -> 28.6 ms, -11%: the fences at
+// entries 11/12 and 15/16, which the UI job used to run across, now stalled the workers); mode 2: only the table's final
+// barriers (entries >= 82): the UI job's output is used after the phase (the interface render on the main thread)
+constexpr uint32_t kUiJob = 0x006f40e0u;
+std::mutex mx;
+std::condition_variable cv;
+uint32_t pending = 0;
+std::atomic<int> busy{0};
+bool started = false;
+uint64_t sent = 0, inline_ = 0;
+void run(void*)
+{
+    FnvCpu* c = fnv_host_guest_thread_cpu(4u << 20);
+    uint32_t g = 0;
+    fnv_guest_call(*c, 0x00a58e20u, &g, 1);           // the workers' thread group
+    // Havok's per-thread memory router (TLS slot [0x01bb6b08]; the UI job reaches Havok through animation code): the
+    // game's per-thread holder, as 0x00584ab0 makes one: 0x54 bytes from the heap (0x00a48d60 on 0x01b418b0), then
+    // 0x00d572a0(name 0x01b11560, 0x5000, deferred 0 = set up now via 0x00d57170, 1). Without it: a fault at 0x2c.
+    c->ecx = 0x01b418b0u;
+    const uint32_t a1[3] = {0x54, 0, 0};
+    const uint32_t holder = fnv_guest_call(*c, 0x00a48d60u, a1, 3);
+    if (holder)
+    {
+        c->ecx = holder;
+        const uint32_t a2[4] = {0x01b11560u, 0x5000, 0, 1};
+        fnv_guest_call(*c, 0x00d572a0u, a2, 4);
+    }
+    char b[96]; snprintf(b, sizeof b, "[jobs] UI job helper ready (Havok thread holder %08x)\n", holder);
+    fnv_host_log(b);
+    for (;;)
+    {
+        uint32_t fn;
+        {
+            std::unique_lock<std::mutex> lk(mx);
+            cv.wait(lk, [] { return pending != 0; });
+            fn = pending; pending = 0;
+        }
+        fnv_guest_call(*c, fn, nullptr, 0);
+        busy.store(0, std::memory_order_release);
+    }
+}
+bool submit(uint32_t fn)
+{
+    if (!fnv_host_guest_thread_cpu) return false;
+    if (!started) { started = true; fnv_host_spawn(run, nullptr); }
+    int expect = 0;
+    if (!busy.compare_exchange_strong(expect, 1, std::memory_order_acq_rel)) { ++inline_; return false; }
+    { std::lock_guard<std::mutex> lk(mx); pending = fn; }
+    cv.notify_one();
+    if (++sent % 3000 == 0)
+    {
+        char b[120]; snprintf(b, sizeof b, "[jobs] UI job offloaded %llu times, inline %llu\n", (unsigned long long)sent, (unsigned long long)inline_);
+        fnv_host_log(b);
+    }
+    return true;
+}
+inline void wait_idle() { for (int k = 0; busy.load(std::memory_order_acquire); ++k) if (k > 64) { sched_yield(); k = 0; } }
+}
 void jobhelp_phase_start();
 void f_006f3ea0_orig(FnvCpu& s);
 void f_006f3ea0(FnvCpu& s)
@@ -1233,7 +1354,7 @@ void jobhelp_phase_start()
 void f_006f3a10_orig(FnvCpu& s);
 void f_006f3a10(FnvCpu& s)   // AI worker job loop (phase 1)
 {
-    if (!jobhelp::on && !jobhelp::gantt) { f_006f3a10_orig(s); return; }
+    if (!jobhelp::on && !jobhelp::gantt && !joboff::on) { f_006f3a10_orig(s); return; }
     if (!jobhelp::sync_init) jobhelp::init();
     __atomic_fetch_add((uint32_t*)(uintptr_t)jobhelp::kActive, 1u, __ATOMIC_SEQ_CST);
     for (;;)
@@ -1242,7 +1363,11 @@ void f_006f3a10(FnvCpu& s)   // AI worker job loop (phase 1)
         const uint32_t fn = jobhelp::entry(i);
         if (!fn) break;
         if (i < 96 && jobhelp::sync_[i])
+        {
             for (int k = 0; jobhelp::inflight.load(); ++k) if (k > 64) { sched_yield(); k = 0; }
+            if (joboff::on && (joboff::mode == 1 || i >= jobhelp::kLast)) joboff::wait_idle();
+        }
+        if (joboff::on && fn == joboff::kUiJob && joboff::submit(fn)) continue;
         const double j0 = jobhelp::gantt ? fnv_host_elapsed() : 0;
         fnv_guest_call(s, fn, nullptr, 0);
         if (jobhelp::gantt) jobhelp::gantt_add(i, j0, fnv_host_elapsed(), false);
@@ -1379,6 +1504,22 @@ void f_00a5cd90(FnvCpu& s)
         snprintf(buf, sizeof buf, "[ui] per frame: step 1 (0x00a5d370) %.2f ms, movie advance (0x00a5cd90) %.2f ms\n", uit::a / 300 * 1000, uit::b / 300 * 1000);
         fnv_host_log(buf); uit::a = uit::b = 0;
     }
+}
+
+// ---- compass quest targets every n-th frame (FNV_COMPASS_EVERY, default 2) --------------------------------------------
+// The HUD update 0x00863b40 (UI job 0x006f40e0, AI worker, every frame) calls 0x0074ffc0 (thiscall on the player
+// [0x01b2e8e4], no arguments, result unused): it walks the player's quest-target list (+0x338, 12-byte entries, count
+// +0x340), finds the target references (0x00571340 / 0x00571370) and rebuilds the marker sets (CRC32 map at +0x348,
+// static set 0x01b39df0). Clone call graph (2026-12-25, Riverwood): 54% of the UI step, which is ~10-14% of each AI
+// worker and one of the jobs that pace the AI phase. Markers move slowly: a skipped frame keeps the previous sets.
+// FNV_COMPASS_EVERY=1: every frame.
+void f_0074ffc0_orig(FnvCpu& s);
+static const uint32_t compass_every = [] { const char* e = getenv("FNV_COMPASS_EVERY"); int n = e ? atoi(e) : 2; return (uint32_t)(n < 1 ? 1 : n); }();
+static uint32_t compass_n;
+void f_0074ffc0(FnvCpu& s)
+{
+    if (compass_every > 1 && ++compass_n % compass_every) { hret(s, 0, 0); return; }
+    f_0074ffc0_orig(s);
 }
 
 // ---- cell animation throttle: discovery (FNV_ANIM_LOG=2) -----------------------------------------------------------
