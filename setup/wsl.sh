@@ -6,6 +6,8 @@
 #       slower), runs build.sh there, and writes the result to <out folder>
 # env: FNV_WSL_BUILD (build folder, default ~/fnv-handheld-build), plus build.sh's FNV_JOBS and FNV_SKIP_DATA
 set -euo pipefail
+# tells setup/wsl_run.bat that WSL started this script (a failure before this line is retried there)
+if [ -n "${FNV_WSL_MARK:-}" ]; then : > "$FNV_WSL_MARK" 2>/dev/null || true; fi
 
 R=$(cd "$(dirname "$0")/.." && pwd)
 die() { printf 'error: %s\n' "$*" >&2; exit 1; }

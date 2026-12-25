@@ -117,7 +117,8 @@ echo Game:   %GAME%
 echo Output: %OUT%
 echo.
 echo Updating to the latest version and rebuilding...
-wsl.exe -d "%WSLD%" --cd "%REPO%" -e bash setup/wsl.sh update "%GAME%" "%OUT%" "%TEMP%" || goto :fail
+set "WSLU="
+call "%REPO%\setup\wsl_run.bat" update "%GAME%" "%OUT%" "%TEMP%" || goto :fail
 
 echo.
 echo ==========================================================================================

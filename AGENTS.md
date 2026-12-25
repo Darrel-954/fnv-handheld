@@ -306,7 +306,9 @@ Done:
 9. Public build: Steam and GOG exes (GOG is copied directly, no Steamless), bundled glibc runtime for distros
    without a new enough system glibc, `update.sh`/`update.bat` for updating a clone or zip install (choices saved in
    `.fnv-update.conf`), `build.bat`/`update.bat` pick an Ubuntu/Debian WSL distribution by name
-   (`setup/wsl_distro.bat`, `FNV_WSL_DISTRO` overrides).
+   (`setup/wsl_distro.bat`, `FNV_WSL_DISTRO` overrides); their `wsl.sh` calls go through `setup/wsl_run.bat`, which
+   retries up to 3 times when WSL fails before `wsl.sh` started (no `FNV_WSL_MARK` marker; WSL_E_DISTRO_NOT_FOUND
+   race, issue #2).
 
 **Vulkan pipeline list and warm-up** (after FNV-nx's shipped pipeline list; `gfx_vk.cpp`): every pipeline a session
 creates is appended to `<cache>/pipelines.txt` (`vkshaders/` by default) as a text record naming the shaders by the

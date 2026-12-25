@@ -107,8 +107,10 @@ echo Game:   %GNAME%, %GAME%
 echo Output: %OUT%
 echo.
 echo Installing the build packages in WSL (if missing)...
-wsl.exe -d "%WSLD%" -u root --cd "%REPO%" -e bash setup/wsl.sh deps || goto :fail
-wsl.exe -d "%WSLD%" --cd "%REPO%" -e bash setup/wsl.sh build "%GAME%" "%OUT%" "%TEMP%" || goto :fail
+set "WSLU=-u root"
+call "%REPO%\setup\wsl_run.bat" deps || goto :fail
+set "WSLU="
+call "%REPO%\setup\wsl_run.bat" build "%GAME%" "%OUT%" "%TEMP%" || goto :fail
 
 echo.
 echo ==========================================================================================

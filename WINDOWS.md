@@ -131,6 +131,7 @@ copy over Wi-Fi instead, still by hand:
 | "FalloutNV.exe is not the Steam 1.4.0.525 exe" | Verify the game files in Steam. Patched exes (4GB patcher, mod tools) are not supported. |
 | `bad interpreter`, or bash choking on a line ending (`set -euo pipefail\r`) | The scripts were edited with a Windows tool (PowerShell `Set-Content`, Notepad). Run `sed -i 's/\r$//' build.sh setup/*.sh`, or re-check them out with git: `.gitattributes` keeps every script LF. |
 | "this WSL distribution has no apt-get" | Your default WSL distribution is not Debian-based. Install Ubuntu (step 1) and make it the default: `wsl --set-default Ubuntu`. |
+| `WSL_E_DISTRO_NOT_FOUND` ("no distribution with that name") although `wsl -l -v` lists it | A WSL service hiccup: the distribution answers one call and not the next. `build.bat` and `update.bat` try again up to 3 times on their own. If it keeps failing, run `wsl --shutdown` and start again, or build from the distribution's own terminal: `sudo bash setup/wsl.sh deps`, then `bash setup/wsl.sh build "<game folder>" "<out folder>"` from the repository folder (`/mnt/c/...`). That also shows the device and distribution dialogs. |
 | The window closes at once | Run `build.bat` from a command prompt to see the message. |
 
 For anything else, see README.md, "Troubleshooting" and "If the build breaks".
