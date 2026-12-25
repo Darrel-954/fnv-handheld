@@ -76,8 +76,8 @@ Fallout 3's result is `output\Fallout 3.sh` and `output\fo3`, Skyrim's `output\S
   several times slower.
 - The Linux build script (`build.sh`, the same one Linux users run) reads the game from your Steam folder. Your Steam
   install is only read, never changed.
-- Steamless, which removes the Steam DRM from a copy of `FalloutNV.exe`, runs as a normal Windows program from your
-  temp folder.
+- Steamless, which removes the Steam DRM from a copy of `FalloutNV.exe` or `TESV.exe` (Fallout 3 has none), runs as a
+  normal Windows program from your temp folder.
 - The result is written to `output\` in the repository folder.
 
 ## Memory
@@ -128,7 +128,7 @@ copy over Wi-Fi instead, still by hand:
 | "WSL is not installed" or "no Linux distribution" | Do step 1 again. Open Ubuntu once from the Start menu before running `build.bat`. |
 | `wsl --install` fails with 0x80370102 or mentions virtualization | Turn on virtualization in the BIOS/UEFI (see "What you need"). |
 | "Steamless produced no output" | Your antivirus may have removed `Steamless.CLI.exe` from `%TEMP%\fnv-steamless`. Allow it and run `build.bat` again. Steamless also needs the .NET Framework 4.x, which Windows 10 and 11 include. |
-| "FalloutNV.exe is not the Steam 1.4.0.525 exe" | Verify the game files in Steam. Patched exes (4GB patcher, mod tools) are not supported. |
+| "FalloutNV.exe is not the Steam 1.4.0.525 exe", or the Fallout 3 / Skyrim exe hash does not match | Verify the game files in Steam. Patched exes (4GB patcher, mod tools) are not supported; Skyrim must be the 2011 edition, not Special Edition. |
 | `bad interpreter`, or bash choking on a line ending (`set -euo pipefail\r`) | The scripts were edited with a Windows tool (PowerShell `Set-Content`, Notepad). Run `sed -i 's/\r$//' build.sh setup/*.sh`, or re-check them out with git: `.gitattributes` keeps every script LF. |
 | "this WSL distribution has no apt-get" | Your default WSL distribution is not Debian-based. Install Ubuntu (step 1) and make it the default: `wsl --set-default Ubuntu`. |
 | `WSL_E_DISTRO_NOT_FOUND` ("no distribution with that name") although `wsl -l -v` lists it | A WSL service hiccup: the distribution answers one call and not the next. `build.bat` and `update.bat` try again up to 3 times on their own. If it keeps failing, run `wsl --shutdown` and start again, or build from the distribution's own terminal: `sudo bash setup/wsl.sh deps`, then `bash setup/wsl.sh build "<game folder>" "<out folder>"` from the repository folder (`/mnt/c/...`). That also shows the device and distribution dialogs. |
