@@ -149,8 +149,14 @@ static void query_display()
     for (int i = 0; i < n && d.n < 32; ++i)
         if (SDL_GetDisplayMode(0, i, &m) == 0) { d.mw[d.n] = m.w; d.mh[d.n] = m.h; d.mhz[d.n] = m.refresh_rate; ++d.n; }
     if (d.w <= 0 || d.h <= 0) { d.w = 640; d.h = 480; }
-    for (int i = 0; i < d.n; ++i)                 // the fastest rate at the desktop size, not the one it runs at now
+#ifdef __ANDROID__
+    // Android: the fastest rate at the desktop size, not the one it runs at now (the presenter asks the panel for the
+    // cap's rate: ASurfaceTransaction_setFrameRate)
+    for (int i = 0; i < d.n; ++i)
         if (d.mw[i] == d.w && d.mh[i] == d.h && d.mhz[i] > d.hz) d.hz = d.mhz[i];
+#endif
+    // Linux: the rate the desktop mode runs at. The window is fullscreen-desktop, so the mode never changes and vsync
+    // holds the game there: caps above it do nothing (R36S clone: modes up to 120 Hz, runs at 80; user 2026-12-25)
     if (d.hz <= 0) d.hz = 60;
     d.ready.store(1, std::memory_order_release);
     glog("[gfx] display %dx%d at %d Hz, %d modes\n", d.w, d.h, d.hz, d.n);

@@ -124,9 +124,10 @@ inline int pal_res_choices(PalRes* out, int max)
     return n;
 }
 
-// FPS cap choices, ascending, 0 (unlimited) last: every multiple of 10 from 20 up to the display's fastest refresh
-// rate, and that rate itself when it is not a multiple of 10 (user 2026-12-25; 60 Hz: 20 30 40 50 60; the clone's
-// 120 Hz panel: 20 .. 120; a 144 Hz one: 20 .. 140 144). More than fit (over 150 Hz): steps of 20 instead.
+// FPS cap choices, ascending, 0 (unlimited) last: every multiple of 10 from 20 up to the display's refresh rate
+// (pal_display_hz: on Linux the rate the desktop mode runs at, vsync's limit; on Android the fastest), and that rate
+// itself when it is not a multiple of 10 (user 2026-12-25; 60 Hz: 20 30 40 50 60; the clone at 80 Hz: 20 .. 80; a
+// 144 Hz panel: 20 .. 140 144). More than fit (over 150 Hz): steps of 20 instead.
 inline int pal_fps_choices(int* out, int max)
 {
     const int hz = pal_display_hz();
