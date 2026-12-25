@@ -248,10 +248,10 @@ The launcher (`fnv/play.sh` and the ports entry) reads the ArkOS profile (`fnv/t
 - `SDL_GAMECONTROLLERCONFIG_FILE` — points at ArkOS's PortMaster game-controller database so the "GO-Super Gamepad"
   maps correctly (A/B and Start/Select). Without it the pad comes up with swapped buttons.
 - The ports entry runs the game in its own systemd unit, because EmulationStation is stopped around the run and would
-  otherwise take a plain child process down with it. It uses a user unit (`systemd-run --user`) when the user has a
-  systemd manager, which on ArkOS exists only while someone is logged in (over ssh, for example); otherwise a system
-  unit that runs as the same user (`sudo systemd-run --uid`, ArkOS's user has passwordless sudo). Without this
-  fallback the game would not start from the menu after a reboot.
+  otherwise take a plain child process down with it. It is a system unit that runs as the same user
+  (`sudo systemd-run --uid`, ArkOS's user has passwordless sudo), so no login session owns it. A user unit
+  (`systemd-run --user`) is only the fallback: ArkOS's user systemd manager exists only while someone is logged in
+  (over ssh, for example) and stops when the last login ends, which would close the game too.
 - Graphics default to **Vulkan** here, with the system's multiarch folders (where the blob's Vulkan driver is) added
   after the glibc runtime. On the clone it is 3-32% faster than GLES (the RK3326's CPU pays more per GLES draw).
   Settings > Display > Renderer switches to GLES (next start).
