@@ -201,7 +201,7 @@ driver. If you stay on Panfrost, lower **Draw Distance** (Near) and **Resolution
   | Interior Lighting | ✓ | ✓ | | Fast or Full. Fast caps the lights per object and gives +40% in lit interiors. |
   | Draw Distance | ✓ | ✓ | ✓ | Full, Far, Medium, Near or Very Near. Very Near culls the most and is the biggest win on the weakest GPUs. |
   | Strip Draw Distance | ✓ | | | High (the regular draw distance) or Low (3000 units while you are on the Strip, its busiest area). |
-  | FPS Cap (Skyrim: FPS Limit) | ✓ | ✓ | ✓ | Steps of 10 from 20 up to the display's fastest refresh rate (20-60 on a 60 Hz screen, 20-120 on the R36S clone's 120 Hz panel), that rate itself when it is not a multiple of 10 (144 Hz: ... 140, 144), or Unlimited. |
+  | FPS Cap (Skyrim: FPS Limit) | ✓ | ✓ | ✓ | Steps of 10 from 20 up to the display's refresh rate (vsync's limit: 20-60 on a 60 Hz screen, 20-80 on the R36S clone, which runs at 80 Hz), that rate itself when it is not a multiple of 10 (144 Hz: ... 140, 144), then Unlimited. |
   | FPS Counter | ✓ | ✓ | ✓ | On or off. |
   | Resolution | ✓ | ✓ | ✓ | 640x480, 480x360, 400x300 or 320x240 (plus the display's own modes where it reports more). The world renders at this size and is scaled to the screen; menus, the HUD and text stay at the screen's full 640x480. Next start. |
   | Interface Size | | | ✓ | Normal or Large menus and HUD text. Next start. |
