@@ -124,28 +124,21 @@ inline int pal_res_choices(PalRes* out, int max)
     return n;
 }
 
-// FPS cap choices, ascending, 0 (unlimited) last: the fastest refresh rate and its whole divisions down to 20, every
-// other rate the display offers at its desktop size, and 30 and 60 when the display reaches them (60 Hz: 20 / 30 / 60 /
-// unlimited; the tablet's 144/120/60/30 Hz panel: 24 30 36 48 60 72 120 144 / unlimited).
+// FPS cap choices, ascending, 0 (unlimited) last: every multiple of 10 from 20 up to the display's fastest refresh
+// rate, and that rate itself when it is not a multiple of 10 (user 2026-12-25; 60 Hz: 20 30 40 50 60; the clone's
+// 120 Hz panel: 20 .. 120; a 144 Hz one: 20 .. 140 144). More than fit (over 150 Hz): steps of 20 instead.
 inline int pal_fps_choices(int* out, int max)
 {
     const int hz = pal_display_hz();
-    int c[16], n = 0;
-    auto add = [&](int f) {
-        if (f < 15 || n >= 15) return;
-        for (int i = 0; i < n; ++i) if (c[i] == f) return;
-        c[n++] = f;
-    };
-    for (int k = 1; k <= 8; ++k) if (hz % k == 0 && hz / k >= 20) add(hz / k);
-    if (hz >= 30) add(30);
-    if (hz >= 60) add(60);
-    const PalDisplay& d = g_pal_display;
-    if (d.ready.load(std::memory_order_acquire) && !getenv("FNV_DISPLAY_HZ"))
-        for (int i = 0; i < d.n; ++i) if (d.mw[i] == d.w && d.mh[i] == d.h && d.mhz[i] <= hz) add(d.mhz[i]);
-    for (int i = 1; i < n; ++i)
-        for (int j = i; j > 0 && c[j] < c[j - 1]; --j) { int t = c[j]; c[j] = c[j - 1]; c[j - 1] = t; }
-    // too many: the slowest go
-    if (n > max - 1) { int drop = n - (max - 1); memmove(c, c + drop, (size_t)(n - drop) * sizeof(int)); n -= drop; }
+    int c[64], n = 0;
+    for (int step = 10;; step *= 2)
+    {
+        n = 0;
+        for (int f = 20; f <= hz && n < 63; f = (f / step + 1) * step) c[n++] = f;   // 20, then multiples of step
+        if (n == 0 || c[n - 1] != hz) c[n++] = hz;          // 144: ... 140 144; under 20 Hz: the rate alone
+        if (n <= max - 1 || step >= 40) break;
+    }
+    if (n > max - 1) n = max - 1;
     for (int i = 0; i < n; ++i) out[i] = c[i];
     out[n++] = 0;
     return n;
@@ -167,7 +160,7 @@ inline PalRes pal_res_apply(PalRes want, bool native_ui, int& world_w, int& worl
 // (static storage in the caller: guest-readable for the menus). Built once, so menu indices stay put.
 struct PalChoices
 {
-    static constexpr int kMax = 10;
+    static constexpr int kMax = 17;   // 15 rates + Unlimited + a saved value not among them
     int n = 0;
     PalRes res[kMax];
     int fps[kMax];

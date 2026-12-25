@@ -1569,13 +1569,13 @@ static void add_display_option_n(FnvCpu& s, const char* label, uint32_t callback
         if (m) memcpy((char*)(uintptr_t)m, t, len);
         return m;
     };
-    if (nv > 10) nv = 10;
-    uint32_t opt = alloc(0x30), slot = alloc(8), lab = guest_str(label), l[10] = {};
+    if (nv > 16) nv = 16;
+    uint32_t opt = alloc(0x30), slot = alloc(8), lab = guest_str(label), l[16] = {};
     bool ok = opt && slot && lab && nv >= 2;
     for (int i = 0; i < nv; ++i) ok &= (l[i] = guest_str(v[i])) != 0;
     if (ok)
     {
-        uint32_t args[17] = {opt, lab, callback, 0x10, 0, (uint32_t)nv, 0};
+        uint32_t args[23] = {opt, lab, callback, 0x10, 0, (uint32_t)nv, 0};
         for (int i = 0; i < nv; ++i) args[7 + i] = l[i];
         M32(slot) = fnv_guest_call(s, 0x00964e40u, args, 7 + nv);
         s.ecx = 0x011154b0u;

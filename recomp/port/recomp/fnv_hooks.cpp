@@ -4171,12 +4171,12 @@ static void add_display_option_n(FnvCpu& s, const char* label, uint32_t callback
         if (m) memcpy((char*)(uintptr_t)m, t, len);
         return m;
     };
-    if (nv > 10) nv = 10;
+    if (nv > 16) nv = 16;
     uint32_t a = 0x30;
     uint32_t opt = fnv_guest_call(s, 0x00401000u, &a, 1);
     a = 8;
     uint32_t slot = fnv_guest_call(s, 0x00401000u, &a, 1);
-    uint32_t lab = guest_str(label), l[10] = {};
+    uint32_t lab = guest_str(label), l[16] = {};
     bool ok = opt && slot && lab;
     if (v[0]) for (int i = 0; i < nv; ++i) ok &= (l[i] = guest_str(v[i])) != 0;
     else
@@ -4188,7 +4188,7 @@ static void add_display_option_n(FnvCpu& s, const char* label, uint32_t callback
     }
     if (ok)
     {
-        uint32_t args[17] = {opt, lab, callback, 0x10, 0, (uint32_t)nv, 0};
+        uint32_t args[23] = {opt, lab, callback, 0x10, 0, (uint32_t)nv, 0};
         for (int i = 0; i < nv; ++i) args[7 + i] = l[i];
         M32(slot) = fnv_guest_call(s, 0x007d6350u, args, 7 + nv);   // the constructor copies the nv label pointers
         s.ecx = 0x011dab50u;
