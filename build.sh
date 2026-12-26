@@ -329,6 +329,7 @@ elif [ $GID = fo3 ]; then
 else
 GEXE=game/FalloutNV.exe
 GSHA=""; [ -f "$GEXE" ] && GSHA=$(sha256sum < "$GEXE" | cut -d' ' -f1)
+OLDGSHA=$GSHA   # if the exe is replaced below, the lift cache (keyed by address only) must go with it
 SAVED=$(cat game/FalloutNV.exe.sha 2>/dev/null || true)
 if [ ! -f "$GEXE" ] || { [ "$GSHA" != "$UNPACKED_EXE_SHA" ] && [ "$GSHA" != "$SAVED" ]; }; then
   if [ "$(sha256sum < "$GAME/FalloutNV.exe" | cut -d' ' -f1)" = $GOG_EXE_SHA ]; then
@@ -368,19 +369,6 @@ if [ ! -f "$GEXE" ] || { [ "$GSHA" != "$UNPACKED_EXE_SHA" ] && [ "$GSHA" != "$SA
     cp "$GAME/FalloutNV.exe" game/FalloutNV.exe
   fi
   fi
-  # Steamless may have produced nothing (or a still-packed exe): lifting the packed exe disassembles encrypted stub
-  # code and fails much later with hundreds of undefined f_<addr> symbols at link time. Gate on the entry point
-  # instead: every unpacked 1.4.0.525 exe enters at 0xecc4db; a SteamStub-packed exe enters in the stub.
-  ENTRY=$(python3 - "$GEXE" <<'PY'
-import struct, sys
-d = open(sys.argv[1], 'rb').read()
-pe = struct.unpack_from('<I', d, 0x3c)[0]
-rva = struct.unpack_from('<I', d, pe + 24 + 0x10)[0]
-base = struct.unpack_from('<I', d, pe + 24 + 0x1c)[0]
-print(hex(base + rva))
-PY
-)
-  [ "$ENTRY" = "0xecc4db" ] || die "game/FalloutNV.exe entry point is $ENTRY, not 0xecc4db: the exe is still SteamStub-packed (Steamless produced no usable output). Verify the game files in Steam and re-run from a clean checkout."
   GSHA=$(sha256sum < "$GEXE" | cut -d' ' -f1)
   if [ "$GSHA" != "$UNPACKED_EXE_SHA" ]; then
     # a different Steamless build can produce valid but byte-different output: warn and accept it, remembering the
@@ -392,6 +380,22 @@ PY
     rm -f game/FalloutNV.exe.sha
   fi
 fi
+# Entry-point gate, unconditional (a cached game/FalloutNV.exe whose hash was remembered in .sha must not skip it):
+# Steamless may have produced nothing, or a byte-shifted unpack, and lifting that disassembles garbage and fails
+# much later with hundreds of undefined f_<addr> symbols at link time. Every unpacked 1.4.0.525 exe (Steamless or
+# GOG) enters at 0xecc4db; a SteamStub-packed or shifted exe enters elsewhere.
+ENTRY=$(python3 - "$GEXE" <<'PY'
+import struct, sys
+d = open(sys.argv[1], 'rb').read()
+pe = struct.unpack_from('<I', d, 0x3c)[0]
+rva = struct.unpack_from('<I', d, pe + 24 + 0x10)[0]
+base = struct.unpack_from('<I', d, pe + 24 + 0x1c)[0]
+print(hex(base + rva))
+PY
+)
+[ "$ENTRY" = "0xecc4db" ] || die "game/FalloutNV.exe entry point is $ENTRY, not 0xecc4db: the exe is still SteamStub-packed or byte-shifted (Steamless produced no usable output). Delete the game/ folder and re-run; verify the game files in Steam first."
+# The lift cache is keyed by address only: a poisoned lift of a bad exe survives an exe fix until it is cleared.
+[ -n "$OLDGSHA" ] && [ "$GSHA" != "$OLDGSHA" ] && rm -rf recomp/out/cache
 fi
 echo "ok: $G_GAMEDIR/$G_EXE"
 
