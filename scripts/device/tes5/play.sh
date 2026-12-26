@@ -24,8 +24,12 @@ eval "export $T_VIDEO_ENV"
 export FNV_GFX_API_DEFAULT=${T_GFX_API_TES5:-${T_GFX_API:-gles}}
 # ETC2 texture pack + the streamed texture archive (Skyrim - Textures cut to its <= 64 px levels, the rest streamed from
 # the pack; the DLC archives in Data are cut the same way): Skyrim's archive list with Textures_s in place of Textures.
-# Streaming budget 32 MB (FNV_TEX_BUDGET_MB): the 1 GB handhelds' setting (the H700 filled 64 MB; 32 by request).
-export FNV_TEXPACK=${FNV_TEXPACK-textures.etc2pack} FNV_TEX_BUDGET_MB=${FNV_TEX_BUDGET_MB:-32}
+# Streaming defaults (2026-12-26): 16 MB budget, 512 px cap, priority ask ordering + aggressive eviction
+# (stale textures drop to their tail every frame); proactive pageout of stale arena segments.
+export FNV_TEXPACK=${FNV_TEXPACK-textures.etc2pack} FNV_TEX_BUDGET_MB=${FNV_TEX_BUDGET_MB:-16} \
+  FNV_TEX_MAX=${FNV_TEX_MAX:-512} FNV_TEX_PRIORITY=${FNV_TEX_PRIORITY:-1} \
+  FNV_TEX_EVICT_ALL=${FNV_TEX_EVICT_ALL:-1} FNV_TEX_MIN_AGE=${FNV_TEX_MIN_AGE:-20} \
+  FNV_PAGEOUT=${FNV_PAGEOUT:-1} FNV_PAGEOUT_AGE=${FNV_PAGEOUT_AGE:-20}
 [ -f "Data/Skyrim - Textures_s.bsa" ] && export FNV_INI_EXTRA="${FNV_INI_EXTRA-sResourceArchiveList:Archive=Skyrim - Misc.bsa, Skyrim - Shaders.bsa, Skyrim - Textures_s.bsa, Skyrim - Interface.bsa, Skyrim - Animations.bsa, Skyrim - Meshes.bsa, Skyrim - Sounds.bsa}"
 for db in $T_PAD_DBS; do [ -f "$db" ] && export SDL_GAMECONTROLLERCONFIG_FILE="$db" && break; done
 chmod +x ./tes5_a64gfx 2>/dev/null   # in case the copy (network share, exFAT) dropped the execute bit
