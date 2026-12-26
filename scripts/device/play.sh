@@ -39,6 +39,10 @@ fi
 # rss+swap with no measured cost (porch pairs, a full travel route, and a Strip A/B -- fps identical, 2026-12-18).
 # FNV_RING_MB=32 reverts.
 export FNV_RING_MB=${FNV_RING_MB:-16}
+# Aggressive texture streaming + proactive pageout (2026-12-26): priority ask ordering, stale textures drop to
+# their tail every frame, and a throttled MADV_PAGEOUT thread on stale arena segments.
+export FNV_TEX_PRIORITY=${FNV_TEX_PRIORITY:-1} FNV_TEX_EVICT_ALL=${FNV_TEX_EVICT_ALL:-1} FNV_TEX_MIN_AGE=${FNV_TEX_MIN_AGE:-20} \
+  FNV_PAGEOUT=${FNV_PAGEOUT:-1} FNV_PAGEOUT_AGE=${FNV_PAGEOUT_AGE:-20}
 # measured wins (device A/Bs): native math leaves +2.6-2.9% pinned pairs; parallel culling 3 threads;
 # NavMeshObstacleManager shape-AABB cache (+11% in obstacle-heavy views, no-op elsewhere); malloc_trim under
 # pressure. Set any to 0 to turn it off.
