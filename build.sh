@@ -541,23 +541,33 @@ if [ -d "$TD/$TARGET.$G_SETTINGS" ]; then
   done
 fi
 P="$F/docs/$G_LOCAL/plugins.txt"
+# the shipped performance ESPs, in the load order tested on the clone (after the masters)
+TES5_ESPS=("declutter_loot" "declutter_city_riften" "declutter_city_whiterun" "declutter_clouds" \
+           "declutter_decorative_outside_plants" "declutter_footsteps" "declutter_interior_floor_coverings" \
+           "declutter_object_overlays" "declutter_plant_animations" "declutter_pots_and_broken_urns" \
+           "declutter_roads" "declutter_small_rocks" "declutter_snow" "declutter_water_rapids" "declutter_webs" \
+           "performance decal" "performance rocks" "performance tree" "reduced distance npc greetings" \
+           "skyrim performance animation" "skyrim performance underwater grass" "zznoleavesvanilla" \
+           "declutter_shadow_omnidirectional_lights" "poor man's skyrim")
 if [ ! -f "$P" ]; then
   : > "$P"
   for e in $G_PLUGINS; do
     [ -f "$F/Data/$e.esm" ] && printf '%s.esm\r\n' "$e" >> "$P"
   done
   if [ $GID = tes5 ]; then
-    # the shipped performance ESPs, in the load order tested on the clone (after the masters)
-    for e in "declutter_loot" "declutter_city_riften" "declutter_city_whiterun" "declutter_clouds" \
-             "declutter_decorative_outside_plants" "declutter_footsteps" "declutter_interior_floor_coverings" \
-             "declutter_object_overlays" "declutter_plant_animations" "declutter_pots_and_broken_urns" \
-             "declutter_roads" "declutter_small_rocks" "declutter_snow" "declutter_water_rapids" "declutter_webs" \
-             "performance decal" "performance rocks" "performance tree" "reduced distance npc greetings" \
-             "skyrim performance animation" "skyrim performance underwater grass" "zznoleavesvanilla" \
-             "declutter_shadow_omnidirectional_lights" "poor man's skyrim"; do
+    for e in "${TES5_ESPS[@]}"; do
       [ -f "$F/Data/$e.esp" ] && printf '%s.esp\r\n' "$e" >> "$P"
     done
+    : > "$F/docs/$G_LOCAL/.perf-esps-v1"   # shipped ESPs enabled (see below); keeps later builds from re-adding removed ones
   fi
+elif [ $GID = tes5 ] && [ ! -f "$F/docs/$G_LOCAL/.perf-esps-v1" ]; then
+  # existing install from before the ESPs shipped: enable them once (appended, in load order, only if absent);
+  # the marker keeps a later build from resurrecting an ESP the user removed by hand.
+  for e in "${TES5_ESPS[@]}"; do
+    [ -f "$F/Data/$e.esp" ] || continue
+    grep -qi "^$e\.esp$" <(tr -d '\r' < "$P") || printf '%s.esp\r\n' "$e" >> "$P"
+  done
+  : > "$F/docs/$G_LOCAL/.perf-esps-v1"
 fi
 step "done"
 du -sh --apparent-size "$F" | sed 's/\t.*//; s/^/size: /'
