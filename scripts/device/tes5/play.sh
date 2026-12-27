@@ -30,7 +30,7 @@ export FNV_GFX_API_DEFAULT=${T_GFX_API_TES5:-${T_GFX_API:-gles}}
 export FNV_TEXPACK=${FNV_TEXPACK-textures.etc2pack} \
   FNV_TEX_MAX=${FNV_TEX_MAX:-512} FNV_TEX_PRIORITY=${FNV_TEX_PRIORITY:-1} \
   FNV_TEX_EVICT_ALL=${FNV_TEX_EVICT_ALL:-1} FNV_TEX_MIN_AGE=${FNV_TEX_MIN_AGE:-20} \
-  FNV_PAGEOUT=${FNV_PAGEOUT:-1} FNV_PAGEOUT_AGE=${FNV_PAGEOUT_AGE:-20}
+  FNV_PAGEOUT=${FNV_PAGEOUT:-0} FNV_PAGEOUT_AGE=${FNV_PAGEOUT_AGE:-20} FNV_MLOCK=${FNV_MLOCK:-0}
 [ -f "Data/Skyrim - Textures_s.bsa" ] && export FNV_INI_EXTRA="${FNV_INI_EXTRA-sResourceArchiveList:Archive=Skyrim - Misc.bsa, Skyrim - Shaders.bsa, Skyrim - Textures_s.bsa, Skyrim - Interface.bsa, Skyrim - Animations.bsa, Skyrim - Meshes.bsa, Skyrim - Sounds.bsa}"
 for db in $T_PAD_DBS; do [ -f "$db" ] && export SDL_GAMECONTROLLERCONFIG_FILE="$db" && break; done
 chmod +x ./tes5_a64gfx 2>/dev/null   # in case the copy (network share, exFAT) dropped the execute bit
@@ -53,6 +53,12 @@ export FNV_RING_MB=${FNV_RING_MB:-16}
 # malloc_trim under memory pressure
 export FNV_MALLOC_TRIM=${FNV_MALLOC_TRIM:-1}
 # the kernel does not expand $ORIGIN in PT_INTERP, so on distros without /opt/glibc-2.42 the binary cannot be
+# Keep the game resident: swappiness 0 (FNV_SWAPPINESS=<n> overrides, 100 disables). Failsafe: direct write, then
+# passwordless sudo, then warn and launch anyway -- a failed knob must never block the game.
+if ! echo ${FNV_SWAPPINESS:-0} > /proc/sys/vm/swappiness 2>/dev/null; then
+  echo ${FNV_SWAPPINESS:-0} | sudo -n tee /proc/sys/vm/swappiness >/dev/null 2>&1 || \
+    echo "[play] WARNING: could not set vm.swappiness (no write access and sudo unavailable) -- game may swap" >&2
+fi
 # exec'd directly: go through the bundled loader (its RUNPATH still resolves libc from glibc/). The bundled and
 # /opt runtimes are the same 2.42, so using the bundle everywhere keeps one source of truth.
 if [ -x ./glibc/lib/ld-linux-aarch64.so.1 ]; then

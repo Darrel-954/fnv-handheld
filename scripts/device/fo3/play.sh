@@ -42,10 +42,16 @@ export FNV_RING_MB=${FNV_RING_MB:-16}
 # Aggressive texture streaming + proactive pageout (2026-12-26): priority ask ordering, stale textures drop to
 # their tail every frame, and a throttled MADV_PAGEOUT thread on stale arena segments.
 export FNV_TEX_PRIORITY=${FNV_TEX_PRIORITY:-1} FNV_TEX_EVICT_ALL=${FNV_TEX_EVICT_ALL:-1} FNV_TEX_MIN_AGE=${FNV_TEX_MIN_AGE:-20} \
-  FNV_PAGEOUT=${FNV_PAGEOUT:-1} FNV_PAGEOUT_AGE=${FNV_PAGEOUT_AGE:-20}
+  FNV_PAGEOUT=${FNV_PAGEOUT:-0} FNV_PAGEOUT_AGE=${FNV_PAGEOUT_AGE:-20} FNV_MLOCK=${FNV_MLOCK:-0}
 # malloc_trim under memory pressure. The cell animation throttle and more parallel-task workers showed no clear gain
 # in Fallout 3 (device A/Bs): off / one worker.
 export FNV_MALLOC_TRIM=${FNV_MALLOC_TRIM:-1} FNV_ANIM_THROTTLE=${FNV_ANIM_THROTTLE:-0} FNV_PTM_WORKERS=${FNV_PTM_WORKERS:-1}
+# Keep the game resident: swappiness 0 (FNV_SWAPPINESS=<n> overrides, 100 disables). Failsafe: direct write, then
+# passwordless sudo, then warn and launch anyway -- a failed knob must never block the game.
+if ! echo ${FNV_SWAPPINESS:-0} > /proc/sys/vm/swappiness 2>/dev/null; then
+  echo ${FNV_SWAPPINESS:-0} | sudo -n tee /proc/sys/vm/swappiness >/dev/null 2>&1 || \
+    echo "[play] WARNING: could not set vm.swappiness (no write access and sudo unavailable) -- game may swap" >&2
+fi
 # the kernel does not expand $ORIGIN in PT_INTERP, so on distros without /opt/glibc-2.42 the binary cannot be
 # exec'd directly: go through the bundled loader (its RUNPATH still resolves libc from glibc/). The bundled and
 # /opt runtimes are the same 2.42, so using the bundle everywhere keeps one source of truth.
