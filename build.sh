@@ -513,6 +513,7 @@ for f in "$GAME"/Data/*; do
   else
     case "$n" in
       Video|*.txt|*.base) ;;                                  # Bink videos unsupported; .base = installer RAR artifacts (GOG)
+      "Alternate Start - Live Another Life."*) ;;             # LAL is never shipped (user decision 2026-12-27)
       *) if [ -d "$f" ]; then cp -rf --reflink=auto "$f" "$F/Data/"; else copy "$f" "$F/Data/$n"; fi ;;
     esac
   fi
@@ -524,6 +525,10 @@ if [ $GID = tes5 ]; then
   # archived one; made again on every build (setup/update.sh included), so an update brings new entries
   mkdir -p "$F/Data/Interface"
   python3 -I scripts/tes5/patch_journal.py "$GAME/Data/Skyrim - Interface.bsa" "$F/Data/Interface/quest_journal.swf"
+  # performance ESPs shipped with the port (mods/tes5: reference-only plugins -- form-ID records and texture path
+  # strings, no embedded game assets): declutter/performance overrides measured on the R36S clone (~13.6 -> ~19 fps
+  # in Dragonsreach). Installed into Data/ and enabled in plugins.txt below, in the tested load order.
+  for e in mods/tes5/*.esp; do [ -f "$e" ] && cp -f --reflink=auto "$e" "$F/Data/"; done
 fi
 # the target's starting settings (the game's saved settings and the port's options, as on the tested device): a new
 # install starts with them; an installed game keeps its own (--deploy never overwrites docs/, a manual update
@@ -541,6 +546,18 @@ if [ ! -f "$P" ]; then
   for e in $G_PLUGINS; do
     [ -f "$F/Data/$e.esm" ] && printf '%s.esm\r\n' "$e" >> "$P"
   done
+  if [ $GID = tes5 ]; then
+    # the shipped performance ESPs, in the load order tested on the clone (after the masters)
+    for e in "declutter_loot" "declutter_city_riften" "declutter_city_whiterun" "declutter_clouds" \
+             "declutter_decorative_outside_plants" "declutter_footsteps" "declutter_interior_floor_coverings" \
+             "declutter_object_overlays" "declutter_plant_animations" "declutter_pots_and_broken_urns" \
+             "declutter_roads" "declutter_small_rocks" "declutter_snow" "declutter_water_rapids" "declutter_webs" \
+             "performance decal" "performance rocks" "performance tree" "reduced distance npc greetings" \
+             "skyrim performance animation" "skyrim performance underwater grass" "zznoleavesvanilla" \
+             "declutter_shadow_omnidirectional_lights" "poor man's skyrim"; do
+      [ -f "$F/Data/$e.esp" ] && printf '%s.esp\r\n' "$e" >> "$P"
+    done
+  fi
 fi
 step "done"
 du -sh --apparent-size "$F" | sed 's/\t.*//; s/^/size: /'

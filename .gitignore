@@ -16,6 +16,7 @@
 *.bsa
 *.esm
 *.esp
+!mods/tes5/*.esp
 *.nam
 *.dds
 *.fos
