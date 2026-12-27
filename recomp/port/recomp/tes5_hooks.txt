@@ -1,6 +1,8 @@
 # Lifted Skyrim (TESV.exe) functions wrapped by hand-written hooks in tes5_hooks.cpp (none yet: feasibility test).
 0069a9f0   # shadow map + shadow-mask passes: their draws dropped unless FNV_SHADOWS=1
 00692290   # full-size R32F depth pass after the main pass: draws dropped with FNV_DEPTHPASS=0 (test)
+00434880   # fade settings recompute: cache the user's fLODFadeOutMultObjects (fadefix forces >= 5 indoors)
+00468660   # localized-string file loader: patch the character-creation prompt in place (kbhint, FNV_KB_HINT=0 off)
 00b07e70   # BSCullingProcess::Process(camera, scene, set): culling passes (main camera: occlusion + draw distance)
 00b07c80   # BSCullingProcess::Process(object): per-object occlusion / draw-distance test
 00cafd70   # render-pass sorted list insert: native sorted mirror + binary search (FNV_SORT_FAST=0: original)

@@ -3509,7 +3509,7 @@ struct Gles
             glClearColor(0, 0, 0, 1);
             glClear(GL_COLOR_BUFFER_BIT);
             glBlitFramebuffer(0, 0, bb->gw, bb->gh, x0, y0 + dh, x0 + dw, y0, GL_COLOR_BUFFER_BIT, GL_LINEAR);
-            draw_overlay();
+            if (g_kb_active) draw_keyboard(); else draw_overlay();
             if (gfx_inv && bb_fbo)   // depth/stencil is cleared next frame; discard it now so the tiled GPU skips the store
             {
                 glBindFramebuffer(GL_FRAMEBUFFER, bb_fbo);
@@ -3648,7 +3648,7 @@ struct Gles
     std::string ov_text, ov_drawn;
     GLuint ov_tex = 0;
     int ov_w = 0, ov_h = 0;
-    bool ov_left = false;
+    bool ov_left = false, ov_bottom = false;   // overlay in the bottom centre (text flag \x04)
     static const uint8_t* glyph(char c)
     {
         static const uint8_t digits[10][7] = {
@@ -3660,8 +3660,35 @@ struct Gles
                              C[7] = {14, 17, 16, 16, 16, 17, 14}, U[7] = {17, 17, 17, 17, 17, 17, 14},
                              G[7] = {14, 17, 16, 23, 17, 17, 15}, pct[7] = {24, 25, 2, 4, 8, 19, 3}, space[7] = {};
         if (c >= '0' && c <= '9') return digits[c - '0'];
-        switch (c) { case '.': return dot; case 'F': return F; case 'P': return P; case 'S': return S;
-                     case 'C': return C; case 'U': return U; case 'G': return G; case '%': return pct; default: return space; }
+        static const struct { char c; uint8_t g[7]; } letters[] = {{ 'A', {14,17,17,31,17,17,17} },
+                             { 'B', {30,17,17,30,17,17,30} },
+                             { 'C', {14,17,16,16,16,17,14} },
+                             { 'D', {28,18,17,17,17,18,28} },
+                             { 'E', {31,16,16,30,16,16,31} },
+                             { 'F', {31,16,16,30,16,16,16} },
+                             { 'G', {14,17,16,23,17,17,15} },
+                             { 'H', {17,17,17,31,17,17,17} },
+                             { 'I', {14,4,4,4,4,4,14} },
+                             { 'J', {7,2,2,2,2,18,12} },
+                             { 'K', {17,18,20,24,20,18,17} },
+                             { 'L', {16,16,16,16,16,16,31} },
+                             { 'M', {17,27,21,21,17,17,17} },
+                             { 'N', {17,25,21,19,17,17,17} },
+                             { 'O', {14,17,17,17,17,17,14} },
+                             { 'P', {30,17,17,30,16,16,16} },
+                             { 'Q', {14,17,17,17,21,18,13} },
+                             { 'R', {30,17,17,30,20,18,17} },
+                             { 'S', {15,16,16,14,1,1,30} },
+                             { 'T', {31,4,4,4,4,4,4} },
+                             { 'U', {17,17,17,17,17,17,14} },
+                             { 'V', {17,17,17,17,17,10,4} },
+                             { 'W', {17,17,17,21,21,27,17} },
+                             { 'X', {17,10,4,4,4,10,17} },
+                             { 'Y', {17,17,10,4,4,4,4} },
+                             { 'Z', {31,1,2,4,8,16,31} }};
+        for (const auto& L : letters) if (L.c == c) return L.g;
+        static const uint8_t comma[7] = {0, 0, 0, 0, 12, 4, 2}, quest[7] = {14, 17, 23, 1, 2, 0, 4};
+        switch (c) { case '.': return dot; case ',': return comma; case '?': return quest; case '%': return pct; default: return space; }
     }
     void draw_overlay()
     {
@@ -3673,9 +3700,9 @@ struct Gles
             // leading flags: \x01 thermal throttling (red text), \x03 a lowered clock ceiling (amber), \x02 top-left corner (else top centre); '\n' lines
             size_t k = 0;
             bool hot = false, capped = false;
-            ov_left = false;
-            for (; k < ov_text.size() && (ov_text[k] == '\x01' || ov_text[k] == '\x02' || ov_text[k] == '\x03'); ++k)
-                (ov_text[k] == '\x01' ? hot : ov_text[k] == '\x03' ? capped : ov_left) = true;
+            ov_left = false; ov_bottom = false;
+            for (; k < ov_text.size() && (ov_text[k] == '\x01' || ov_text[k] == '\x02' || ov_text[k] == '\x03' || ov_text[k] == '\x04'); ++k)
+                (ov_text[k] == '\x01' ? hot : ov_text[k] == '\x03' ? capped : ov_text[k] == '\x04' ? ov_bottom : ov_left) = true;
             std::vector<std::string> lines(1);
             for (; k < ov_text.size(); ++k) if (ov_text[k] == '\n') lines.emplace_back(); else lines.back() += ov_text[k];
             size_t n = 0;
@@ -3704,8 +3731,67 @@ struct Gles
             unit_tex[0] = 0;                                               // unit 0's binding changed behind the cache
         }
         glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, ov_tex, 0);
-        int x0 = ov_left ? 0 : (win_w - ov_w) / 2, top = win_h;            // GL window origin: bottom left
+        int x0 = ov_left ? 0 : (win_w - ov_w) / 2, top = ov_bottom ? ov_h : win_h;   // GL window origin: bottom left
         glBlitFramebuffer(0, 0, ov_w, ov_h, x0, top, x0 + ov_w, top - ov_h, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+    }
+
+    // on-screen keyboard panel (Select + Right Stick Click): bottom 30% of the window, key cells with glyphs
+    void draw_keyboard()
+    {
+        if (!g_kb_active) return;
+        struct KbDrawKey { const char* label; int w; };
+        static const KbDrawKey row0[] = {
+            {"Q",2},{"W",2},{"E",2},{"R",2},{"T",2},{"Y",2},{"U",2},{"I",2},{"O",2},{"P",2},{"DEL",4}};
+        static const KbDrawKey row1[] = {
+            {"CAPS",3},{"A",2},{"S",2},{"D",2},{"F",2},{"G",2},{"H",2},{"J",2},{"K",2},{"L",2},{"ENT",4}};
+        static const KbDrawKey row2[] = {
+            {"SHF",3},{"Z",2},{"X",2},{"C",2},{"V",2},{"B",2},{"N",2},{"M",2},{",",2},{".",2},{"?",2}};
+        static const KbDrawKey row3[] = {{"",10},{"KB",3}};   // spacebar + close
+        static const KbDrawKey* const rows[4] = {row0, row1, row2, row3};
+        static const int rowlen[4] = {11, 11, 11, 2};
+        int ph = win_h * 3 / 10, pw = win_w;
+        std::vector<uint32_t> px((size_t)pw * ph, 0xcc1a1a1au);   // translucent dark panel
+        int rh = ph / 4;
+        for (int r = 0; r < 4; ++r)
+        {
+            int tot = 0; for (int c = 0; c < rowlen[r]; ++c) tot += rows[r][c].w;
+            int x = 2;
+            for (int c = 0; c < rowlen[r]; ++c)
+            {
+                int kw = pw * rows[r][c].w / tot - 3;
+                bool sel = (r == g_kb_row && c == g_kb_col);
+                bool shf = !strcmp(rows[r][c].label, "SHF") && g_kb_shift ||
+                           !strcmp(rows[r][c].label, "CAPS") && g_kb_caps;
+                uint32_t bg = (sel || shf) ? 0xffffffffu : 0xff555555u;
+                uint32_t ink = (sel || shf) ? 0xff000000u : 0xffffffffu;
+                for (int y = r * rh + 2; y < (r + 1) * rh - 2; ++y)
+                    for (int xx = x; xx < x + kw; ++xx) px[(size_t)y * pw + xx] = bg;
+                const char* lab = rows[r][c].label;
+                int scale = std::max(1, (rh - 6) / 8);
+                int tw = (int)strlen(lab) * 6 * scale - scale, th = 7 * scale;
+                int gx = x + (kw - tw) / 2, gy = r * rh + (rh - th) / 2;
+                for (size_t i = 0; i < strlen(lab); ++i)
+                {
+                    const uint8_t* g = glyph(lab[i]);
+                    for (int yy = 0; yy < 7; ++yy)
+                        for (int xx = 0; xx < 5; ++xx) if (g[yy] >> (4 - xx) & 1)
+                            for (int sy = 0; sy < scale; ++sy)
+                                for (int sx = 0; sx < scale; ++sx)
+                                    px[(size_t)(gy + yy * scale + sy) * pw + gx + i * 6 * scale + xx * scale + sx] = ink;
+                }
+                x += kw + 3;
+            }
+        }
+        if (!ov_tex) glGenTextures(1, &ov_tex);
+        active_unit(0);
+        glBindTexture(GL_TEXTURE_2D, ov_tex);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, pw, ph, 0, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        glBindTexture(GL_TEXTURE_2D, 0);
+        unit_tex[0] = 0;
+        glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, ov_tex, 0);
+        glBlitFramebuffer(0, 0, pw, ph, 0, ph, pw, 0, GL_COLOR_BUFFER_BIT, GL_NEAREST);   // bottom 30%: src top -> dst top
     }
 
     // FNV_GFX_SNAP=N: every N frames write the back buffer to /tmp/fnv_bb_<frame>.ppm (debugging, independent of

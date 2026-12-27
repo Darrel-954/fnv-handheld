@@ -36,9 +36,14 @@ Device* dev(FnvCpu& s) { return (Device*)com_host(A(0)); }
 template <class... T> void ilog(const char* fmt, T... a) { char b[160]; snprintf(b, sizeof b, fmt, a...); fnv_host_log(b); }
 
 // ---- IDirectInputDevice8A ----------------------------------------------------------------------------------------
-void d_ok1(FnvCpu& s) { RET(0, 1); }     // Acquire, Unacquire, Poll (this only)
-void d_ok2(FnvCpu& s) { RET(0, 2); }     // SetDataFormat, SetEventNotification
-void d_ok3(FnvCpu& s) { RET(0, 3); }     // SetCooperativeLevel, SetProperty, GetProperty
+void d_Acquire(FnvCpu& s) { ilog("[input] Acquire %s\n", dev(s)->mouse ? "mouse" : "keyboard"); RET(0, 1); }
+void d_Unacquire(FnvCpu& s) { ilog("[input] Unacquire %s\n", dev(s)->mouse ? "mouse" : "keyboard"); RET(0, 1); }
+void d_Poll(FnvCpu& s) { RET(0, 1); }
+void d_SetDataFormat(FnvCpu& s) { ilog("[input] SetDataFormat %s fmt=%08x\n", dev(s)->mouse ? "mouse" : "keyboard", A(1)); RET(0, 2); }
+void d_SetProperty(FnvCpu& s) { ilog("[input] SetProperty %s prop=%08x\n", dev(s)->mouse ? "mouse" : "keyboard", A(1)); RET(0, 3); }
+void d_ok1(FnvCpu& s) { RET(0, 1); }     // Poll (this only)
+void d_ok2(FnvCpu& s) { RET(0, 2); }     // SetEventNotification
+void d_ok3(FnvCpu& s) { RET(0, 3); }     // SetCooperativeLevel, GetProperty
 void d_GetCapabilities(FnvCpu& s)
 {
     uint32_t c = A(1);
@@ -77,6 +82,8 @@ void d_GetDeviceData(FnvCpu& s)
     uint32_t cbo = A(1), rg = A(2), pn = A(3), flags = A(4);
     static bool logged[2];
     if (!logged[dev(s)->mouse]) { logged[dev(s)->mouse] = true; ilog("[input] first GetDeviceData: %s, %u-byte records, flags %x\n", dev(s)->mouse ? "mouse" : "keyboard", cbo, flags); }
+    if (!dev(s)->mouse) { static uint32_t last_want; uint32_t want_now = M32(pn); if (want_now != last_want) { last_want = want_now; ilog("[input] keyboard GetDeviceData want=%u flags=%x\n", want_now, flags); } }
+    if (!dev(s)->mouse && M32(pn) > 0) { static uint32_t last_ret; uint32_t ret = M32(s.esp); if (ret != last_ret) { last_ret = ret; ilog("[input] keyboard GetDeviceData caller ret=%08x\n", ret); } }
     std::lock_guard<std::mutex> lk(g_mx);
     Device* d = dev(s);
     uint32_t want = M32(pn), n = 0;
@@ -108,9 +115,9 @@ void d_GetDeviceInfo(FnvCpu& s)
 void i_CreateDevice(FnvCpu& s)
 {
     static ComClass* cls = com_class("IDirectInputDevice8A", {
-        {"GetCapabilities", d_GetCapabilities}, {"SetProperty", d_ok3}, {"GetProperty", d_ok3},
-        {"Acquire", d_ok1}, {"Unacquire", d_ok1}, {"GetDeviceState", d_GetDeviceState},
-        {"GetDeviceData", d_GetDeviceData}, {"SetDataFormat", d_ok2}, {"SetEventNotification", d_ok2},
+        {"GetCapabilities", d_GetCapabilities}, {"SetProperty", d_SetProperty}, {"GetProperty", d_ok3},
+        {"Acquire", d_Acquire}, {"Unacquire", d_Unacquire}, {"GetDeviceState", d_GetDeviceState},
+        {"GetDeviceData", d_GetDeviceData}, {"SetDataFormat", d_SetDataFormat}, {"SetEventNotification", d_ok2},
         {"SetCooperativeLevel", d_ok3}, {"GetDeviceInfo", d_GetDeviceInfo}, {"Poll", d_ok1}});
     uint32_t guid = A(1);
     bool mouse = M32(guid) == 0x6F1D2B60u;               // GUID_SysMouse (GUID_SysKeyboard is ...61)

@@ -1456,6 +1456,18 @@ int main(int argc, char** argv)
     logf("[linux] fixed-address reservation area %08x-%08x\n", g_fixed_lo, g_fixed_hi);
 #if FNV_HOST64
     logf("[linux] guest low arena %08x-%08x (%u MB)\n", g_guest_lo, g_guest_hi, (g_guest_hi - g_guest_lo) >> 20);
+    // FNV_MLOCK=1: keep the process resident (no swap-out). Needs a raised RLIMIT_MEMLOCK hard limit
+    // (default 8 MB on the clone: setrlimit fails with EPERM for unprivileged users, so this is opt-in and logs).
+    if (getenv("FNV_MLOCK") && atoi(getenv("FNV_MLOCK")))
+    {
+        struct rlimit cur, want { RLIM_INFINITY, RLIM_INFINITY };
+        getrlimit(RLIMIT_MEMLOCK, &cur);
+        if (setrlimit(RLIMIT_MEMLOCK, &want)) logf("[linux] FNV_MLOCK: setrlimit failed (%s) -- hard limit is %ld KB\n", strerror(errno), (long)cur.rlim_max >> 10);
+        // MCL_CURRENT only: MCL_FUTURE locks every faulted page and OOM-kills the game on a 977 MB box (seen
+        // 2026-12-27); future heap pages rely on swappiness=0 instead.
+        else if (mlockall(MCL_CURRENT)) logf("[linux] FNV_MLOCK: mlockall failed (%s)\n", strerror(errno));
+        else logf("[linux] FNV_MLOCK: process locked in RAM\n");
+    }
 #endif
     std::string dir = g_exe_path.substr(0, g_exe_path.find_last_of('/'));
     pal_fs_chdir(dir.c_str());

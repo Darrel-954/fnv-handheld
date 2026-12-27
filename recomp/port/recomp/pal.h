@@ -47,6 +47,9 @@ extern void (*g_pal_gamepad_rumble)(uint32_t left, uint32_t right);
 extern std::atomic<int> g_pad_probe;   // host pad probe: 0 none (headless, browser), 1 running, 2 done
 extern std::atomic<uint32_t> g_pad_script_buttons;                  // FNV_INPUT_SCRIPT "p<hex>" steps, OR-ed into pad 0   // XInputSetState motor speeds (0-65535); host sets
 extern std::atomic<uint32_t> g_pad_script_left, g_pad_script_right;   // FNV_INPUT_SCRIPT "L/S<x>/<y>/<ms>" steps: sThumbX | sThumbY << 16 while held
+// on-screen keyboard (host_linux_gfx.cpp): Select + Right Stick Click toggles it; renderers draw the panel
+extern bool g_kb_active;
+extern int g_kb_row, g_kb_col, g_kb_shift, g_kb_caps;   // shift: one-shot (consumed by the next character); caps: sticky
 // pal_start.cpp: FNV_START=quick begins a new game outside Doc Mitchell's house with the default character
 void pal_start_quick();
 void pal_start_house();

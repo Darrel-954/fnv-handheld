@@ -18,6 +18,8 @@
 #include <string.h>
 #include <pthread.h>
 #include <time.h>
+#include <chrono>
+#include <thread>
 bool fnv_fps_counter();   // fnv_hooks.cpp: Settings > Display > FPS Counter
 #include <unistd.h>
 #include <dirent.h>
@@ -34,6 +36,9 @@ namespace portini { const char* get(const char* key); }   // the game's hooks fi
 #include "pal_sound.h"
 void pal_dshow_enable_sink();
 void pal_vorbis_enable_decoder();
+
+bool g_kb_active = false;
+int g_kb_row = 0, g_kb_col = 0, g_kb_shift = 0, g_kb_caps = 0;
 
 namespace {
 SDL_Window* g_win;
@@ -306,6 +311,59 @@ int16_t axis(SDL_GameControllerAxis a, bool flip)
     return (int16_t)(v < -32768 ? -32768 : v > 32767 ? 32767 : v);
 }
 
+// ---- on-screen keyboard (Select + Right Stick Click toggles it, regardless of context): the renderers draw a
+// panel over the bottom 30% of the screen; D-pad moves the cursor, A types the key (DIK via pal_input_key),
+// B = backspace, X = shift toggle, Start = Enter. While open the game gets no pad input.
+uint32_t g_kb_prev = 0;
+struct KbKey { const char* label; uint8_t dik; int w; };   // w in half-units (2 = one letter key)
+static const KbKey kKbRow0[] = {{"Q",0x10,2},{"W",0x11,2},{"E",0x12,2},{"R",0x13,2},{"T",0x14,2},{"Y",0x15,2},{"U",0x16,2},{"I",0x17,2},{"O",0x18,2},{"P",0x19,2},{"DEL",0x0e,4}};
+static const KbKey kKbRow1[] = {{"CAPS",0,3},{"A",0x1e,2},{"S",0x1f,2},{"D",0x20,2},{"F",0x21,2},{"G",0x22,2},{"H",0x23,2},{"J",0x24,2},{"K",0x25,2},{"L",0x26,2},{"ENT",0x1c,4}};
+static const KbKey kKbRow2[] = {{"SHF",0,3},{"Z",0x2c,2},{"X",0x2d,2},{"C",0x2e,2},{"V",0x2f,2},{"B",0x30,2},{"N",0x31,2},{"M",0x32,2},{",",0x33,2},{".",0x34,2},{"?",0x35,2}};
+static const KbKey kKbRow3[] = {{"",0x39,10},{"KB",0,3}};   // spacebar + close
+static const KbKey* const kKbRows[4] = {kKbRow0, kKbRow1, kKbRow2, kKbRow3};
+static const int kKbRowLen[4] = {11, 11, 11, 2};
+void kb_type(uint8_t dik)
+{
+    bool sh = g_kb_caps || g_kb_shift;
+    bool wrap = dik >= 0x10 && dik <= 0x32 || dik == 0x35;   // letters and '?' (shifted slash)
+    if (sh && wrap) pal_input_key(0x2a, true);
+    pal_input_key(dik, true);
+    std::this_thread::sleep_for(std::chrono::milliseconds(60));
+    pal_input_key(dik, false);
+    if (sh && wrap) pal_input_key(0x2a, false);
+    if (dik >= 0x10 && dik <= 0x35) g_kb_shift = false;   // one-shot shift is consumed by the character just typed
+}
+void kb_handle(uint32_t buttons)
+{
+    uint32_t edge = buttons & ~g_kb_prev;
+    static double sel_t = 0, rstick_t = 0;   // Select (0x0020) and Right Stick Click (0x0080) within 1 s, either order
+    if (edge & 0x0020) sel_t = now_s();
+    if (edge & 0x0080) rstick_t = now_s();
+    if (sel_t && rstick_t && fabs(sel_t - rstick_t) < 1.0)
+    {
+        sel_t = rstick_t = 0;
+        g_kb_active = !g_kb_active;
+        glog("[kb] on-screen keyboard %s\n", g_kb_active ? "on" : "off");
+        return;
+    }
+    if (!g_kb_active) return;
+    if (edge & 0x0001 && g_kb_row > 0) --g_kb_row;   // up/down: keep the column, clamped to the row's length
+    if (edge & 0x0002 && g_kb_row < 3) ++g_kb_row;
+    if (g_kb_col >= kKbRowLen[g_kb_row]) g_kb_col = kKbRowLen[g_kb_row] - 1;
+    if (edge & 0x0004 && g_kb_col > 0) --g_kb_col;
+    if (edge & 0x0008 && g_kb_col < kKbRowLen[g_kb_row] - 1) ++g_kb_col;
+    if (edge & 0x1000)   // A: type the key under the cursor
+    {
+        const KbKey& k = kKbRows[g_kb_row][g_kb_col];
+        if (k.dik) kb_type(k.dik);
+        else if (!strcmp(k.label, "SHF")) g_kb_shift = !g_kb_shift;   // one-shot
+        else if (!strcmp(k.label, "CAPS")) g_kb_caps = !g_kb_caps;    // sticky
+        else if (!strcmp(k.label, "KB")) g_kb_active = false;
+    }
+    if (edge & 0x2000) kb_type(0x0e);   // B: backspace
+    if (edge & 0x4000) g_kb_shift = !g_kb_shift;   // X: shift toggle
+    if (edge & 0x0010) kb_type(0x1c);   // Start: Enter
+}
 void poll_pad()
 {
     if (!g_pad) { fnv_gamepad(0, 0, 0, 0); return; }
@@ -327,6 +385,9 @@ void poll_pad()
     if (by_label)
         buttons = (buttons & 0x0fff) | (buttons & 0x1000) << 1 | (buttons & 0x2000) >> 1 |
                   (buttons & 0x4000) << 1 | (buttons & 0x8000) >> 1;
+    buttons |= g_pad_script_buttons.load();   // scripted presses (FNV_INPUT_FIFO tests) also drive the keyboard toggle
+    kb_handle(buttons);
+    g_kb_prev = buttons;
     // triggers: 0..32767 -> 0..255 (the H700's are digital: 0 or full)
     uint32_t lt = SDL_GameControllerGetAxis(g_pad, SDL_CONTROLLER_AXIS_TRIGGERLEFT) >> 7;
     uint32_t rt = SDL_GameControllerGetAxis(g_pad, SDL_CONTROLLER_AXIS_TRIGGERRIGHT) >> 7;
@@ -361,7 +422,8 @@ void poll_pad()
         if ((wn++ % 120) == 0)
             glog("[walk] pad=%d lx=%d ly=%d rest=%d,%d ovr=%d left=%08x\n", (int)(g_pad != 0), (int)lx, (int)ly, (int)rx, (int)ry, (int)ovr, left);
     }
-    fnv_gamepad(1, buttons, left, right);
+    if (g_kb_active) fnv_gamepad(0, 0, 0, 0);   // keyboard open: the game gets no pad input
+    else fnv_gamepad(1, buttons, left, right);
     uint32_t r = g_rumble.exchange(0xffffffffu);
     if (r != 0xffffffffu) SDL_GameControllerRumble(g_pad, r & 0xffff, r >> 16, (r ? 1000 : 0));   // the game re-sends while it lasts
     if (SDL_GameControllerGetButton(g_pad, SDL_CONTROLLER_BUTTON_GUIDE))

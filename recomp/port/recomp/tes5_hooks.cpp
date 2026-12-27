@@ -398,6 +398,81 @@ void frame()   // once a frame, game thread (drawdist::begin)
 }
 }  // namespace intlight
 
+// Object Fade (fLODFadeOutMultObjects, Display menu): the preset's Low (1) collapses BSFadeNode fade distances, so
+// interior geometry in adjacent cells (4096 units away on the world grid) fades out indoors. Force at least 5 -- the
+// vanilla default -- while the player is in an interior; exteriors keep the user's value. The multiplier lives in
+// descriptor slot 0x123e520, copied by f_00434880 into five settings-struct slots (see fadefix::store).
+namespace fadefix {
+// fLODFadeOutMultObjects' live value: descriptor slot 0x123e520, copied by f_00434880 into five settings-struct
+// slots (memory-diffed 2026-12-27: mult 1 vs 5 changes exactly these). BSFadeNode reads one of the struct copies.
+float g_user = -1.f;   // the user's value, refreshed by the f_00434880 hook
+inline void store(float v)
+{
+    uint32_t u; memcpy(&u, &v, 4);
+    M32(0x123e520u) = u;
+    for (uint32_t a : {0x12cf4b8u, 0x12cf4bcu, 0x12cf4c8u, 0x12cf4ccu, 0x12cf4d8u}) M32(a) = u;
+}
+void apply(bool interior)
+{
+    if (g_user < 0.f) g_user = LF32(0x123e520u);
+    float want = interior ? fmaxf(g_user, 5.f) : g_user;
+    static bool last_in = false, first = true;
+    static const bool log = getenv("FNV_FADEFIX_LOG") != nullptr;
+    if (log && (first || interior != last_in))
+    {
+        char b[160];
+        snprintf(b, sizeof b, "[fadefix] interior %d user %.1f -> %.1f (desc %.1f struct %.1f)\n", (int)interior, g_user, want,
+                 LF32(0x123e520u), LF32(0x12cf4b8u));
+        fnv_host_log(b);
+    }
+    first = false; last_in = interior;
+    if (LF32(0x123e520u) != want || LF32(0x12cf4b8u) != want) store(want);
+}
+bool player_interior()
+{
+    if (uint32_t pl = M32(0x01b2e8e4u))
+        if (uint32_t cell = M32(pl + 0x40)) return (M8(cell + 0x2c) & 1) != 0;
+    return false;
+}
+}  // namespace fadefix
+void f_00434880_orig(FnvCpu& s);
+void f_00434880(FnvCpu& s)
+{
+    f_00434880_orig(s);
+    fadefix::g_user = LF32(0x123e520u);   // a settings (re)compute: the descriptor slot holds the user's fresh value
+}
+// Localized-string file loader (0x468660): loads Strings/<stem>_<lang>.STRINGS for a plugin stem ("Skyrim.esm" ->
+// skyrim_english.strings, id 0x10797). After the first load, patch the character-creation prompt in place: the loaded
+// table packs entries back-to-back as a 16-byte header (length incl. NUL at -4) + text, so a replacement must fit the
+// original 30 bytes. FNV_KB_HINT=0 disables.
+namespace kbhint {
+static bool done = false;
+void patch()
+{
+    if (done) return;
+    done = true;
+    static const char orig[] = "Finish and name your character?";
+    static const char repl[] = "Finish & name? SEL+RStick=KB";
+    for (uint32_t a = 0x40000000u; a + sizeof orig - 1 <= 0xa7000000u; a += 4)
+        if (!memcmp((const void*)(uintptr_t)a, orig, sizeof orig - 1))
+        {
+            if (M32(a - 4) != sizeof orig - 1) continue;   // header holds the char count: raw file-buffer copy
+            memcpy((void*)(uintptr_t)a, repl, sizeof repl);   // includes the NUL
+            M32(a - 4) = (uint32_t)sizeof repl - 1;           // new char count
+            char b[128];
+            snprintf(b, sizeof b, "[kbhint] patched character-creation prompt at %08x\n", a);
+            fnv_host_log(b);
+            return;
+        }
+    fnv_host_log("[kbhint] target string not found in loaded table\n");
+}
+}  // namespace kbhint
+void f_00468660_orig(FnvCpu& s);
+void f_00468660(FnvCpu& s)
+{
+    f_00468660_orig(s);
+    if (getenv("FNV_KB_HINT") == nullptr || atoi(getenv("FNV_KB_HINT")) != 0) kbhint::patch();
+}
 namespace drawdist
 {
 const float small = getenv("FNV_SMALL_DIST") ? (float)atof(getenv("FNV_SMALL_DIST")) : 3500.f;
@@ -429,6 +504,9 @@ bool active = false;
 // 2026-12-24; FNV_CULL=0 showed the terrain). No distance or occlusion tests while the main camera is that far from the
 // player (the player's position: [0x01b2e8e4] +0x34).
 bool mapview = false;
+bool interior = false;   // the player's cell is an interior (IsInInterior, 0x0050bb10): world-space distance is
+                         // meaningless there (interior cells sit 4096 units apart on the world grid), so the distance
+                         // test must not run indoors -- the small-object tier survived "Full" and culled neighbours
 const bool log = getenv("FNV_DRAW_LOG") != nullptr;
 void begin(uint32_t camera)
 {
@@ -438,6 +516,9 @@ void begin(uint32_t camera)
     far_cur = dist();
     active = small > 0.f || far_cur > 0.f;
     cx = LF32(camera + occ::kXlate); cy = LF32(camera + occ::kXlate + 4); cz = LF32(camera + occ::kXlate + 8);
+    interior = false;
+    if (uint32_t pl = M32(0x01b2e8e4u))
+        if (uint32_t cell = M32(pl + 0x40)) interior = (M8(cell + 0x2c) & 1) != 0;
     const bool was = mapview;
     mapview = false;
     if (uint32_t pl = M32(0x01b2e8e4u))
@@ -450,7 +531,7 @@ void begin(uint32_t camera)
     if (log && ++frames % 150 == 0)
     {
         char b[160];
-        snprintf(b, sizeof b, "[dist] distance %.0f, small-object distance %.0f, last frame %u tested, %u culled\n", far_cur, small, tested, culled);
+        snprintf(b, sizeof b, "[dist] distance %.0f, small-object distance %.0f, interior %d, last frame %u tested, %u culled\n", far_cur, small, (int)interior, tested, culled);
         fnv_host_log(b);
     }
     tested = culled = 0;
@@ -507,7 +588,7 @@ static bool tes5_cull_object(uint32_t ecx, uint32_t o)
     occ::begin(c);
     uint32_t b = o + occ::kBound;
     float bx = LF32(b), by = LF32(b + 4), bz = LF32(b + 8), r = LF32(b + 12);
-    if (drawdist::active && r > 1.5f && !(bx == 0.f && by == 0.f && bz == 0.f))
+    if (drawdist::active && !drawdist::interior && r > 1.5f && !(bx == 0.f && by == 0.f && bz == 0.f))
     {
         float x = bx - drawdist::cx, y = by - drawdist::cy, z = bz - drawdist::cz;
         ++drawdist::tested;
@@ -522,6 +603,7 @@ static bool tes5_cull_object(uint32_t ecx, uint32_t o)
     }
     return false;
 }
+namespace lcdump { void dump_player(); }   // defined below (diagnostic)
 void f_00b07e70(FnvCpu& s)
 {
     uint32_t sc = M32(s.esp + 8);
@@ -534,6 +616,7 @@ void f_00b07e70(FnvCpu& s)
     bool prev = maincam::in_sky;
     if (sky) maincam::in_sky = true;
     f_00b07e70_orig(s);
+    lcdump::dump_player();
     maincam::in_sky = prev;
 }
 namespace culltree   // FNV_CULL_TREE=<frame>: the main view's objects of that frame, nesting depth <= 4 (diagnostics)
@@ -1810,8 +1893,37 @@ void f_006aec80(FnvCpu& s)   // per-actor 3D update if marked (thiscall, returns
     }
 }
 namespace animthr { extern thread_local int in_cell; }
+namespace lcdump {
+inline bool ok(uint32_t p) { return p > 0x40000000u && p < 0xa7000000u; }
+static bool done = false;
+void dump_player()
+{
+    if (!getenv("FNV_LC_DUMP") || done) return;
+    uint32_t pl = M32(0x01b2e8e4u);
+    if (!ok(pl) || !ok(M32(pl + 0x40))) return;   // in-world only
+    done = true;
+    char b[512];
+    snprintf(b, sizeof b, "[lc] player %08x formID %08x vt %08x\n", pl, M32(pl + 8), M32(pl));
+    fnv_host_log(b);
+    for (uint32_t off = 0; off < 0xd0; off += 4)
+    {
+        uint32_t v = M32(pl + off);
+        snprintf(b, sizeof b, "[lc]   pl+%02x %08x%s\n", off, v, ok(v) ? " PTR" : "");
+        fnv_host_log(b);
+    }
+    for (uint32_t off : {0x10u, 0x24u, 0x48u, 0x4cu, 0x88u, 0xccu})
+    {
+        uint32_t t = M32(pl + off);
+        if (!ok(t)) continue;
+        snprintf(b, sizeof b, "[lc] pl+%02x -> %08x vt %08x +8 %08x +10 %08x +14 %08x\n", off, t, M32(t), M32(t + 8), M32(t + 0x10), M32(t + 0x14));
+        fnv_host_log(b);
+    }
+}
+}  // namespace lcdump
 void f_004cddd0(FnvCpu& s)
 {
+    fadefix::apply(fadefix::player_interior());   // per-frame (cell update): Object Fade >= 5 indoors
+    lcdump::dump_player();
     struct Mark { Mark() { ++animthr::in_cell; } ~Mark() { --animthr::in_cell; } } mark;
     if (!animdisc::timing) { f_004cddd0_orig(s); return; }
     auto t0 = std::chrono::steady_clock::now();
