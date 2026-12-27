@@ -26,7 +26,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import game  # noqa: E402  (FNV_GAME: fnv, or fo3 with its own shards, import table and hooks)
 OUT = game.OUT
-SHARED = OUT   # per-game generated tables (com_tables.inc, d3d9_caps.inc; build.sh copies them into OUT)
+SHARED = OUT if (OUT / 'com_tables.inc').exists() else ROOT / 'out/recomp'  # per-game tables (build.sh copies them into OUT); direct builds fall back to the FNV game's copy, which is game-independent
 # FNV_TARGET: armhf (default, the device's 32-bit userland), aarch64 (the device's 64-bit userland), or i686 (the bench
 # PC, for debugging). The Arm GNU toolchain folder and triple follow the target.
 FNV_TARGET = os.environ.get('FNV_TARGET', 'armhf')
