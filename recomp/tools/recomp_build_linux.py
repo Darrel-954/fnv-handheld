@@ -26,7 +26,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import game  # noqa: E402  (FNV_GAME: fnv, or fo3 with its own shards, import table and hooks)
 OUT = game.OUT
-SHARED = ROOT / 'out/recomp'   # game-independent generated tables (COM, D3D9 caps)
+SHARED = OUT   # per-game generated tables (com_tables.inc, d3d9_caps.inc; build.sh copies them into OUT)
 # FNV_TARGET: armhf (default, the device's 32-bit userland), aarch64 (the device's 64-bit userland), or i686 (the bench
 # PC, for debugging). The Arm GNU toolchain folder and triple follow the target.
 FNV_TARGET = os.environ.get('FNV_TARGET', 'armhf')
@@ -52,7 +52,8 @@ GFX = os.environ.get('FNV_GFX') == '1'
 GFX_SYSROOT = Path(os.environ.get('FNV_GFX_SYSROOT', ROOT.parent / ('sysroot-aarch64-panfrost' if FNV_TARGET == 'aarch64' else 'sysroot-armhf')))
 HEADERS = [ROOT / 'port/recomp/fnv_recomp.h', ROOT / 'port/recomp/fnv_recomp_host.h', ROOT / 'port/runtime/fnv_lift_ops.h',
            ROOT / 'port/recomp/pal.h', ROOT / 'port/recomp/pal_com.h', OUT / 'import_table.inc', SHARED / 'com_tables.inc',
-           ROOT / 'port/recomp/pal_d3d9.h', ROOT / 'port/recomp/pal_sound.h', SHARED / 'd3d9_caps.inc', ROOT / 'port/recomp/pal_compat.h', ROOT / 'port/recomp/android_sdl/SDL.h', ROOT / 'port/recomp/android_sdl/SDL_vulkan.h']
+           ROOT / 'port/recomp/pal_d3d9.h', ROOT / 'port/recomp/pal_sound.h', SHARED / 'd3d9_caps.inc', ROOT / 'port/recomp/pal_compat.h', ROOT / 'port/recomp/android_sdl/SDL.h', ROOT / 'port/recomp/android_sdl/SDL_vulkan.h',
+           ROOT / 'port/recomp/gfx_stream.h', ROOT / 'port/recomp/gfx_texpack.h']
 PORT = ['fnv_recomp_rt.cpp', 'fnv_intrinsics.cpp', 'pal_kernel.cpp', 'pal_fs_std.cpp', 'pal_com.cpp', 'pal_user.cpp',
         'pal_input.cpp', 'pal_start.cpp', 'pal_dsound.cpp', 'pal_d3d9.cpp', 'pal_d3dx.cpp', 'pal_dshow.cpp', 'pal_xaudio2.cpp', 'host_linux.cpp',
         game.GAME + '_hooks.cpp']    # fnv_hooks.cpp: New Vegas's engine hooks; fo3_hooks.cpp: Fallout 3's (few so far)

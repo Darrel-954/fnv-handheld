@@ -225,7 +225,11 @@ CAPSTONE=capstone==5.0.9
 VKHEADERS_URL=https://github.com/KhronosGroup/Vulkan-Headers
 VKHEADERS_REV=v1.3.276
 
-step() { printf '\n==> %s\n' "$*"; }
+STEP_N=0
+step() { STEP_N=$((STEP_N + 1)); printf '\n==> [%d/6] %s\n' "$STEP_N" "$*"; }
+# run_heartbeat <label> <cmd...>: run a command that may print nothing for minutes, reporting elapsed time
+# every 30 s so a first build does not look hung. Fails if the command fails.
+run_heartbeat() { local label=$1; shift; "$@" & local pid=$! t=0; while kill -0 $pid 2>/dev/null; do sleep 15; kill -0 $pid 2>/dev/null || break; t=$((t + 15)); [ $((t % 30)) -eq 0 ] && printf '    ... still working on %s (%ds)\n' "$label" "$t"; done; wait $pid; }
 die() { printf 'error: %s\n' "$*" >&2; exit 1; }
 
 # ---- 0. checks ------------------------------------------------------------------------------------------------------
@@ -249,7 +253,7 @@ step "tools"
 if [ ! -x "$TC_DIR/bin/aarch64-none-linux-gnu-g++" ]; then
   echo "Arm GNU toolchain 15.2 (aarch64)"
   curl -fL --progress-bar -o dl/armtc-aarch64.tar.xz "$TC_URL"
-  tar -xf dl/armtc-aarch64.tar.xz -C toolchains
+  run_heartbeat "extracting the Arm toolchain" tar -xf dl/armtc-aarch64.tar.xz -C toolchains
 fi
 if [ ! -d fnv_decomp/.git ]; then echo "cloning fnv_decomp"; git clone "$DECOMP_URL" fnv_decomp; fi
 git -C fnv_decomp checkout -q "$DECOMP_REV"
@@ -261,11 +265,11 @@ if [ ! -f dl/steamless/Steamless.CLI.exe ]; then
 fi
 [ -x venv/bin/python ] || python3 -m venv venv
 venv/bin/python -c 'import capstone' 2>/dev/null || { echo 'installing capstone'; venv/bin/pip install "$CAPSTONE"; }
-[ -f sysroot-aarch64-panfrost/lib/libSDL2-2.0.so.0 ] || python3 -I setup/fetch_sysroot.py sysroot-aarch64-panfrost
+[ -f sysroot-aarch64-panfrost/lib/libSDL2-2.0.so.0 ] || run_heartbeat "fetching the Panfrost sysroot" python3 -I setup/fetch_sysroot.py sysroot-aarch64-panfrost
 # Vulkan renderer: Khronos headers, and glslang + SPIRV-Tools (static, Debian arm64) for its run-time shader compiler
 if [ ! -d dl/Vulkan-Headers/.git ]; then echo "cloning Vulkan-Headers"; git clone "$VKHEADERS_URL" dl/Vulkan-Headers; fi
 git -C dl/Vulkan-Headers checkout -q "$VKHEADERS_REV"
-[ -f sysroot-aarch64-vk/lib/libglslang.a ] || python3 -I recomp/tools/fetch_vk_sysroot.py sysroot-aarch64-vk
+[ -f sysroot-aarch64-vk/lib/libglslang.a ] || run_heartbeat "fetching the Vulkan sysroot" python3 -I recomp/tools/fetch_vk_sysroot.py sysroot-aarch64-vk
 
 # ---- 2. the exe without the Steam wrapper ---------------------------------------------------------------------------
 step "$G_EXE"

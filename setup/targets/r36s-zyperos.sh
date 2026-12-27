@@ -6,8 +6,9 @@
 T_DEVICE_NAME="R36S clone (Rockchip RK3326)"
 T_DISTRO_NAME="ZyperOS"
 T_GLIBC=""                                  # Buildroot glibc 2.42 at /lib: the system loader, no bundled runtime
-# the system card's Roms/Ports is /roms/ports; a second card (mounted at /mnt/SDCARD2) keeps ports under its games root
-T_PORTS_DIRS="/mnt/SDCARD2/roms/ports /mnt/SDCARD2/ROMS/Ports /mnt/SDCARD2/ports /roms/ports"
+# the system card's Roms/Ports is /roms/ports; a second card (mounted at /mnt/SDCARD2) keeps ports directly under
+# its root (/mnt/SDCARD2/ports, issue #4). First entry wins for the build's printed copy path and --deploy.
+T_PORTS_DIRS="/mnt/SDCARD2/ports /mnt/SDCARD2/roms/ports /mnt/SDCARD2/ROMS/Ports /roms/ports"
 # ZyperOS's launch.sh ends its launcher (Diatom) before a port, runs the port's script in a session of its own
 # (setsid) as root, and starts the launcher again when it ends: nothing to stop or detach, no sudo or systemd
 T_FRONTEND_STOP=""

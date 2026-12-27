@@ -351,6 +351,7 @@ Skyrim folder). What differs from New Vegas:
 | --- | --- |
 | `WARNING: FalloutNV.exe hashes to ...` | The exe is not the pinned Steam/GOG 1.4.0.525 build. The build continues anyway (Steamless is tried, then the exe is used as-is), but a patched exe (4GB patcher, mod tools) may not work. Verify the game files in Steam/GOG. |
 | Fallout 3 or Skyrim: the exe hash does not match | The build stops: only the Steam builds listed in Requirements work. Verify the game files in Steam; for Skyrim, make sure it is the 2011 edition, not Special Edition. |
+| `warning: the unpacked TESV.exe hashes to ...` (Skyrim) | Expected and harmless: Steamless output differs between builds, so the unpacked exe's hash is not pinned. The build continues with it. (Only the pre-unpack Steam-exe hash gate above is fatal.) |
 | Steamless produced no output | Wine Mono is missing. Run `WINEPREFIX=$PWD/wineprefix wine uninstaller` once and install Mono, or install your distro's `wine-mono`. |
 | Compiler killed / out of memory | `FNV_JOBS=2 ./build.sh` |
 | Windows problems | See [WINDOWS.md](WINDOWS.md), "Troubleshooting". |
