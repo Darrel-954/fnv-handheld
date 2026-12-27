@@ -168,10 +168,11 @@ shader cache fills.
 
 To update the port later:
 
-1. Get the latest version and rebuild. On Linux run `./setup/update.sh` in this folder; on Windows double-click
-   `update.bat`. It pulls the latest changes (a `git clone`) or downloads the latest source ZIP over this folder (a ZIP
-   download), then runs the build again. The first time, pass your choices so it can remember them:
-   `./setup/update.sh --game fnv --device r36s --distro arkos "<game folder>"` (`./build.sh --list` shows the
+1. Get the latest version and rebuild. On Linux run `./update.sh` in this folder (a shortcut for
+   `./setup/update.sh`); on Windows double-click `update.bat`. It pulls the latest changes (a `git clone`) or
+   downloads the latest source ZIP over this folder (a ZIP download), then runs the build again. The first time,
+   pass your choices so it can remember them:
+   `./update.sh --game fnv --device r36s --distro arkos "<game folder>"` (`./build.sh --list` shows the
    names); later runs need no arguments. Downloads and the texture pack are kept, so an update only recompiles the
    game (about 5-10 minutes, depending on the PC).
 2. On the SD card, back up the game folder's `docs/` (for example `roms/ports/fnv/docs/`: your settings and saves),
