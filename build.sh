@@ -541,14 +541,8 @@ if [ -d "$TD/$TARGET.$G_SETTINGS" ]; then
   done
 fi
 P="$F/docs/$G_LOCAL/plugins.txt"
-# the shipped performance ESPs, in the load order tested on the clone (after the masters)
-TES5_ESPS=("declutter_loot" "declutter_city_riften" "declutter_city_whiterun" "declutter_clouds" \
-           "declutter_decorative_outside_plants" "declutter_footsteps" "declutter_interior_floor_coverings" \
-           "declutter_object_overlays" "declutter_plant_animations" "declutter_pots_and_broken_urns" \
-           "declutter_roads" "declutter_small_rocks" "declutter_snow" "declutter_water_rapids" "declutter_webs" \
-           "performance decal" "performance rocks" "performance tree" "reduced distance npc greetings" \
-           "skyrim performance animation" "skyrim performance underwater grass" "zznoleavesvanilla" \
-           "declutter_shadow_omnidirectional_lights" "poor man's skyrim")
+# the shipped performance ESPs, merged into one (mods/tes5/README.md; the 24 separate ones are copied but not enabled)
+TES5_ESPS=("Merged_Performance")
 if [ ! -f "$P" ]; then
   : > "$P"
   for e in $G_PLUGINS; do
@@ -561,10 +555,11 @@ if [ ! -f "$P" ]; then
     : > "$F/docs/$G_LOCAL/.perf-esps-v1"   # shipped ESPs enabled (see below); keeps later builds from re-adding removed ones
   fi
 elif [ $GID = tes5 ] && [ ! -f "$F/docs/$G_LOCAL/.perf-esps-v1" ]; then
-  # existing install from before the ESPs shipped: enable them once (appended, in load order, only if absent);
+  # existing install from before the ESPs shipped: enable the merged one once (unless separate ones are enabled);
   # the marker keeps a later build from resurrecting an ESP the user removed by hand.
   for e in "${TES5_ESPS[@]}"; do
     [ -f "$F/Data/$e.esp" ] || continue
+    tr -d '\r' < "$P" | grep -qiE "^(declutter_|performance (decal|rocks|tree)|poor man)" && continue
     grep -qi "^$e\.esp$" <(tr -d '\r' < "$P") || printf '%s.esp\r\n' "$e" >> "$P"
   done
   : > "$F/docs/$G_LOCAL/.perf-esps-v1"
