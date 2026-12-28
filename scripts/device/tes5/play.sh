@@ -52,13 +52,17 @@ fi
 export FNV_RING_MB=${FNV_RING_MB:-16}
 # malloc_trim under memory pressure
 export FNV_MALLOC_TRIM=${FNV_MALLOC_TRIM:-1}
-# the kernel does not expand $ORIGIN in PT_INTERP, so on distros without /opt/glibc-2.42 the binary cannot be
-# Keep the game resident: swappiness 0 (FNV_SWAPPINESS=<n> overrides, 100 disables). Failsafe: direct write, then
-# passwordless sudo, then warn and launch anyway -- a failed knob must never block the game.
-if ! echo ${FNV_SWAPPINESS:-20} > /proc/sys/vm/swappiness 2>/dev/null; then
-  echo ${FNV_SWAPPINESS:-20} | sudo -n tee /proc/sys/vm/swappiness >/dev/null 2>&1 || \
-    echo "[play] WARNING: could not set vm.swappiness (no write access and sudo unavailable) -- game may swap" >&2
+# vm.swappiness is a system setting: left alone unless FNV_SWAPPINESS=<n> is set, and then restored when the game
+# exits. Failsafe: direct write, then passwordless sudo, then warn and launch anyway.
+SWAP_OLD=
+if [ -n "$FNV_SWAPPINESS" ]; then
+  SWAP_OLD=$(cat /proc/sys/vm/swappiness 2>/dev/null)
+  if ! echo "$FNV_SWAPPINESS" > /proc/sys/vm/swappiness 2>/dev/null; then
+    echo "$FNV_SWAPPINESS" | sudo -n tee /proc/sys/vm/swappiness >/dev/null 2>&1 || \
+      { echo "[play] WARNING: could not set vm.swappiness" >&2; SWAP_OLD=; }
+  fi
 fi
+# the kernel does not expand $ORIGIN in PT_INTERP, so on distros without /opt/glibc-2.42 the binary cannot be
 # exec'd directly: go through the bundled loader (its RUNPATH still resolves libc from glibc/). The bundled and
 # /opt runtimes are the same 2.42, so using the bundle everywhere keeps one source of truth.
 if [ -x ./glibc/lib/ld-linux-aarch64.so.1 ]; then
@@ -68,5 +72,6 @@ else
   # no bundle (the system glibc is new enough): run the binary directly
   LD_LIBRARY_PATH=$LP ./tes5_a64gfx --exe "$D/TESV.exe" --docs "$D/docs" --log "$D/play.log" >"$D/play.out" 2>&1
 fi
+[ -n "$SWAP_OLD" ] && { echo "$SWAP_OLD" > /proc/sys/vm/swappiness 2>/dev/null || echo "$SWAP_OLD" | sudo -n tee /proc/sys/vm/swappiness >/dev/null 2>&1; }
 [ -n "$T_FRONTEND_START" ] && eval "$T_FRONTEND_START" 2>/dev/null
 exit 0
