@@ -55,8 +55,8 @@ export FNV_MALLOC_TRIM=${FNV_MALLOC_TRIM:-1}
 # the kernel does not expand $ORIGIN in PT_INTERP, so on distros without /opt/glibc-2.42 the binary cannot be
 # Keep the game resident: swappiness 0 (FNV_SWAPPINESS=<n> overrides, 100 disables). Failsafe: direct write, then
 # passwordless sudo, then warn and launch anyway -- a failed knob must never block the game.
-if ! echo ${FNV_SWAPPINESS:-0} > /proc/sys/vm/swappiness 2>/dev/null; then
-  echo ${FNV_SWAPPINESS:-0} | sudo -n tee /proc/sys/vm/swappiness >/dev/null 2>&1 || \
+if ! echo ${FNV_SWAPPINESS:-20} > /proc/sys/vm/swappiness 2>/dev/null; then
+  echo ${FNV_SWAPPINESS:-20} | sudo -n tee /proc/sys/vm/swappiness >/dev/null 2>&1 || \
     echo "[play] WARNING: could not set vm.swappiness (no write access and sudo unavailable) -- game may swap" >&2
 fi
 # exec'd directly: go through the bundled loader (its RUNPATH still resolves libc from glibc/). The bundled and

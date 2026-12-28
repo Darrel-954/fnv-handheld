@@ -49,8 +49,8 @@ export FNV_TEX_PRIORITY=${FNV_TEX_PRIORITY:-1} FNV_TEX_EVICT_ALL=${FNV_TEX_EVICT
 export FNV_FASTMATH=${FNV_FASTMATH:-1} FNV_PCULL=${FNV_PCULL:-3} FNV_OBS_AABB_CACHE=${FNV_OBS_AABB_CACHE:-1} FNV_MALLOC_TRIM=${FNV_MALLOC_TRIM:-1}
 # Keep the game resident: swappiness 0 (FNV_SWAPPINESS=<n> overrides, 100 disables). Failsafe: direct write, then
 # passwordless sudo, then warn and launch anyway -- a failed knob must never block the game.
-if ! echo ${FNV_SWAPPINESS:-0} > /proc/sys/vm/swappiness 2>/dev/null; then
-  echo ${FNV_SWAPPINESS:-0} | sudo -n tee /proc/sys/vm/swappiness >/dev/null 2>&1 || \
+if ! echo ${FNV_SWAPPINESS:-20} > /proc/sys/vm/swappiness 2>/dev/null; then
+  echo ${FNV_SWAPPINESS:-20} | sudo -n tee /proc/sys/vm/swappiness >/dev/null 2>&1 || \
     echo "[play] WARNING: could not set vm.swappiness (no write access and sudo unavailable) -- game may swap" >&2
 fi
 # the kernel does not expand $ORIGIN in PT_INTERP, so on distros without /opt/glibc-2.42 the binary cannot be
