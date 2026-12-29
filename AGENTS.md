@@ -134,6 +134,10 @@ patch_journal.py runs main() only as a script now (thin_guards/thin_critters imp
 Live Another Life: never in the repo (license), but build.sh copies the user's own copy from their Data folder and
 enables it last (`.lal-v1`). Its old crash was a test setup listing only LAL (its DLC masters then load without their
 BSAs and their strings: the game's unchecked strings open at 0x46887d); with the normal list it reaches its start.
+Skyrim navmesh search cap (tes5_hooks.cpp `pathcap`, hooks 0x60f010 / 0x60d670 / 0x6134e0 / 0x6c5810 / 0x616fb0):
+repeat-only, defaults FNV_PATH_CAP=2048 open-list inserts, FNV_PATH_REPEAT_S=30; an actor's closest-point searches are
+capped only within 30 s of one of its full searches that flooded; unidentified searchers are never capped. Measured
+on an R36S clone (Save 32, a stuck world-encounter Thief): 17.6 -> 23.8 fps; normal saves: no searches capped.
 
 Intro ride skip (issue #4): `scripts/tes5/skip_ride.py <Skyrim Data> <out Data>` (with `pexlib.py`, a full .pex
 reader/writer, and `esplib.py`) writes `Skip_Intro_Ride.esp` + `Scripts/FNVSkipRideScript.pex` from the user's

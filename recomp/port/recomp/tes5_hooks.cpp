@@ -21,6 +21,8 @@
 #include <sched.h>
 #include <chrono>
 #include <unistd.h>
+#include <sys/uio.h>
+#include <time.h>
 
 // ---- port settings (My Games/Skyrim/port.ini: key=value lines, as Fallout 3's / New Vegas's port.ini) ---------------
 namespace portini {
@@ -2246,4 +2248,134 @@ void f_008aa940(FnvCpu& s)
         }
     }
     f_008aa940_orig(s);
+}
+
+// ---- Navmesh closest-point search cap (repeat-only) --------------------------------------------------------------------
+// An NPC stuck where its closest-point goal is unreachable (seen: a world-encounter Thief on a ledge outside Falkreath)
+// re-issues a PathingRequestClosePoint ~10 times a second, and each search (NavMeshSearchClosePoint, run loop
+// 0x0060f010) floods the whole connected navmesh (~15,000 open-list inserts, ~175 ms on an R36S clone): ~1.4 cores, a
+// third of the frame rate there. Repeat-only cap: an actor's search runs in full unless the same actor's last full
+// search flooded (>= the cap) less than FNV_PATH_REPEAT_S seconds ago; those repeats stop after FNV_PATH_CAP open-list
+// inserts (0x0060d670) and end with the closest point found so far. A first, possibly long, search is never cut and a
+// searcher that cannot be identified is never capped. Defaults 2048 inserts / 30 s; FNV_PATH_CAP=0: off.
+// The actor: the request constructor 0x006134e0 (PathingRequestClosePoint) finds it on its caller's stack (first word
+// whose vtable is Character 0x010d16d4 / Actor 0x010cfcbc / PlayerCharacter 0x010d201c); the background builder
+// 0x00616fb0 passes the request to the search, the Actor method 0x006c5810 (ecx = actor) starts direct searches.
+// A dropped insert leaves the node detached (+0x30/+0x34 zero), which the unlink at 0x0060dfbd treats as "in no list".
+namespace pathcap
+{
+static const uint32_t cap = getenv("FNV_PATH_CAP") ? (uint32_t)atoi(getenv("FNV_PATH_CAP")) : 2048;
+static const uint32_t repeat_s = getenv("FNV_PATH_REPEAT_S") ? (uint32_t)atoi(getenv("FNV_PATH_REPEAT_S")) : 30;
+static inline bool active() { return cap && repeat_s; }
+thread_local uint32_t in_search = 0, search_n = 0, search_cap = 0, ctx_fn = 0, ctx_arg = 0, ctx_obj = 0;
+static bool rd(uint32_t a, void* out, size_t n)
+{
+    if (a < 0x10000u) return false;
+    iovec l{out, n}, r{(void*)(uintptr_t)a, n};
+    return process_vm_readv(getpid(), &l, 1, &r, 1, 0) == (ssize_t)n;
+}
+static uint64_t now_ns() { timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint64_t)t.tv_sec * 1000000000ull + t.tv_nsec; }
+static std::mutex req_mu, fl_mu;
+static std::map<uint32_t, uint32_t> req_actor;   // request -> actor
+static std::map<uint32_t, uint64_t> flooded;     // actor -> time of its last full search that flooded
+static uint32_t search_actor()
+{
+    uint32_t obj = ctx_obj;
+    if (ctx_fn == 0x00616fb0u)
+    {
+        uint32_t req = 0;
+        if (rd(ctx_arg, &req, 4))
+        {
+            std::lock_guard<std::mutex> lk(req_mu);
+            auto it = req_actor.find(req);
+            if (it != req_actor.end() && it->second) obj = it->second;
+        }
+    }
+    return obj;
+}
+static uint32_t limit_for(uint32_t actor, uint64_t now)
+{
+    if (!actor) return 0;
+    std::lock_guard<std::mutex> lk(fl_mu);
+    auto it = flooded.find(actor);
+    return (it != flooded.end() && now - it->second < (uint64_t)repeat_s * 1000000000ull) ? cap : 0;
+}
+static void after_full_search(uint32_t actor, uint32_t n, uint64_t now)
+{
+    if (!actor) return;
+    std::lock_guard<std::mutex> lk(fl_mu);
+    if (n >= cap)
+    {
+        const bool fresh = flooded.find(actor) == flooded.end();
+        flooded[actor] = now;
+        if (fresh)
+        {
+            char b[160];
+            snprintf(b, sizeof b, "[path] cap: actor %08x flooded (%u inserts): its repeats within %u s capped at %u\n",
+                     M32(actor + 0xc), n, repeat_s, cap);
+            fnv_host_log(b);
+        }
+    }
+    else flooded.erase(actor);
+    if (flooded.size() > 4096) flooded.clear();
+}
+template <void (*ORIG)(FnvCpu&)>
+static void ctx_call(FnvCpu& s, uint32_t fn, uint32_t obj)
+{
+    const uint32_t pf = ctx_fn, pa = ctx_arg, po = ctx_obj;
+    ctx_fn = fn; ctx_arg = M32(s.esp + 4); if (obj) ctx_obj = obj;
+    ORIG(s);
+    ctx_fn = pf; ctx_arg = pa; ctx_obj = po;
+}
+}  // namespace pathcap
+
+void f_006134e0_orig(FnvCpu& s);
+void f_006134e0(FnvCpu& s)
+{
+    if (!pathcap::active()) { f_006134e0_orig(s); return; }
+    const uint32_t esp0 = s.esp;
+    f_006134e0_orig(s);
+    const uint32_t req = s.eax;
+    uint32_t w[384], actor = 0;
+    if (pathcap::rd(esp0, w, sizeof w))
+        for (int i = 1; i < 384 && !actor; ++i)
+        {
+            uint32_t vt;
+            if (w[i] < 0x01000000u || (w[i] & 3) || !pathcap::rd(w[i], &vt, 4)) continue;
+            if (vt == 0x010d16d4u || vt == 0x010cfcbcu || vt == 0x010d201cu) actor = w[i];
+        }
+    std::lock_guard<std::mutex> lk(pathcap::req_mu);
+    if (pathcap::req_actor.size() > 8192) pathcap::req_actor.clear();
+    pathcap::req_actor[req] = actor;
+}
+void f_006c5810_orig(FnvCpu& s);
+void f_006c5810(FnvCpu& s) { if (!pathcap::active()) { f_006c5810_orig(s); return; } pathcap::ctx_call<f_006c5810_orig>(s, 0x006c5810u, s.ecx); }
+void f_00616fb0_orig(FnvCpu& s);
+void f_00616fb0(FnvCpu& s) { if (!pathcap::active()) { f_00616fb0_orig(s); return; } pathcap::ctx_call<f_00616fb0_orig>(s, 0x00616fb0u, 0); }
+void f_0060f010_orig(FnvCpu& s);
+void f_0060f010(FnvCpu& s)
+{
+    using namespace pathcap;
+    if (!active()) { f_0060f010_orig(s); return; }
+    const uint32_t actor = search_actor();
+    const uint64_t t = now_ns();
+    const uint32_t pi = in_search, pn = search_n, pc = search_cap, lim = limit_for(actor, t);
+    in_search = lim ? 1 : 2;   // 1: capped search; 2: full search, inserts only counted
+    search_n = 0; search_cap = lim;
+    f_0060f010_orig(s);
+    if (!lim) after_full_search(actor, search_n, t);
+    in_search = pi; search_n = pn; search_cap = pc;
+}
+void f_0060d670_orig(FnvCpu& s);
+void f_0060d670(FnvCpu& s)
+{
+    using namespace pathcap;
+    if (in_search && ++search_n > search_cap && in_search == 1)
+    {
+        const uint32_t node = M32(s.esp + 4);   // thiscall(list, node), ret 4; callers ignore eax
+        M32(node + 0x30) = 0; M32(node + 0x34) = 0;
+        s.esp += 8;
+        return;
+    }
+    f_0060d670_orig(s);
 }

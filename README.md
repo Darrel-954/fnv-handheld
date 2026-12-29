@@ -341,6 +341,11 @@ Skyrim folder). What differs from New Vegas:
   while you play. With GLES the first start spends about a minute on that in the main menu (an R36S did 1798 programs
   in 39 s) and keeps them in `shadercache/`; Vulkan keeps its pipelines in `vkshaders/`. Later starts skip it. It is
   not a hang.
+- **Stuck NPCs:** an NPC stuck where it cannot reach (for example a random-encounter thief on a ledge outside
+  Falkreath) can keep asking the game for the nearest point it could walk to, about ten times a second, and each answer
+  searches the whole surrounding navmesh: on an R36S that took a third of the frame rate. The port lets each NPC's
+  first search run in full, and caps the repeats of a search that covered everything (2048 steps, for 30 s at a time),
+  so normal pathfinding is untouched (an R36S: 18 -> 24 fps on such a save). `FNV_PATH_CAP=0` turns it off.
 - **Intro:** a new game skips the cart ride to Helgen (the carts used to overturn on the town's streets). The build
   makes `Data/Skip_Intro_Ride.esp` and its script from your `Skyrim.esm` and enables it, also on an existing install
   (once; remove it from `plugins.txt` to get the full ride back, saves already past the intro are not affected). You

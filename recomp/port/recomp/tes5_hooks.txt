@@ -38,3 +38,8 @@
 008a9a00   # Journal settings: RequestDisplayOptions handler: fill the port's entries (ID 1000..) from port.ini
 008aa940   # Journal settings: OptionChange handler: the port's entries (ID 1000..) to port.ini
 0074ffc0   # the HUD compass quest-target update (PlayerCharacter, from the HUD update 0x00863b40): every 2nd frame
+0060f010   # NavMeshSearchClosePoint run loop: repeat-only search cap (FNV_PATH_CAP, FNV_PATH_REPEAT_S)
+0060d670   # navmesh search open-list insert: dropped past the cap
+006134e0   # PathingRequestClosePoint constructor: the requesting actor (for the cap)
+006c5810   # Actor method that starts closest-point searches: the actor (for the cap)
+00616fb0   # background PathBuilderClosePointPath build: the request (for the cap)
