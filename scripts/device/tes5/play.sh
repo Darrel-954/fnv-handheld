@@ -32,7 +32,9 @@ export FNV_TEXPACK=${FNV_TEXPACK-textures.etc2pack} FNV_TEX_BUDGET_MB=${FNV_TEX_
   FNV_TEX_MAX=${FNV_TEX_MAX:-512} FNV_TEX_PRIORITY=${FNV_TEX_PRIORITY:-1} \
   FNV_TEX_EVICT_ALL=${FNV_TEX_EVICT_ALL:-1} FNV_TEX_MIN_AGE=${FNV_TEX_MIN_AGE:-20} \
   FNV_PAGEOUT=${FNV_PAGEOUT:-0} FNV_PAGEOUT_AGE=${FNV_PAGEOUT_AGE:-20} FNV_MLOCK=${FNV_MLOCK:-0}
-[ -f "Data/Skyrim - Textures_s.bsa" ] && export FNV_INI_EXTRA="${FNV_INI_EXTRA-sResourceArchiveList:Archive=Skyrim - Misc.bsa, Skyrim - Shaders.bsa, Skyrim - Textures_s.bsa, Skyrim - Interface.bsa, Skyrim - Animations.bsa, Skyrim - Meshes.bsa, Skyrim - Sounds.bsa}"
+# fUpdateBudgetMS:Papyrus 4.0 (default 1.2 ms of script time per frame): handheld CPUs left scripts far behind (a new game's
+# start-up quests ran 70-90 s late); no fps change on the RG35XX Pro (2026-12-29: 20.0 -> 20.6 fps, inn 16.0 -> 16.1)
+[ -f "Data/Skyrim - Textures_s.bsa" ] && export FNV_INI_EXTRA="${FNV_INI_EXTRA-sResourceArchiveList:Archive=Skyrim - Misc.bsa, Skyrim - Shaders.bsa, Skyrim - Textures_s.bsa, Skyrim - Interface.bsa, Skyrim - Animations.bsa, Skyrim - Meshes.bsa, Skyrim - Sounds.bsa;fUpdateBudgetMS:Papyrus=4.0}"
 for db in $T_PAD_DBS; do [ -f "$db" ] && export SDL_GAMECONTROLLERCONFIG_FILE="$db" && break; done
 chmod +x ./tes5_a64gfx 2>/dev/null   # in case the copy (network share, exFAT) dropped the execute bit
 # an older system glibc: the whole glibc family (libc, libm, libpthread, ...) from the newer runtime the binary is
