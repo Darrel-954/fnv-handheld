@@ -334,10 +334,13 @@ Skyrim folder). What differs from New Vegas:
   `Skyrim - Textures.bsa` is cut to its small levels (`Skyrim - Textures_s.bsa`) and the rest streams from the pack
   with a 32 MB budget. The build also adds the port's options to System > Settings > Display by patching the Journal
   menu from your `Skyrim - Interface.bsa` into `Data/Interface/quest_journal.swf` (made again on every build and
-  update, so new options arrive with an update). A shader list (`profiles/tes5.glprograms.txt`: the game's shader
-  hashes, found by a tour of every cell) goes in as `glprograms.txt`: with GLES the game compiles those shaders in the
-  background from the main menu on, instead of while you play. The first start spends about 40 s on that in the
-  main menu (an R36S: 1798 programs in 39 s) and keeps them in `shadercache/`; later starts skip it. It is not a hang.
+  update, so new options arrive with an update). Two shader lists (the game's shader hashes and pipeline settings,
+  found by a tour of every cell and of every item; no game data) go in next to the game: `glprograms.txt`
+  (`profiles/tes5.glprograms.txt`, 2838 programs) for GLES and `vkpipelines.txt` (`profiles/tes5.vkpipelines.txt`,
+  6026 pipelines) for Vulkan. The game prepares those shaders in the background from the main menu on, instead of
+  while you play. With GLES the first start spends about a minute on that in the main menu (an R36S did 1798 programs
+  in 39 s) and keeps them in `shadercache/`; Vulkan keeps its pipelines in `vkshaders/`. Later starts skip it. It is
+  not a hang.
 - **Intro:** a new game skips the cart ride to Helgen (the carts used to overturn on the town's streets). The build
   makes `Data/Skip_Intro_Ride.esp` and its script from your `Skyrim.esm` and enables it, also on an existing install
   (once; remove it from `plugins.txt` to get the full ride back, saves already past the intro are not affected). You

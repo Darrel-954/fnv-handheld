@@ -493,9 +493,12 @@ mkdir -p "$F/Data" "$F/docs/$G_DOCS" "$F/docs/$G_LOCAL"
 llvm-objcopy --strip-debug "$BIN" "$F/$G_BIN"
 cp -f "$G_GAMEDIR/$G_EXE" "$GAME/$G_INI" "$F/"
 cp -f "$G_SCRIPTS/play.sh" "$F/play.sh"
-# shader warm-up list (the game's shader hashes found by a tour of every cell; no game data): the GLES renderer
-# compiles these at the main menu instead of mid-play
-rm -f "$F/glprograms.txt"; [ -f "$R/profiles/$GID.glprograms.txt" ] && cp -f "$R/profiles/$GID.glprograms.txt" "$F/glprograms.txt"
+# shader warm-up lists (the game's shader hashes and pipeline states found by a tour of every cell plus every item;
+# no game data): the GLES renderer links glprograms.txt's programs and the Vulkan renderer builds vkpipelines.txt's
+# pipelines ahead of time instead of mid-play
+for L in glprograms vkpipelines; do
+  rm -f "$F/$L.txt"; [ -f "$R/profiles/$GID.$L.txt" ] && cp -f "$R/profiles/$GID.$L.txt" "$F/$L.txt"
+done
 cp -f "$TD/$TARGET.sh" "$F/target.conf"   # read by play.sh and the ports entry on the device
 cp -f "$G_SCRIPTS/$G_LAUNCHER" "$OUT/$G_LAUNCHER"
 chmod +x "$F/$G_BIN" "$F/play.sh" "$OUT/$G_LAUNCHER"
@@ -674,7 +677,7 @@ if [ -n "$DEPLOY" ]; then
   RS="rsync -rt --no-perms --no-o --no-g --partial -e"
   # binary and launcher first (small), then the bulk data; --partial so an interrupted copy resumes
   GLIB=; [ -d "$F/glibc" ] && GLIB="$F/glibc/"
-  GLP=; [ -f "$F/glprograms.txt" ] && GLP="$F/glprograms.txt"
+  GLP=; for L in glprograms vkpipelines; do [ -f "$F/$L.txt" ] && GLP="$GLP $F/$L.txt"; done
   $RS "$SSH" "$F/$G_BIN" "$F/play.sh" "$F/target.conf" $GLIB $GLP "$DEPLOY:$DEPLOY_PATH/$G_DIR/"
   $RS "$SSH" "$OUT/$G_LAUNCHER" "$DEPLOY:$DEPLOY_PATH/"
   $RS "$SSH" --ignore-existing "$F/docs" "$DEPLOY:$DEPLOY_PATH/$G_DIR/"   # never overwrites saves or settings

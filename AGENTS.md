@@ -59,7 +59,7 @@ with rumble. No video playback (Bink is skipped).
 | `toolchains/`, `sysroot-aarch64*/`, `dl/`, `venv/`, `wineprefix/` | Downloaded tools / sysroots / caches, not tracked. `build.sh` fetches what it needs. |
 | `setup/targets/<device>-<distro>.sh` | One profile per device/distribution pair (`T_*` variables; see `setup/targets/README.md`). The profile is copied to `fnv/target.conf` and read by the launcher on the device. |
 | `scripts/` | `build_deploy.sh`, `remote_bench.sh`, `symprof.py`, `stack_profile.py`, `make_order.py`. `device/`: `play.sh` + `Fallout New Vegas.sh` (ports-menu launcher; Fallout 3's in `device/fo3/`, Skyrim's in `device/tes5/`) and test scripts (`devgfx.sh`, `gfxrun.sh`, `devbench.sh`, `devprof.sh`, `route.sh`, `sky.sh`, `census.sh`, ...). `tes5/patch_journal.py`: Skyrim's Display options. |
-| `profiles/` | PGO profiles as text (`a64gfx.proftext` New Vegas, `tes5.proftext` Skyrim; paths written as `@ROOT@`), `tes5.glprograms.txt` (Skyrim's GLES program warm-up list: shader hashes only), link order files. |
+| `profiles/` | PGO profiles as text (`a64gfx.proftext` New Vegas, `tes5.proftext` Skyrim; paths written as `@ROOT@`), `tes5.glprograms.txt` / `tes5.vkpipelines.txt` (Skyrim's GLES program / Vulkan pipeline warm-up lists: shader hashes and pipeline state only), link order files. |
 
 The device folder (`fnv/`) holds `fnv_a64gfx` (the play build, stripped), `FalloutNV.exe`, the INIs, `play.sh`,
 `textures.etc2pack`, `shadercache/`, `docs/` (the game's My Games folder: saves, `Fallout.ini`, `port.ini` with the
@@ -90,8 +90,10 @@ Skyrim 2011 (`TESV.exe` 1.9.32.0.8, Steam; SE/AE are a different game) builds wi
 builds -O2 with PGO from `profiles/tes5.proftext` (an RG35XX Pro GLES session and an R36S Vulkan session, merged), cuts `Skyrim - Textures.bsa` to its
 small levels (`Skyrim - Textures_s.bsa`, the rest streams from the ETC2 pack), patches the Journal menu
 (`scripts/tes5/patch_journal.py` -> `Data/Interface/quest_journal.swf`: the Display options) and copies
-`profiles/tes5.glprograms.txt` as `glprograms.txt` (GLES program warm-up list: the game's shader hashes from a cell
-tour and play, no game data). Per-target renderer for Skyrim: `T_GFX_API_TES5` (else `T_GFX_API`). Skyrim lifts fold
+`profiles/tes5.glprograms.txt` as `glprograms.txt` (GLES program warm-up list, 2838) and `profiles/tes5.vkpipelines.txt`
+as `vkpipelines.txt` (Vulkan pipeline warm-up list, 6026: shader hashes + pipeline state; the runtime skips records
+whose shaders it cannot resolve) — the game's shader hashes from a cell tour, an every-item tour and play, no game
+data. Per-target renderer for Skyrim: `T_GFX_API_TES5` (else `T_GFX_API`). Skyrim lifts fold
 small displacements into guest loads/stores (`recomp/tools/recomp.py` ea_fold, `FNV_EA` in fnv_recomp.h; New Vegas's
 output is unchanged; `FNV_EA_FOLD=0` off) and use inline atomics on aarch64; the HUD compass update runs every 2nd
 frame (`FNV_COMPASS_EVERY`); the UI job can run on a helper thread (Display > Extra Worker Thread, port.ini `worker=`,
