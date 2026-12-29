@@ -34,7 +34,8 @@ export FNV_TEXPACK=${FNV_TEXPACK-textures.etc2pack} FNV_TEX_BUDGET_MB=${FNV_TEX_
   FNV_PAGEOUT=${FNV_PAGEOUT:-0} FNV_PAGEOUT_AGE=${FNV_PAGEOUT_AGE:-20} FNV_MLOCK=${FNV_MLOCK:-0}
 # fUpdateBudgetMS:Papyrus 4.0 (default 1.2 ms of script time per frame): handheld CPUs left scripts far behind (a new game's
 # start-up quests ran 70-90 s late); no fps change on the RG35XX Pro (2026-12-29: 20.0 -> 20.6 fps, inn 16.0 -> 16.1)
-[ -f "Data/Skyrim - Textures_s.bsa" ] && export FNV_INI_EXTRA="${FNV_INI_EXTRA-sResourceArchiveList:Archive=Skyrim - Misc.bsa, Skyrim - Shaders.bsa, Skyrim - Textures_s.bsa, Skyrim - Interface.bsa, Skyrim - Animations.bsa, Skyrim - Meshes.bsa, Skyrim - Sounds.bsa;fUpdateBudgetMS:Papyrus=4.0}"
+# iShaderPackageMemoryCap:Display 81920 (the PS3's value): 10-20 MB less memory on a teleport route, same fps (RG35XX Pro)
+[ -f "Data/Skyrim - Textures_s.bsa" ] && export FNV_INI_EXTRA="${FNV_INI_EXTRA-sResourceArchiveList:Archive=Skyrim - Misc.bsa, Skyrim - Shaders.bsa, Skyrim - Textures_s.bsa, Skyrim - Interface.bsa, Skyrim - Animations.bsa, Skyrim - Meshes.bsa, Skyrim - Sounds.bsa;fUpdateBudgetMS:Papyrus=4.0;iShaderPackageMemoryCap:Display=81920}"
 for db in $T_PAD_DBS; do [ -f "$db" ] && export SDL_GAMECONTROLLERCONFIG_FILE="$db" && break; done
 chmod +x ./tes5_a64gfx 2>/dev/null   # in case the copy (network share, exFAT) dropped the execute bit
 # an older system glibc: the whole glibc family (libc, libm, libpthread, ...) from the newer runtime the binary is
@@ -55,15 +56,15 @@ fi
 export FNV_RING_MB=${FNV_RING_MB:-16}
 # malloc_trim under memory pressure
 export FNV_MALLOC_TRIM=${FNV_MALLOC_TRIM:-1}
-# vm.swappiness is a system setting: left alone unless FNV_SWAPPINESS=<n> is set, and then restored when the game
-# exits. Failsafe: direct write, then passwordless sudo, then warn and launch anyway.
-SWAP_OLD=
-if [ -n "$FNV_SWAPPINESS" ]; then
-  SWAP_OLD=$(cat /proc/sys/vm/swappiness 2>/dev/null)
-  if ! echo "$FNV_SWAPPINESS" > /proc/sys/vm/swappiness 2>/dev/null; then
-    echo "$FNV_SWAPPINESS" | sudo -n tee /proc/sys/vm/swappiness >/dev/null 2>&1 || \
-      { echo "[play] WARNING: could not set vm.swappiness" >&2; SWAP_OLD=; }
-  fi
+# vm.swappiness while the game runs (zram swap: 0 stops the kernel from swapping and it drops the game's own code
+# instead), put back when this launcher ends (also after a crash or a kill by the menu); FNV_SWAPPINESS=<n> picks the
+# value, FNV_SWAPPINESS=off leaves it alone. 60 measured on the R36S clone: 25/60/100 all fine, 0 crawled at 0.2 fps
+SW=${FNV_SWAPPINESS:-60}
+setsw() { { echo "$1" > /proc/sys/vm/swappiness; } 2>/dev/null || echo "$1" | sudo -n tee /proc/sys/vm/swappiness >/dev/null 2>&1; }
+SWAP_OLD=$(cat /proc/sys/vm/swappiness 2>/dev/null)
+if [ "$SW" != off ] && [ -n "$SWAP_OLD" ] && [ "$SWAP_OLD" != "$SW" ]; then
+  if setsw "$SW"; then trap 'setsw "$SWAP_OLD"' EXIT; trap 'exit 1' INT TERM HUP
+  else echo "[play] warning: could not set vm.swappiness" >&2; fi
 fi
 # the kernel does not expand $ORIGIN in PT_INTERP, so on distros without /opt/glibc-2.42 the binary cannot be
 # exec'd directly: go through the bundled loader (its RUNPATH still resolves libc from glibc/). The bundled and
@@ -75,6 +76,5 @@ else
   # no bundle (the system glibc is new enough): run the binary directly
   LD_LIBRARY_PATH=$LP ./tes5_a64gfx --exe "$D/TESV.exe" --docs "$D/docs" --log "$D/play.log" >"$D/play.out" 2>&1
 fi
-[ -n "$SWAP_OLD" ] && { echo "$SWAP_OLD" > /proc/sys/vm/swappiness 2>/dev/null || echo "$SWAP_OLD" | sudo -n tee /proc/sys/vm/swappiness >/dev/null 2>&1; }
 [ -n "$T_FRONTEND_START" ] && eval "$T_FRONTEND_START" 2>/dev/null
 exit 0

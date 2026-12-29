@@ -453,3 +453,10 @@ renderer-thread-bound (~45 us per draw in the driver).
   `.gitignore` enforces this. Never publish or share game files.
 - Build on a PC with enough RAM (one heavy job at a time; `build.sh` limits jobs by memory). Benchmark on the
   device, never on the build PC: its numbers are unreliable while it is in use.
+
+Launchers and vm.swappiness (2026-12-29): all three play.sh set swappiness 60 while the game runs and put the old value
+back when the launcher ends (EXIT trap; after a TERM once the game has ended); `FNV_SWAPPINESS=<n>` picks the value,
+`off` leaves it alone. Old launchers wrote 0 and never restored it: with zram the kernel then never swaps the game and
+drops its code pages instead (R36S clone: 0.2 fps after three teleports). Clone A/B 25/60/100: all without stalls,
+differences inside the run-order (thermal) effect. Skyrim's play.sh also sets iShaderPackageMemoryCap:Display=81920
+(PS3 value; RG35XX Pro: 10-20 MB less on a teleport route, same fps).
