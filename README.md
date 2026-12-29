@@ -352,6 +352,11 @@ Skyrim folder). What differs from New Vegas:
   start disabled, nothing is deleted. A guard-heavy town gives a few fps (RG35XX Pro: +3 to +9% in Whiterun, Solitude
   and Markarth). Remove it from `plugins.txt` to get all guards back. Arrests and the civil-war quests (which pick
   soldiers from the town) have not been played through with it.
+- **Fewer critter spawners:** the build makes `Data/Fewer_Critters.esp` from your own game files and enables it: about a
+  third of the spawners of butterflies, moths, dragonflies, fireflies, bees and fish stay (spread out, so they can still
+  be found for alchemy), plus every one Hearthfire, a quest or a script uses; the rest start disabled. Each spawner near
+  you runs a script all the time; at spots with many of them the RG35XX Pro gains 10-12% fps. Remove it from
+  `plugins.txt` to get them all back.
 - **Alternate Start - Live Another Life:** not included (its author does not allow redistributing it), but if you
   install it into your own Skyrim's `Data` folder, the build copies it and enables it last (tested: a new game reaches
   its starting cell). The intro skip is made to work with it (its "vanilla start" option should skip the cart ride

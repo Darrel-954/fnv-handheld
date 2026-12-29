@@ -120,6 +120,15 @@ forward_dlc.py gets it as a second input: as a plain .esp it loaded after the ma
 pre-DLC version of 24 cells (Hearthfire, Dawnguard, Dragonborn edits). The DLC fix has no ACHR records, so it stays valid
 when the user removes Fewer_Guards. build.sh enables it after Merged_Performance.esp (`.guards-v1` for existing installs).
 473 guards, 89 named, 206 kept, 267 disabled. Not played through: arrests, civil-war garrison quests.
+Fewer critter spawners: `scripts/tes5/thin_critters.py --master <Data> <out.esp> mods/tes5/Merged_Performance.esp` writes
+Fewer_Critters.esp at build time (activators with the critterSpawn script, 1,818 placed in Skyrim.esm; left alone: an
+enable parent (Hearthfire), own script values, named by a quest/scene/package/form list/script/linked ref, or changed by
+a DLC/plugin; of the rest a third per worldspace/interior and spawner type kept, farthest first; 1,085 initially
+disabled). Each loaded spawner runs a Papyrus wait loop; a disabled one loads no 3D and never starts it. Load order
+Merged -> Fewer_Guards -> Fewer_Critters -> DLC fix (all master-flagged), forward_dlc.py gets all three (128 records).
+RG35XX Pro: +12.3% / +10.4% fps at two spots with many spawners, -10..14 MB. In the game (PC): 100-135 of ~190-230
+loaded spawners disabled near those spots, critters still present. `.critters-v1` for existing installs.
+patch_journal.py runs main() only as a script now (thin_guards/thin_critters import bsa_file from it).
 Live Another Life: never in the repo (license), but build.sh copies the user's own copy from their Data folder and
 enables it last (`.lal-v1`). Its old crash was a test setup listing only LAL (its DLC masters then load without their
 BSAs and their strings: the game's unchecked strings open at 0x46887d); with the normal list it reaches its start.

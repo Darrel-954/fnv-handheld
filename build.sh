@@ -548,7 +548,15 @@ if [ $GID = tes5 ]; then
   rm -f "$F/Data/Fewer_Guards.esp"
   python3 -I scripts/tes5/thin_guards.py --master "$GAME/Data" "$F/Data/Fewer_Guards.esp" mods/tes5/Merged_Performance.esp \
     > /dev/null || { echo "warning: Fewer_Guards.esp not made; all guards stay" >&2; rm -f "$F/Data/Fewer_Guards.esp"; }
+  # fewer critter spawners: Fewer_Critters.esp (scripts/tes5/thin_critters.py, from your masters on every build) keeps a
+  # third of the butterfly / moth / dragonfly / firefly / bee / fish spawners in each area, spread out, and every one
+  # Hearthfire, a quest or a script uses; the rest start disabled (each loaded spawner runs a script loop; RG35XX Pro
+  # +10-12% fps at spots with many). Loaded like Fewer_Guards.esp, after it. A failure only skips it.
+  rm -f "$F/Data/Fewer_Critters.esp"
+  python3 -I scripts/tes5/thin_critters.py --master "$GAME/Data" "$F/Data/Fewer_Critters.esp" mods/tes5/Merged_Performance.esp \
+    > /dev/null || { echo "warning: Fewer_Critters.esp not made; all critters stay" >&2; rm -f "$F/Data/Fewer_Critters.esp"; }
   FWD=(mods/tes5/Merged_Performance.esp); [ -f "$F/Data/Fewer_Guards.esp" ] && FWD+=("$F/Data/Fewer_Guards.esp")
+  [ -f "$F/Data/Fewer_Critters.esp" ] && FWD+=("$F/Data/Fewer_Critters.esp")
   python3 -I scripts/tes5/forward_dlc.py "$GAME/Data" "$F/Data/Performance_DLC_Fix.esp" "${FWD[@]}" ||
     { echo "warning: Performance_DLC_Fix.esp not made" >&2; rm -f "$F/Data/Performance_DLC_Fix.esp"; }
   python3 -I scripts/tes5/skip_ride.py "$GAME/Data" "$F/Data" ||
@@ -586,6 +594,9 @@ if [ ! -f "$P" ]; then
     done
     if [ -f "$F/Data/Fewer_Guards.esp" ] && [ -f "$F/Data/Merged_Performance.esp" ]; then
       printf 'Fewer_Guards.esp\r\n' >> "$P"; : > "$F/docs/$G_LOCAL/.guards-v1"
+    fi
+    if [ -f "$F/Data/Fewer_Critters.esp" ] && [ -f "$F/Data/Merged_Performance.esp" ]; then
+      printf 'Fewer_Critters.esp\r\n' >> "$P"; : > "$F/docs/$G_LOCAL/.critters-v1"
     fi
     if [ -f "$F/Data/Performance_DLC_Fix.esp" ] && [ -f "$F/Data/Merged_Performance.esp" ]; then
       printf 'Performance_DLC_Fix.esp\r\n' >> "$P"; : > "$F/docs/$G_LOCAL/.dlc-fix-v1"
@@ -631,6 +642,16 @@ if [ $GID = tes5 ] && [ -f "$P" ] && [ -f "$F/Data/Fewer_Guards.esp" ] && [ ! -f
     awk '{ print } /^Merged_Performance\.esp\r?$/ { printf "Fewer_Guards.esp\r\n" }' "$P" > "$P.new" && mv -f "$P.new" "$P"
   fi
   : > "$F/docs/$G_LOCAL/.guards-v1"
+fi
+if [ $GID = tes5 ] && [ -f "$P" ] && [ -f "$F/Data/Fewer_Critters.esp" ] && [ ! -f "$F/docs/$G_LOCAL/.critters-v1" ] &&
+   grep -qi '^Merged_Performance\.esp$' <(tr -d '\r' < "$P"); then
+  # existing install with the merged plugin enabled: add the critter plugin once, after Fewer_Guards.esp if listed, else
+  # after the merge (before the DLC fix either way); the marker keeps a later build from re-adding it if removed
+  if ! grep -qi '^Fewer_Critters\.esp$' <(tr -d '\r' < "$P"); then
+    if grep -qi '^Fewer_Guards\.esp$' <(tr -d '\r' < "$P"); then pat='^Fewer_Guards[.]esp\r?$'; else pat='^Merged_Performance[.]esp\r?$'; fi
+    awk -v pat="$pat" '{ print } $0 ~ pat { printf "Fewer_Critters.esp\r\n" }' "$P" > "$P.new" && mv -f "$P.new" "$P"
+  fi
+  : > "$F/docs/$G_LOCAL/.critters-v1"
 fi
 if [ $GID = tes5 ] && [ -f "$P" ] && [ -f "$F/Data/$LAL.esp" ] && [ ! -f "$F/docs/$G_LOCAL/.lal-v1" ]; then
   # LAL added to an existing install: enable it once, last; the marker keeps a later build from re-adding it if removed

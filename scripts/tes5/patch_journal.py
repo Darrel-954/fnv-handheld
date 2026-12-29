@@ -144,4 +144,5 @@ def main():
     print('patched quest_journal: %d entries added to the Display list (%d bytes, %d branch/size fixes) -> %s'
           % (len(ENTRIES), n, len(fixes), sys.argv[2]))
 
-main()
+if __name__ == '__main__':   # (thin_guards.py imports bsa_file from here)
+    main()
