@@ -337,6 +337,11 @@ Skyrim folder). What differs from New Vegas:
   update, so new options arrive with an update). A shader list (`profiles/tes5.glprograms.txt`: the game's shader
   hashes, found by a tour of every cell) goes in as `glprograms.txt`: with GLES the game compiles those shaders in the
   background from the main menu on, instead of while you play.
+- **Intro:** a new game skips the cart ride to Helgen (the carts used to overturn on the town's streets). The build
+  makes `Data/Skip_Intro_Ride.esp` and its script from your `Skyrim.esm` and enables it, also on an existing install
+  (once; remove it from `plugins.txt` to get the full ride back, saves already past the intro are not affected). You
+  wake in the cart already parked in Helgen; on the handhelds Ralof's first lines play there for about a minute before
+  the intro moves on to the roll call (the game starts the plugin's script late).
 - **Renderer:** Vulkan on the R36S, GLES on the RG35XX Pro (Vulkan is GPU-bound there: ~19 vs ~24 fps in Riverwood).
 - **Status:** a newer, experimental port, playable with the lowest settings: about 17-30 fps on the RG35XX Pro
   (Mali blob) and 18-21 fps on an R36S clone (dArkOS, Vulkan), 640x480 interface with the world at 320x240. The first

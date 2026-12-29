@@ -529,6 +529,13 @@ if [ $GID = tes5 ]; then
   # strings, no embedded game assets): declutter/performance overrides measured on the R36S clone (~13.6 -> ~19 fps
   # in Dragonsreach). Installed into Data/ and enabled in plugins.txt below, in the tested load order.
   for e in mods/tes5/*.esp; do [ -f "$e" ] && cp -f --reflink=auto "$e" "$F/Data/"; done
+  # skips the cart ride to Helgen on a new game (issue #4: the carts no longer drive through the town, where they
+  # overturned): Data/Skip_Intro_Ride.esp + Data/Scripts/FNVSkipRideScript.pex, made from your Skyrim.esm on every
+  # build (scripts/tes5/skip_ride.py: the repo holds only code and form IDs). Enabled in plugins.txt below, before
+  # the performance ESPs. A failure only skips the plugin (the full ride stays).
+  python3 -I scripts/tes5/skip_ride.py "$GAME/Data" "$F/Data" ||
+    { echo "warning: Skip_Intro_Ride.esp not made; a new game keeps the full cart ride" >&2
+      rm -f "$F/Data/Skip_Intro_Ride.esp" "$F/Data/Scripts/FNVSkipRideScript.pex"; }
 fi
 # the target's starting settings (the game's saved settings and the port's options, as on the tested device): a new
 # install starts with them; an installed game keeps its own (--deploy never overwrites docs/, a manual update
@@ -549,6 +556,9 @@ if [ ! -f "$P" ]; then
     [ -f "$F/Data/$e.esm" ] && printf '%s.esm\r\n' "$e" >> "$P"
   done
   if [ $GID = tes5 ]; then
+    if [ -f "$F/Data/Skip_Intro_Ride.esp" ]; then
+      printf 'Skip_Intro_Ride.esp\r\n' >> "$P"; : > "$F/docs/$G_LOCAL/.skip-ride-v1"
+    fi
     for e in "${TES5_ESPS[@]}"; do
       [ -f "$F/Data/$e.esp" ] && printf '%s.esp\r\n' "$e" >> "$P"
     done
@@ -563,6 +573,16 @@ elif [ $GID = tes5 ] && [ ! -f "$F/docs/$G_LOCAL/.perf-esps-v1" ]; then
     grep -qi "^$e\.esp$" <(tr -d '\r' < "$P") || printf '%s.esp\r\n' "$e" >> "$P"
   done
   : > "$F/docs/$G_LOCAL/.perf-esps-v1"
+fi
+if [ $GID = tes5 ] && [ -f "$P" ] && [ -f "$F/Data/Skip_Intro_Ride.esp" ] && [ ! -f "$F/docs/$G_LOCAL/.skip-ride-v1" ]; then
+  # existing install from before the skip plugin: enable it once, right after the last .esm (before the performance
+  # ESPs, whose world and cell records must win); the marker keeps a later build from re-adding it if removed by hand.
+  if ! grep -qi '^Skip_Intro_Ride\.esp$' <(tr -d '\r' < "$P"); then
+    last=$(tr -d '\r' < "$P" | grep -ni '\.esm$' | tail -1 | cut -d: -f1 || true)
+    awk -v n="${last:-0}" 'NR == 1 && n == 0 { printf "Skip_Intro_Ride.esp\r\n" } { print } NR == n { printf "Skip_Intro_Ride.esp\r\n" }' \
+      "$P" > "$P.new" && mv -f "$P.new" "$P"
+  fi
+  : > "$F/docs/$G_LOCAL/.skip-ride-v1"
 fi
 step "done"
 du -sh --apparent-size "$F" | sed 's/\t.*//; s/^/size: /'

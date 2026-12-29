@@ -100,6 +100,18 @@ default. The Journal patch adds Resolution, Interface Size, FPS Limit, FPS Count
 Worker Thread (IDs 1000-1006 in tes5_hooks.cpp `dispopt`; movies patched by older builds lack the newer entries, which
 are then skipped; every build regenerates the movie). PGO profile writes
 replace the file (they used to stack snapshots); the presets keep the stock 5x5 loaded cells. The native
+Intro ride skip (issue #4): `scripts/tes5/skip_ride.py <Skyrim Data> <out Data>` (with `pexlib.py`, a full .pex
+reader/writer, and `esplib.py`) writes `Skip_Intro_Ride.esp` + `Scripts/FNVSkipRideScript.pex` from the user's
+Skyrim.esm on every build. The plugin files both carts in Helgen's exterior cell (0x982B persistent group: an override
+in Tamriel's persistent cell 0xD74 leaves a ref with no cell and no 3D), places carts/horses/start markers around the
+parked horse positions with the editor spacing, and points the horse packages at their parking markers; world/cell
+records come from the last official master. Its start-game quest's script waits for MQ101 stage 15 and sets 20, 22,
+25, 26, 30, 35, 37, 40 (never 99: its stage-60 package wins), and stops at once if stage 70 is done (old saves).
+Loaded right after the last .esm (before Merged_Performance/the separate ESPs); build.sh enables it once on existing
+installs (`.skip-ride-v1` marker). Papyrus starts the script 70-90 s late on the handhelds, so the ride's dialogue
+plays in the parked cart first. Tested new games to character creation: PC, RG35XX Pro, R36S clone. MoveTo of hitched
+carts and alias overrides to new carts (stops at the main menu) were dead ends.
+
 Android app (Skyrim only) lives in the private tree and is not part of this repository yet.
 
 By hand: as below with `FNV_GAME=fo3` exported and `--exe $P/game/fo3/Fallout3.exe`; outputs under `out/recomp_fo3/`.
