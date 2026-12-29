@@ -347,6 +347,11 @@ Skyrim folder). What differs from New Vegas:
   house plots, with Live Another Life, built Windstad Manor at Lakeview; some Dawnguard and Dragonborn places lost their
   locations). The build makes `Data/Performance_DLC_Fix.esp` from your own game files, which puts those changes back
   while keeping the plugins' edits, and enables it after `Merged_Performance.esp`.
+- **Fewer town guards:** the build makes `Data/Fewer_Guards.esp` from your own game files and enables it: each town
+  keeps about a third of its guards, plus every guard a quest, scene, script, jail or gate needs (473 -> 206); the rest
+  start disabled, nothing is deleted. A guard-heavy town gives a few fps (RG35XX Pro: +3 to +9% in Whiterun, Solitude
+  and Markarth). Remove it from `plugins.txt` to get all guards back. Arrests and the civil-war quests (which pick
+  soldiers from the town) have not been played through with it.
 - **Alternate Start - Live Another Life:** not included (its author does not allow redistributing it), but if you
   install it into your own Skyrim's `Data` folder, the build copies it and enables it last (tested: a new game reaches
   its starting cell). The intro skip is made to work with it (its "vanilla start" option should skip the cart ride

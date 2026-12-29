@@ -110,6 +110,16 @@ master also changes, that master's version with the plugin's own edits (fields c
 on top; FULL/RNAM/DESC never forwarded (masters localized, plugins not); DLC-own form IDs remapped to the patch's
 master indexes. Master-flagged when an input is (the merge is), so it loads right after it. 116 records for the merge,
 149 for the 24 separate ESPs. build.sh enables it after Merged_Performance.esp (`.dlc-fix-v1` for existing installs).
+Fewer guards: `scripts/tes5/thin_guards.py --master <Data> <out.esp> mods/tes5/Merged_Performance.esp` writes
+Fewer_Guards.esp at build time from the user's masters (town guards = placed actors in IsGuardFaction through templates /
+leveled lists; kept: every guard a quest alias, dialogue condition, scene, package, form list or script names, the
+DLC's included, jail/gate/commander/museum guards, then others up to 1/3 per enable-parent group, spread over the town
+and day/night; the rest initially disabled with enable parent = player, opposite). It copies the cells and worlds its
+actors sit in (from the merge), so it is master-flagged (with ONAM) and loads Merged -> Fewer_Guards -> DLC fix, and
+forward_dlc.py gets it as a second input: as a plain .esp it loaded after the master-flagged DLC fix and put back the
+pre-DLC version of 24 cells (Hearthfire, Dawnguard, Dragonborn edits). The DLC fix has no ACHR records, so it stays valid
+when the user removes Fewer_Guards. build.sh enables it after Merged_Performance.esp (`.guards-v1` for existing installs).
+473 guards, 89 named, 206 kept, 267 disabled. Not played through: arrests, civil-war garrison quests.
 Live Another Life: never in the repo (license), but build.sh copies the user's own copy from their Data folder and
 enables it last (`.lal-v1`). Its old crash was a test setup listing only LAL (its DLC masters then load without their
 BSAs and their strings: the game's unchecked strings open at 0x46887d); with the normal list it reaches its start.

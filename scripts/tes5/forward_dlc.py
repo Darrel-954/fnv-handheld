@@ -9,7 +9,7 @@ locations, so the house quests mixed up the plots (Windstad built at Lakeview), 
 theirs. For each such record the patch holds the last official master's version with the plugin's own edits (fields
 it changed against its master's version) applied on top. Strings (FULL, RNAM, DESC) are never taken from the
 masters: the plugins are not localized. Made from the user's files at build time (it copies master records): nothing
-of it goes into the repo. Load it right after the plugins; it is a master-flagged file when any of them is.
+of it goes into the repo. Load it right after the plugins; it is a master-flagged file (with ONAM) when any of them is.
 """
 import os, struct, sys, zlib
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -159,8 +159,11 @@ def main(data, dst, plugins):
     # masters: the official ones up to the last referenced, and a plugin only if one of its own forms is referenced
     def refs_of(gid): return gid >> 24
     for gf in patched: used.add(gf >> 24)
+    placed = []
     def collect(node):
-        for f in node.recs: used.add(f >> 24)
+        for f, r in node.recs.items():
+            used.add(f >> 24)
+            if r.sig in (b"REFR", b"ACHR", b"PGRE", b"PHZD"): placed.append(f)
         for _, c in node.groups.values(): collect(c)
     collect(root)
     need = max([i for i in used if i < len(off)] + [len(off) - 1])
@@ -170,6 +173,9 @@ def main(data, dst, plugins):
     esm = any(loaded[n][0].flags & 1 for n in plug_names)
     hd = sub(b"HEDR", struct.pack("<fII", 1.7, count, 0x800)) + sub(b"CNAM", b"forward_dlc.py\0")
     for m in masters: hd += sub(b"MAST", m.encode("cp1252") + b"\0") + sub(b"DATA", bytes(8))
+    if esm:                                         # ONAM: the masters' placed objects this file overrides
+        onam = sorted(f for f in placed if f >> 24 < len(off))
+        if onam: hd += sub(b"ONAM", struct.pack(f"<{len(onam)}I", *onam))
     hd += sub(b"INTV", struct.pack("<I", 1))
     with open(dst, "wb") as f: f.write(b"TES4" + struct.pack("<III", len(hd), int(esm), 0) + bytes(8) + hd + b)
     print(f"{dst}: {len(patched)} records with DLC changes put back ({os.path.getsize(dst) // 1024} KB, masters "

@@ -541,7 +541,15 @@ if [ $GID = tes5 ]; then
   # Live Another Life, Windstad Manor got built at Lakeview). Performance_DLC_Fix.esp, made from your masters on every
   # build (scripts/tes5/forward_dlc.py), holds those records with the DLC's changes back and the plugins' edits kept;
   # enabled right after Merged_Performance.esp below. A failure only skips it.
-  python3 -I scripts/tes5/forward_dlc.py "$GAME/Data" "$F/Data/Performance_DLC_Fix.esp" mods/tes5/Merged_Performance.esp ||
+  # fewer town guards: Fewer_Guards.esp, made from your masters on every build (scripts/tes5/thin_guards.py), keeps a
+  # third of the guards in each town and every guard a quest, scene, script or jail needs; the rest start disabled
+  # (nothing deleted). Master-flagged, enabled between Merged_Performance.esp and Performance_DLC_Fix.esp, which is
+  # made with it so the DLC's changes to the town cells it copies come back. A failure only skips it.
+  rm -f "$F/Data/Fewer_Guards.esp"
+  python3 -I scripts/tes5/thin_guards.py --master "$GAME/Data" "$F/Data/Fewer_Guards.esp" mods/tes5/Merged_Performance.esp \
+    > /dev/null || { echo "warning: Fewer_Guards.esp not made; all guards stay" >&2; rm -f "$F/Data/Fewer_Guards.esp"; }
+  FWD=(mods/tes5/Merged_Performance.esp); [ -f "$F/Data/Fewer_Guards.esp" ] && FWD+=("$F/Data/Fewer_Guards.esp")
+  python3 -I scripts/tes5/forward_dlc.py "$GAME/Data" "$F/Data/Performance_DLC_Fix.esp" "${FWD[@]}" ||
     { echo "warning: Performance_DLC_Fix.esp not made" >&2; rm -f "$F/Data/Performance_DLC_Fix.esp"; }
   python3 -I scripts/tes5/skip_ride.py "$GAME/Data" "$F/Data" ||
     { echo "warning: Skip_Intro_Ride.esp not made; a new game keeps the full cart ride" >&2
@@ -576,6 +584,9 @@ if [ ! -f "$P" ]; then
     for e in "${TES5_ESPS[@]}"; do
       [ -f "$F/Data/$e.esp" ] && printf '%s.esp\r\n' "$e" >> "$P"
     done
+    if [ -f "$F/Data/Fewer_Guards.esp" ] && [ -f "$F/Data/Merged_Performance.esp" ]; then
+      printf 'Fewer_Guards.esp\r\n' >> "$P"; : > "$F/docs/$G_LOCAL/.guards-v1"
+    fi
     if [ -f "$F/Data/Performance_DLC_Fix.esp" ] && [ -f "$F/Data/Merged_Performance.esp" ]; then
       printf 'Performance_DLC_Fix.esp\r\n' >> "$P"; : > "$F/docs/$G_LOCAL/.dlc-fix-v1"
     fi
@@ -611,6 +622,15 @@ if [ $GID = tes5 ] && [ -f "$P" ] && [ -f "$F/Data/Performance_DLC_Fix.esp" ] &&
     awk '{ print } /^Merged_Performance\.esp\r?$/ { printf "Performance_DLC_Fix.esp\r\n" }' "$P" > "$P.new" && mv -f "$P.new" "$P"
   fi
   : > "$F/docs/$G_LOCAL/.dlc-fix-v1"
+fi
+if [ $GID = tes5 ] && [ -f "$P" ] && [ -f "$F/Data/Fewer_Guards.esp" ] && [ ! -f "$F/docs/$G_LOCAL/.guards-v1" ] &&
+   grep -qi '^Merged_Performance\.esp$' <(tr -d '\r' < "$P"); then
+  # existing install with the merged plugin enabled: add the guard plugin once, right after it (before the DLC fix:
+  # all three are master-flagged and load in this order); the marker keeps a later build from re-adding it if removed
+  if ! grep -qi '^Fewer_Guards\.esp$' <(tr -d '\r' < "$P"); then
+    awk '{ print } /^Merged_Performance\.esp\r?$/ { printf "Fewer_Guards.esp\r\n" }' "$P" > "$P.new" && mv -f "$P.new" "$P"
+  fi
+  : > "$F/docs/$G_LOCAL/.guards-v1"
 fi
 if [ $GID = tes5 ] && [ -f "$P" ] && [ -f "$F/Data/$LAL.esp" ] && [ ! -f "$F/docs/$G_LOCAL/.lal-v1" ]; then
   # LAL added to an existing install: enable it once, last; the marker keeps a later build from re-adding it if removed
