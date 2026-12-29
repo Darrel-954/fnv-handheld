@@ -212,7 +212,7 @@ driver. If you stay on Panfrost, lower **Draw Distance** (Near) and **Resolution
 
   **Texture Size** (the Fallout games' own option) sets the streamed-texture pool: Small 32 MB (default), Medium 64 MB
   or Large 96 MB. It applies at once. On a 1 GB device keep Small: Large made the RG35XX Pro swap. Skyrim uses a
-  fixed 32 MB pool.
+  fixed 32 MB pool (set by its `play.sh`; `FNV_TEX_BUDGET_MB=<MB>` before starting overrides it).
 - **Starting settings**: a new install starts with the settings used on the tested device of its profile
   (`setup/targets/<profile>.settings/` for New Vegas, `<profile>.fo3.settings/` for Fallout 3):
   - RG35XX Pro: Draw Distance Near, FPS Cap 30, FPS counter on, Interior Lighting Fast, Resolution 480x360 (New Vegas
@@ -336,12 +336,21 @@ Skyrim folder). What differs from New Vegas:
   menu from your `Skyrim - Interface.bsa` into `Data/Interface/quest_journal.swf` (made again on every build and
   update, so new options arrive with an update). A shader list (`profiles/tes5.glprograms.txt`: the game's shader
   hashes, found by a tour of every cell) goes in as `glprograms.txt`: with GLES the game compiles those shaders in the
-  background from the main menu on, instead of while you play.
+  background from the main menu on, instead of while you play. The first start spends about 40 s on that in the
+  main menu (an R36S: 1798 programs in 39 s) and keeps them in `shadercache/`; later starts skip it. It is not a hang.
 - **Intro:** a new game skips the cart ride to Helgen (the carts used to overturn on the town's streets). The build
   makes `Data/Skip_Intro_Ride.esp` and its script from your `Skyrim.esm` and enables it, also on an existing install
   (once; remove it from `plugins.txt` to get the full ride back, saves already past the intro are not affected). You
   wake in the cart already parked in Helgen; on the handhelds Ralof's first lines play there for about a minute before
   the intro moves on to the roll call (the game starts the plugin's script late).
+- **DLC fix:** the shipped performance plugins were made before the DLC and undid some of their changes (Hearthfire's
+  house plots, with Live Another Life, built Windstad Manor at Lakeview; some Dawnguard and Dragonborn places lost their
+  locations). The build makes `Data/Performance_DLC_Fix.esp` from your own game files, which puts those changes back
+  while keeping the plugins' edits, and enables it after `Merged_Performance.esp`.
+- **Alternate Start - Live Another Life:** not included (its author does not allow redistributing it), but if you
+  install it into your own Skyrim's `Data` folder, the build copies it and enables it last (tested: a new game reaches
+  its starting cell). The intro skip is made to work with it (its "vanilla start" option should skip the cart ride
+  too); that combination is not tested in the game yet.
 - **Renderer:** Vulkan on the R36S, GLES on the RG35XX Pro (Vulkan is GPU-bound there: ~19 vs ~24 fps in Riverwood).
 - **Status:** a newer, experimental port, playable with the lowest settings: about 17-30 fps on the RG35XX Pro
   (Mali blob) and 18-21 fps on an R36S clone (dArkOS, Vulkan), 640x480 interface with the world at 320x240. The first

@@ -419,6 +419,9 @@ if [ ! -f "$LAST" ] || [ "$LAST" -ot "$EXE" ] ||
 fi
 "$R/venv/bin/python" -B tools/gen_import_table.py --exe "$EXE"
 cp -f port/pregen/com_tables.inc port/pregen/d3d9_caps.inc "$G_RECOMP/"
+# pal_com.cpp / pal_d3d9.cpp include them from out/recomp/ (New Vegas's folder), so a clean Fallout 3 or Skyrim build
+# needs them there too (issue #5, item 7); they are the same for every game
+mkdir -p out/recomp && cp -f port/pregen/com_tables.inc port/pregen/d3d9_caps.inc out/recomp/
 
 step "building the aarch64 binary ($JOBS jobs)"
 # PGO: profiles/a64gfx.proftext holds execution counts from device play (Strip, casino, porch, a teleport route,
@@ -444,7 +447,8 @@ if [ -n "$PNAME" ] && [ "${FNV_NO_PGO:-0}" != 1 ] && [ -f "$R/profiles/$PNAME.pr
   rm -f "$PROF.txt"
 fi
 # New Vegas -O3: +3.7% in a busy interior, same elsewhere (device A/B, 2026-12-10)
-env FNV_JOBS=$JOBS FNV_OPT=$OPT FNV_TARGET=aarch64 FNV_GFX=1 FNV_VARIANT=$VARIANT ${LDF:+FNV_LDFLAGS="$LDF"} $PGO_ENV python3 -B tools/recomp_build_linux.py
+# (PGO_ENV quoted: the repo path may contain spaces, issue #5)
+env FNV_JOBS=$JOBS FNV_OPT=$OPT FNV_TARGET=aarch64 FNV_GFX=1 FNV_VARIANT=$VARIANT ${LDF:+FNV_LDFLAGS="$LDF"} ${PGO_ENV:+"$PGO_ENV"} python3 -B tools/recomp_build_linux.py
 cd "$R"
 BIN="recomp/$G_RECOMP/linux_aarch64_$VARIANT/fnv_linux"
 
@@ -460,26 +464,26 @@ W=$G_WORK   # this game's generated data (work/ for New Vegas, work/fo3/ for Fal
 # archives keep only the small levels of the textures the renderer can find a chain for (stream list); the renderer
 # streams the rest from the pack into a pool the size of Settings > Display > Texture Size (Small 32 MB by default).
 # (work/textures.etc2pack, from builds before 2026-12-17, is the old version-1 pack and is no longer used.)
-if [ ! -f $W/textures2.etc2pack ] || [ ! -f $W/stream-list.txt ]; then
+if [ ! -f "$W/textures2.etc2pack" ] || [ ! -f "$W/stream-list.txt" ]; then
   step "ETC2 texture pack with mip chains (1-10 min, mostly disk reads and writes)"
   OUT="$R/work/texpack-tool" sh recomp/tools/texpack/build.sh
-  work/texpack-tool/texpack --out $W/textures2.etc2pack.part --skip 0 --max 1024 --keymax 64 \
-    --stream-list $W/stream-list.txt.part --jobs "$JOBS" "${BSAS[@]}"
-  mv $W/stream-list.txt.part $W/stream-list.txt
-  mv $W/textures2.etc2pack.part $W/textures2.etc2pack
-  rm -rf $W/mobile_s
+  work/texpack-tool/texpack --out "$W/textures2.etc2pack.part" --skip 0 --max 1024 --keymax 64 \
+    --stream-list "$W/stream-list.txt.part" --jobs "$JOBS" "${BSAS[@]}"
+  mv "$W/stream-list.txt.part" "$W/stream-list.txt"
+  mv "$W/textures2.etc2pack.part" "$W/textures2.etc2pack"
+  rm -rf "$W/mobile_s"
 fi
 if [ -n "$G_SOUND" ] && [ ! -f "$W/mobile/$G_SOUND" ]; then
   step "shrunk sound archive"
-  venv/bin/python -B recomp/tools/mobile_archives.py --game "$GAME" --cap 256 --only "$G_SOUND" --out $W/mobile.part
-  rm -rf $W/mobile && mv $W/mobile.part $W/mobile
+  venv/bin/python -B recomp/tools/mobile_archives.py --game "$GAME" --cap 256 --only "$G_SOUND" --out "$W/mobile.part"
+  rm -rf "$W/mobile" && mv "$W/mobile.part" "$W/mobile"
 fi
 if [ ! -f "$W/mobile_s/${G_STREAMED##*,}" ]; then
   step "streamed texture archives"
   venv/bin/python -B recomp/tools/mobile_archives.py --game "$GAME" --cap 256 \
-    --only "$G_STREAMED" --stream-list $W/stream-list.txt --stream-cap 64 \
-    --out $W/mobile_s.part
-  rm -rf $W/mobile_s && mv $W/mobile_s.part $W/mobile_s
+    --only "$G_STREAMED" --stream-list "$W/stream-list.txt" --stream-cap 64 \
+    --out "$W/mobile_s.part"
+  rm -rf "$W/mobile_s" && mv "$W/mobile_s.part" "$W/mobile_s"
 fi
 
 # ---- 5. the ports folder --------------------------------------------------------------------------------------------
@@ -513,12 +517,11 @@ for f in "$GAME"/Data/*; do
   else
     case "$n" in
       Video|*.txt|*.base) ;;                                  # Bink videos unsupported; .base = installer RAR artifacts (GOG)
-      "Alternate Start - Live Another Life."*) ;;             # LAL is never shipped (user decision 2026-12-27)
       *) if [ -d "$f" ]; then cp -rf --reflink=auto "$f" "$F/Data/"; else copy "$f" "$F/Data/$n"; fi ;;
     esac
   fi
 done
-copy $W/textures2.etc2pack "$F/textures.etc2pack"
+copy "$W/textures2.etc2pack" "$F/textures.etc2pack"
 if [ $GID = tes5 ]; then
   # the port's Display options (Resolution, Interface Size, FPS Limit, FPS Counter, Draw Distance, Renderer, Extra Worker
   # Thread) added to the Journal movie from your Interface archive: Data/Interface/quest_journal.swf, loaded ahead of the
@@ -533,6 +536,13 @@ if [ $GID = tes5 ]; then
   # overturned): Data/Skip_Intro_Ride.esp + Data/Scripts/FNVSkipRideScript.pex, made from your Skyrim.esm on every
   # build (scripts/tes5/skip_ride.py: the repo holds only code and form IDs). Enabled in plugins.txt below, before
   # the performance ESPs. A failure only skips the plugin (the full ride stays).
+  # the performance plugins were made against Skyrim.esm only: where a DLC also changes a record (Hearthfire's house plot
+  # locations, Dawnguard/Dragonborn cell locations, water, regions), the merged plugin put back the old version (with
+  # Live Another Life, Windstad Manor got built at Lakeview). Performance_DLC_Fix.esp, made from your masters on every
+  # build (scripts/tes5/forward_dlc.py), holds those records with the DLC's changes back and the plugins' edits kept;
+  # enabled right after Merged_Performance.esp below. A failure only skips it.
+  python3 -I scripts/tes5/forward_dlc.py "$GAME/Data" "$F/Data/Performance_DLC_Fix.esp" mods/tes5/Merged_Performance.esp ||
+    { echo "warning: Performance_DLC_Fix.esp not made" >&2; rm -f "$F/Data/Performance_DLC_Fix.esp"; }
   python3 -I scripts/tes5/skip_ride.py "$GAME/Data" "$F/Data" ||
     { echo "warning: Skip_Intro_Ride.esp not made; a new game keeps the full cart ride" >&2
       rm -f "$F/Data/Skip_Intro_Ride.esp" "$F/Data/Scripts/FNVSkipRideScript.pex"; }
@@ -550,6 +560,10 @@ fi
 P="$F/docs/$G_LOCAL/plugins.txt"
 # the shipped performance ESPs, merged into one (mods/tes5/README.md; the 24 separate ones are copied but not enabled)
 TES5_ESPS=("Merged_Performance")
+# Alternate Start - Live Another Life (Arthmoor; not part of this repository: its license forbids redistributing it): when
+# you have installed it into your own Skyrim's Data folder, it is copied with the rest and enabled last. Its vanilla
+# start then still gets Skip_Intro_Ride's skip. It needs all three DLC listed before it (they are, as above).
+LAL="Alternate Start - Live Another Life"
 if [ ! -f "$P" ]; then
   : > "$P"
   for e in $G_PLUGINS; do
@@ -562,7 +576,11 @@ if [ ! -f "$P" ]; then
     for e in "${TES5_ESPS[@]}"; do
       [ -f "$F/Data/$e.esp" ] && printf '%s.esp\r\n' "$e" >> "$P"
     done
+    if [ -f "$F/Data/Performance_DLC_Fix.esp" ] && [ -f "$F/Data/Merged_Performance.esp" ]; then
+      printf 'Performance_DLC_Fix.esp\r\n' >> "$P"; : > "$F/docs/$G_LOCAL/.dlc-fix-v1"
+    fi
     : > "$F/docs/$G_LOCAL/.perf-esps-v1"   # shipped ESPs enabled (see below); keeps later builds from re-adding removed ones
+    if [ -f "$F/Data/$LAL.esp" ]; then printf '%s.esp\r\n' "$LAL" >> "$P"; : > "$F/docs/$G_LOCAL/.lal-v1"; fi
   fi
 elif [ $GID = tes5 ] && [ ! -f "$F/docs/$G_LOCAL/.perf-esps-v1" ]; then
   # existing install from before the ESPs shipped: enable the merged one once (unless separate ones are enabled);
@@ -575,14 +593,29 @@ elif [ $GID = tes5 ] && [ ! -f "$F/docs/$G_LOCAL/.perf-esps-v1" ]; then
   : > "$F/docs/$G_LOCAL/.perf-esps-v1"
 fi
 if [ $GID = tes5 ] && [ -f "$P" ] && [ -f "$F/Data/Skip_Intro_Ride.esp" ] && [ ! -f "$F/docs/$G_LOCAL/.skip-ride-v1" ]; then
-  # existing install from before the skip plugin: enable it once, right after the last .esm (before the performance
-  # ESPs, whose world and cell records must win); the marker keeps a later build from re-adding it if removed by hand.
+  # existing install from before the skip plugin: enable it once, right after the last .esm (Merged_Performance.esp is
+  # master-flagged and loads before every .esp anyway; the skip plugin's world and cells come from the last official
+  # master); the marker keeps a later build from re-adding it if removed by hand.
   if ! grep -qi '^Skip_Intro_Ride\.esp$' <(tr -d '\r' < "$P"); then
     last=$(tr -d '\r' < "$P" | grep -ni '\.esm$' | tail -1 | cut -d: -f1 || true)
     awk -v n="${last:-0}" 'NR == 1 && n == 0 { printf "Skip_Intro_Ride.esp\r\n" } { print } NR == n { printf "Skip_Intro_Ride.esp\r\n" }' \
       "$P" > "$P.new" && mv -f "$P.new" "$P"
   fi
   : > "$F/docs/$G_LOCAL/.skip-ride-v1"
+fi
+if [ $GID = tes5 ] && [ -f "$P" ] && [ -f "$F/Data/Performance_DLC_Fix.esp" ] && [ ! -f "$F/docs/$G_LOCAL/.dlc-fix-v1" ] &&
+   grep -qi '^Merged_Performance\.esp$' <(tr -d '\r' < "$P"); then
+  # existing install with the merged plugin enabled: add the fix once, right after it (it is master-flagged like the merge,
+  # so it loads right after it whatever comes between); not with the 24 separate plugins (the fix is made for the merge)
+  if ! grep -qi '^Performance_DLC_Fix\.esp$' <(tr -d '\r' < "$P"); then
+    awk '{ print } /^Merged_Performance\.esp\r?$/ { printf "Performance_DLC_Fix.esp\r\n" }' "$P" > "$P.new" && mv -f "$P.new" "$P"
+  fi
+  : > "$F/docs/$G_LOCAL/.dlc-fix-v1"
+fi
+if [ $GID = tes5 ] && [ -f "$P" ] && [ -f "$F/Data/$LAL.esp" ] && [ ! -f "$F/docs/$G_LOCAL/.lal-v1" ]; then
+  # LAL added to an existing install: enable it once, last; the marker keeps a later build from re-adding it if removed
+  grep -qi "^$LAL\.esp$" <(tr -d '\r' < "$P") || printf '%s.esp\r\n' "$LAL" >> "$P"
+  : > "$F/docs/$G_LOCAL/.lal-v1"
 fi
 step "done"
 du -sh --apparent-size "$F" | sed 's/\t.*//; s/^/size: /'

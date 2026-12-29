@@ -74,8 +74,13 @@ def build_pex():
     guard = [call("GetStageDone", "::MQ101_var", "::temp0", INT(70)), (22, [I("::temp0"), INT(3)]), call("Stop", "self", "::nonevar"), (26, [NONE])]
     on_init = fn("None", [], [("::temp0", "Bool"), ("::nonevar", "None")],
                  guard + [call("RegisterForSingleUpdate", "self", "::nonevar", F(float(os.environ.get("SKIP_TEST_DELAY", 0.1)))), (26, [NONE])])
-    code = [call("GetStageDone", "::MQ101_var", "::temp0", INT(START_AFTER)), (21, [I("::temp0"), INT(3)]),
-            call("RegisterForSingleUpdate", "self", "::nonevar", F(0.1)), (26, [NONE])]
+    # Alternate Start - Live Another Life (the user's own copy) works too: its "escaped Helgen" start sets MQ101 70 and
+    # more (stop); its vanilla start sets MQ101 10 later, so the intro runs as usual and is skipped; its other starts
+    # never run MQ101 (checked every 2 s instead of 0.1 s while MQ101 is not running).
+    code = guard + [call("GetStageDone", "::MQ101_var", "::temp0", INT(START_AFTER)), (21, [I("::temp0"), INT(7)]),
+            call("IsRunning", "::MQ101_var", "::temp0"), (22, [I("::temp0"), INT(3)]),
+            call("RegisterForSingleUpdate", "self", "::nonevar", F(0.1)), (26, [NONE]),
+            call("RegisterForSingleUpdate", "self", "::nonevar", F(2.0)), (26, [NONE])]
     for st in STAGES:
         code.append(call("SetStage", "::MQ101_var", "::temp0", INT(st)))
     code += [call("Stop", "self", "::nonevar"), (26, [NONE])]
