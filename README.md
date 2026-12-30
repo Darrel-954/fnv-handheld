@@ -141,6 +141,12 @@ hold only function names and execution counts, no game code or data, and make th
 aarch64 handheld. If your `llvm-profdata` or clang cannot use them, the build says so and continues without;
 `FNV_NO_PGO=1` turns PGO off. Fallout 3 is built without a profile.
 
+Every game also gets two shader lists next to it, `glprograms.txt` (GLES) and `vkpipelines.txt` (Vulkan), from
+`profiles/<game>.glprograms.txt` and `profiles/<game>.vkpipelines.txt`. They hold only the game's shader hashes and
+pipeline settings (no game data), found by a teleport tour of every cell of the base game and all DLC plus handheld
+play: New Vegas 173 programs / 905 pipelines, Fallout 3 212 / 1275. The game prepares those shaders in the background
+instead of while you play (kept in `shadercache/` and `vkshaders/`), so the first session stutters less.
+
 ## 2. Copy to the SD card
 
 Copy the game's two items from `output/` into the **`roms/ports`** folder of the device's games partition, the same
