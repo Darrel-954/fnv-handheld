@@ -19,7 +19,7 @@ What this project uses from it:
 
 No fnv_decomp source is committed here. The tools read it from a local copy (`tools/decomp_path.py`).
 
-fnv_decomp's authors chose to release it with no licence, and they have said that credit is not required. We
+fnv_decomp's contributors dedicated their own work to the public domain (CC0 1.0), and they have said that credit is not required. We
 credit them anyway, because without them this project would not exist. Their contributors chose to be named in
 [fnv_decomp's CREDITS.md](https://github.com/momusdigital/fnv_decomp/blob/main/CREDITS.md). The largest
 contributions came from connorx2000, h-x3n, L1ll3J, andgju, gavinbrow, FFwLo, MK5280, momentom861, MatiasIsGood and
