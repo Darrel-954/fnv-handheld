@@ -139,7 +139,8 @@ New Vegas and Skyrim are built with profile-guided optimisation from `profiles/a
 a casino, Goodsprings, a teleport route and combat; Skyrim: towns, an inn and the open world, plus an R36S session). They
 hold only function names and execution counts, no game code or data, and make the game a few percent faster on any
 aarch64 handheld. If your `llvm-profdata` or clang cannot use them, the build says so and continues without;
-`FNV_NO_PGO=1` turns PGO off. Fallout 3 is built without a profile.
+`FNV_NO_PGO=1` turns PGO off. Fallout 3 uses `profiles/fo3.proftext` (play on an RG35XX Pro and an R36S, base game and
+DLC): 6.5% faster on the RG35XX Pro and 12% on the R36S where the CPU is the limit.
 
 Every game also gets two shader lists next to it, `glprograms.txt` (GLES) and `vkpipelines.txt` (Vulkan), from
 `profiles/<game>.glprograms.txt` and `profiles/<game>.vkpipelines.txt`. They hold only the game's shader hashes and
@@ -323,7 +324,7 @@ the Fallout 3 folder). What differs from New Vegas:
 - **Content:** the base game and all five DLC, in the official load order.
 - **Result:** `output/Fallout 3.sh` and `output/fo3/` (about 9 GB). Settings and saves are in
   `fo3/docs/My Games/Fallout3/`.
-- **Build:** -O2 without profile-guided optimisation. The texture pack is about 2.7 GB.
+- **Build:** -O2 with profile-guided optimisation (`profiles/fo3.proftext`). The texture pack is about 2.7 GB.
 - **Status:** newer and less tested than New Vegas. Tested: the main menu, a new game through the vault, Megaton
   and VATS on the RG35XX Pro, and outdoor saves with all DLC on an R36S clone. Fallout 3 runs a little slower than New Vegas
   on the same device: its cost is pixel work on the GPU (water, among other things), so a lower Resolution helps most.

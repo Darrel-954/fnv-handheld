@@ -18,7 +18,7 @@
 #   --list               list the supported devices and distributions, then exit
 #   --deploy USER@HOST   copy the result to the device over ssh (into the first of the profile's ports folders that
 #                        exists; --deploy-path DIR overrides it) instead of by hand
-# env:   FNV_JOBS (compile jobs; default: cores, limited to one per ~1.5 GB of RAM), FNV_SKIP_DATA=1 (binary only), FNV_NO_PGO=1 (ignore profiles/a64gfx.proftext)
+# env:   FNV_JOBS (compile jobs; default: cores, limited to one per ~1.5 GB of RAM), FNV_SKIP_DATA=1 (binary only), FNV_NO_PGO=1 (ignore profiles/<game>.proftext)
 # The game data is the same for every device: building for another device or distribution later only rebuilds the
 # binary and rewrites the launcher in the same output folder. All three games can share one output folder.
 # Nothing from the game ever leaves your machine (except to your own device with --deploy); everything generated stays
@@ -429,10 +429,12 @@ step "building the aarch64 binary ($JOBS jobs)"
 # text format, so any clang/llvm-profdata reads it; file-local functions are keyed by source path, written as @ROOT@.
 # If the conversion or clang's check fails, the build goes on without PGO (FNV_NO_PGO=1 forces that).
 # Skyrim: profiles/tes5.proftext, from Skyrim play on the RG35XX Pro (+7.6% outdoors, +10% in an inn, 2026-12-23).
+# Fallout 3: profiles/fo3.proftext, from teleport-route play (base game + DLC) on the RG35XX Pro (GLES) and an R36S
+# (Vulkan): +6.5% on the RG35XX Pro, +12% on the R36S (CPU-bound save, 2026-12-30).
 PGO_ENV=; OPT=-O3
-# (Fallout 3 builds without PGO; Fallout 3 and Skyrim at -O2, as tested on the devices)
+# (Fallout 3 and Skyrim at -O2, as tested on the devices)
 [ $GID != fnv ] && OPT=-O2
-PNAME=; [ $GID = fnv ] && PNAME=a64gfx; [ $GID = tes5 ] && PNAME=tes5
+PNAME=; [ $GID = fnv ] && PNAME=a64gfx; [ $GID = fo3 ] && PNAME=fo3; [ $GID = tes5 ] && PNAME=tes5
 if [ -n "$PNAME" ] && [ "${FNV_NO_PGO:-0}" != 1 ] && [ -f "$R/profiles/$PNAME.proftext" ]; then
   PROF="$R/work/$PNAME.profdata"
   mkdir -p "$R/work"

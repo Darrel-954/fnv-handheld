@@ -59,7 +59,7 @@ with rumble. No video playback (Bink is skipped).
 | `toolchains/`, `sysroot-aarch64*/`, `dl/`, `venv/`, `wineprefix/` | Downloaded tools / sysroots / caches, not tracked. `build.sh` fetches what it needs. |
 | `setup/targets/<device>-<distro>.sh` | One profile per device/distribution pair (`T_*` variables; see `setup/targets/README.md`). The profile is copied to `fnv/target.conf` and read by the launcher on the device. |
 | `scripts/` | `build_deploy.sh`, `remote_bench.sh`, `symprof.py`, `stack_profile.py`, `make_order.py`. `device/`: `play.sh` + `Fallout New Vegas.sh` (ports-menu launcher; Fallout 3's in `device/fo3/`, Skyrim's in `device/tes5/`) and test scripts (`devgfx.sh`, `gfxrun.sh`, `devbench.sh`, `devprof.sh`, `route.sh`, `sky.sh`, `census.sh`, ...). `tes5/patch_journal.py`: Skyrim's Display options. |
-| `profiles/` | PGO profiles as text (`a64gfx.proftext` New Vegas, `tes5.proftext` Skyrim; paths written as `@ROOT@`), `<game>.glprograms.txt` / `<game>.vkpipelines.txt` for fnv, fo3 and tes5 (GLES program / Vulkan pipeline warm-up lists: shader hashes and pipeline state only; build.sh copies them as `glprograms.txt` / `vkpipelines.txt`; fnv 173 / 905 and fo3 212 / 1275 from a PC cell tour of the base game + all DLC and H700/R36S play records), link order files. |
+| `profiles/` | PGO profiles as text (`a64gfx.proftext` New Vegas, `fo3.proftext` Fallout 3, `tes5.proftext` Skyrim; paths written as `@ROOT@`), `<game>.glprograms.txt` / `<game>.vkpipelines.txt` for fnv, fo3 and tes5 (GLES program / Vulkan pipeline warm-up lists: shader hashes and pipeline state only; build.sh copies them as `glprograms.txt` / `vkpipelines.txt`; fnv 173 / 905 and fo3 212 / 1275 from a PC cell tour of the base game + all DLC and H700/R36S play records), link order files. |
 
 The device folder (`fnv/`) holds `fnv_a64gfx` (the play build, stripped), `FalloutNV.exe`, the INIs, `play.sh`,
 `textures.etc2pack`, `shadercache/`, `docs/` (the game's My Games folder: saves, `Fallout.ini`, `port.ini` with the
@@ -77,7 +77,7 @@ output does not change with it. `build.sh` asks for the game first (`--game fnv|
 game folder passed tells it) and keeps the two apart: `game/fo3/`, `work/fo3/` (texture pack, streamed
 `Fallout - Textures.bsa`; the sound archive is copied unchanged), `output/fo3/` + `output/Fallout 3.sh`, the device
 binary `fo3_a64gfx`, launchers `scripts/device/fo3/`, starting settings `setup/targets/<target>.fo3.settings/`.
-Fallout 3 builds at -O2 without PGO (no Fallout 3 profile yet). Plugins: Fallout3 + the five DLC in the official
+Fallout 3 builds at -O2 with PGO from `profiles/fo3.proftext` (2026-12-30: H700 GLES + clone Vulkan teleport sessions, base game + DLC; A/B on a CPU-bound save at 320x240, ABBA x2: H700 37.02 -> 39.41 fps +6.5%, clone 26.27 -> 29.38 +11.8%). Plugins: Fallout3 + the five DLC in the official
 order. Fallout 3 notes: the exe is SSE2 (New Vegas is x87), ~13,400 lock-prefixed instructions, no decompilation
 (functions come from relocations and calls).
 
