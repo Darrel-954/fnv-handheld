@@ -22,7 +22,7 @@ SCRIPT = "FNVSkipRideScript"
 MQ101 = 0x0003372B
 REFS = [("MQ101", MQ101, "Quest")]   # script properties: name, Skyrim.esm form, type
 START_AFTER = 15            # MQ101 stage 15: the ride's scene has put everyone in the carts and set them moving
-STAGES = [20, 22, 25, 26, 30, 35, 37, 40]   # what the road's triggers set; 35 ends the ride's dialogue, 40 = in the square
+STAGES = [20, 22, 25, 26, 30, 32, 35, 37, 40]   # what the road's triggers set; 32 = past the ledge (releases MQ101TorriLedgeScene, which holds Torri and Torolf: without it MQ101AlduinAttackScene1 never starts and Alduin never lands); 35 ends the ride's dialogue, 40 = in the square
 # Each group is placed around its horse, standing where a full ride parks it (PC, 2026-12-29: x y z, rotation x y z in
 # radians); everything else keeps its place relative to the horse from the editor, turned to the horse's new heading.
 # The carts so stand 211 / 415 units behind their horses as at the normal start (parked, hitched, they are ~230): placed

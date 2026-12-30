@@ -357,7 +357,9 @@ Skyrim folder). What differs from New Vegas:
   makes `Data/Skip_Intro_Ride.esp` and its script from your `Skyrim.esm` and enables it, also on an existing install
   (once; remove it from `plugins.txt` to get the full ride back, saves already past the intro are not affected). You
   wake in the cart already parked in Helgen; on the handhelds Ralof's first lines play there for about a minute before
-  the intro moves on to the roll call (the game starts the plugin's script late).
+  the intro moves on to the roll call (the game starts the plugin's script late). Builds before this fix left the
+  execution stuck (Alduin never lands, the headsman waits): rebuild and start a new game; saves made at the execution
+  with the old script cannot be repaired.
 - **DLC fix:** the shipped performance plugins were made before the DLC and undid some of their changes (Hearthfire's
   house plots, with Live Another Life, built Windstad Manor at Lakeview; some Dawnguard and Dragonborn places lost their
   locations). The build makes `Data/Performance_DLC_Fix.esp` from your own game files, which puts those changes back

@@ -145,7 +145,9 @@ Skyrim.esm on every build. The plugin files both carts in Helgen's exterior cell
 in Tamriel's persistent cell 0xD74 leaves a ref with no cell and no 3D), places carts/horses/start markers around the
 parked horse positions with the editor spacing, and points the horse packages at their parking markers; world/cell
 records come from the last official master. Its start-game quest's script waits for MQ101 stage 15 and sets 20, 22,
-25, 26, 30, 35, 37, 40 (never 99: its stage-60 package wins), and stops at once if stage 70 is done (old saves).
+25, 26, 30, 32, 35, 37, 40 (never 99: its stage-60 package wins; without 32, set by the ledge trigger on a real ride,
+MQ101TorriLedgeScene stays in phase 0 holding Torri and Torolf, so MQ101AlduinAttackScene1 cannot start at stage 100:
+Alduin circles, the headsman waits; a late console `setstage MQ101 32` does not take, such saves need a new game), and stops at once if stage 70 is done (old saves).
 Listed right after the last .esm; Merged_Performance.esp is master-flagged, so it loads before every .esp anyway (the
 skip plugin's world/cell records, from the last official master, win over the merge's: those differ only in
 encoding). build.sh enables it once on existing installs (`.skip-ride-v1` marker). With Live Another Life the script
