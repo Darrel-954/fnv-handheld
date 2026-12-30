@@ -111,9 +111,18 @@ int fnv_fps_cap()
     static const int env = getenv("FNV_FPS_CAP") ? atoi(getenv("FNV_FPS_CAP")) : (getenv("FNV_BENCH") || getenv("FNV_HEADLESS")) ? 0 : -1;
     return env >= 0 ? env : fpsopt::cap();
 }
-// each Present, on the game thread; only for the menu's cap (FNV_FPS_CAP, benchmarks and headless runs keep the step)
+extern std::atomic<uint32_t> g_pal_tex_pool;   // pal_d3d9.cpp
+// each Present, on the game thread; only for the menu's cap (FNV_FPS_CAP, benchmarks and headless runs keep the step).
+// Skyrim has no Texture Size option global to publish (unlike New Vegas / Fallout 3), so the Display menu's Texture
+// Size entry (dispopt) writes port.ini texsize=large|medium|small here; default Small (32 MB) unless
+// FNV_TEX_BUDGET_MB overrides it.
 void texpool_present()
 {
+    if (!getenv("FNV_TEX_BUDGET_MB"))
+    {
+        const char* v = portini::get("texsize");
+        g_pal_tex_pool.store(v && !strcmp(v, "large") ? 0u : v && !strcmp(v, "medium") ? 1u : 2u, std::memory_order_relaxed);
+    }
     static const bool menu = !getenv("FNV_FPS_CAP") && !getenv("FNV_BENCH") && !getenv("FNV_HEADLESS");
     if (menu) fpsopt::havok_step(fpsopt::cap());
 }
@@ -385,12 +394,23 @@ bool fast()
     if (g_fast < 0) { const char* v = portini::get("lighting"); g_fast = !(v && !strcmp(v, "full")); }
     return g_fast;
 }
+// Specular On/Off (Display menu; user 2026-12-31): Off binds every lighting pixel shader with technique bit 0x400
+// (Blinn-Phong for the directional and point lights, mask = normal map alpha) as the same variant without it
+// (pal_d3d9.cpp ps_bind_id / g_pal_spec_off), interiors and exteriors. H700 Save 42 (Helgen Keep, Fast): +35%, only
+// faint glints lost. port.ini specular=on|off, default on.
+int g_spec = -1;   // -1: not read yet
+bool specular()
+{
+    if (g_spec < 0) { const char* v = portini::get("specular"); g_spec = !(v && !strcmp(v, "off")); }
+    return g_spec;
+}
 void frame()   // once a frame, game thread (drawdist::begin)
 {
     bool in = false;
     if (uint32_t pl = M32(0x01b2e8e4u))
         if (uint32_t cell = M32(pl + 0x40)) in = (M8(cell + 0x2c) & 1) != 0;
     const bool on = in && fast();
+    g_pal_spec_off = !specular();   // from the next SetPixelShader
     if (on != g_pal_lightcap_on)
     {
         g_pal_lightcap_on = on;
@@ -2091,7 +2111,7 @@ void f_00a60c80(FnvCpu& s)
 // value*, data)); the second handles IDs 1000.. (port.ini) and passes the rest on. Without the patched movie the list has
 // 13 entries and nothing changes.
 namespace dispopt {
-const int kGame = 13, kFirstId = 1000, kCount = 8;   // + Draw Distance, Renderer, Extra Worker Thread, Interior Lighting (movies patched
+const int kGame = 13, kFirstId = 1000, kCount = 10;   // + Draw Distance, Renderer, Extra Worker Thread, Interior Lighting, Texture Size, Specular (movies patched
                                                      // before them have fewer entries: the missing ones are skipped)
 // Resolution and FPS Limit list the display's choices (pal_display.h), built once when the menu first asks; the
 // movie's own option arrays (the handhelds' four sizes and 20/30/60) are rewritten with them (fill_options). The labels
@@ -2120,7 +2140,9 @@ int value(int k)
     case 4: return drawdist::level();
     case 5: return pal_renderer_value();
     case 6: return joboff::setting() ? 1 : 0;
-    default: return intlight::fast() ? 1 : 0;
+    case 7: return intlight::fast() ? 1 : 0;
+    case 9: return intlight::specular() ? 1 : 0;
+    default: { const char* v = portini::get("texsize"); return v && !strcmp(v, "large") ? 0 : v && !strcmp(v, "medium") ? 1 : 2; }
     }
 }
 int default_value(int k)
@@ -2134,7 +2156,9 @@ int default_value(int k)
     case 4: return 4;                      // Very Near (the handhelds' setting)
     case 5: return pal_renderer_value();   // the device's default is whatever the launcher picked
     case 6: return 0;                      // the extra worker: off (no gain measured on the H700 or the R36S)
-    default: return 1;                     // Interior Lighting: Fast
+    case 7: return 1;                      // Interior Lighting: Fast
+    case 9: return 1;                      // Specular: on
+    default: return 2;                     // Texture Size: Small (16 MB, matching the launcher's old env pin)
     }
 }
 void apply(int k, int v)
@@ -2156,10 +2180,18 @@ void apply(int k, int v)
         portini::set("worker", v ? "on" : "off");
         what = v ? "extra worker on" : "extra worker off";
         break;
-    default:                               // from the next frame (intlight::frame)
+    case 7:                                // from the next frame (intlight::frame)
         intlight::g_fast = v ? 1 : 0;
         portini::set("lighting", v ? "fast" : "full");
         what = v ? "interior lighting fast" : "interior lighting full";
+        break;
+    case 9:                                // from the next frame (intlight::frame)
+        intlight::g_spec = v ? 1 : 0;
+        portini::set("specular", v ? "on" : "off");
+        what = v ? "specular on" : "specular off";
+        break;
+    default:                               // Texture Size: publish at once (texpool_present also reads port.ini)
+        if (v >= 0 && v <= 2) { g_pal_tex_pool.store((uint32_t)v, std::memory_order_relaxed); portini::set("texsize", v == 0 ? "large" : v == 1 ? "medium" : "small"); what = v == 0 ? "texture size large (96 MB)" : v == 1 ? "texture size medium (64 MB)" : "texture size small (32 MB)"; }
         break;
     }
     char b[96];

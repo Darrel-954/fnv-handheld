@@ -2125,6 +2125,15 @@ struct Gles
         {
             size_t a = fsrc.find("precision highp float;");
             if (a != std::string::npos) fsrc.replace(a, 22, "precision mediump float;");
+#ifdef FNV_GAME_TES5
+            // the constants stay highp, as the Vulkan renderer declares them (gfx_vk_glsl.cpp): Skyrim's soft particles
+            // linearise depth with near*far terms (pc4.z ~353825, pc4.w ~884600) past fp16's 65504; mediump made them
+            // inf, the fade 0 and the Flames spell, dragon fire breath and other effect particles invisible on GLES only
+            // (2026-12-31). FNV_PC_HIGHP=0: mediump constants (the old text).
+            static const bool pc_highp = !getenv("FNV_PC_HIGHP") || atoi(getenv("FNV_PC_HIGHP"));
+            size_t c = pc_highp ? fsrc.find("uniform vec4 pc[") : std::string::npos;
+            if (c != std::string::npos) fsrc.insert(c + 8, "highp ");
+#endif
         }
         if (!alpha_test)
         {
@@ -3914,6 +3923,48 @@ struct Gles
                      rs[25], rs[52], rs[56], rs[57], rs[55], rs[59], rs[7], rs[14]);
             glog("[trace] draw op %u vs %u ps %u/%s -> %s blend %u%s prims %u verts %u%s\n", op, vs, ps, psha.c_str(), desc(rt[0].id).c_str(),
                  rs[RS_ALPHABLENDENABLE], st, prims, nv, t.c_str());
+            // FNV_TRACE_PS=<sha prefix>: also the first 8 pixel and vertex shader constants of matching draws
+            static const char* tps = getenv("FNV_TRACE_PS");
+            if (tps && psha.compare(0, strlen(tps), tps) == 0)
+            {
+                auto vsh = shaders.find(vs);
+                std::string d = "[trace]   vs " + (vsh != shaders.end() ? vsh->second->sha.substr(0, 8) : std::string("?")) + " decl";
+                if (const std::vector<Elem>* el = elements())
+                    for (auto& x : *el) d += " {s" + std::to_string(x.stream) + " +" + std::to_string(x.offset) + " t" + std::to_string(x.type) +
+                                             " u" + std::to_string(x.usage) + "." + std::to_string(x.index) + "}";
+                for (int k = 0; k < 4; ++k)
+                    if (streams[k].id) { char b[80]; snprintf(b, sizeof b, " stream%d id %u off %u stride %u freq %#x", k, streams[k].id, streams[k].offset, streams[k].stride, streams[k].freq); d += b; }
+                glog("%s\n", d.c_str());
+                // the GPU's copy of the first vertices this draw reads (indexed: from base + min index), float3 at +0
+                auto bb = bufs.find(streams[0].id);
+                if (op == OP_DRAW_INDEXED && bb != bufs.end() && streams[0].stride >= 12)
+                {
+                    const uint32_t stride = streams[0].stride, first = (uint32_t)((int32_t)w[1] + (int32_t)w[2]), n = std::min<uint32_t>(w[3], 8);
+                    const uint32_t at = bb->second->base + streams[0].offset + first * stride;
+                    glBindBuffer(GL_COPY_READ_BUFFER, bb->second->gl);
+                    if (const uint8_t* p = (const uint8_t*)glMapBufferRange(GL_COPY_READ_BUFFER, at, n * stride, GL_MAP_READ_BIT))
+                    {
+                        std::string v = "[trace]   gpu verts (buf " + std::to_string(streams[0].id) + " arena " + std::to_string(bb->second->arena) +
+                                        " base " + std::to_string(bb->second->base) + " at " + std::to_string(at) + "):";
+                        for (uint32_t k = 0; k < n; ++k) { float f[3]; memcpy(f, p + k * stride, 12); char b[64]; snprintf(b, sizeof b, " (%.1f %.1f %.1f)", f[0], f[1], f[2]); v += b; }
+                        std::string hx = "[trace]   gpu bytes:";
+                        for (uint32_t k = 0; k < std::min<uint32_t>(n, 2); ++k)
+                        {
+                            hx += " |";
+                            for (uint32_t b = 0; b + 4 <= stride; b += 4) { uint32_t x; memcpy(&x, p + k * stride + b, 4); char q[16]; snprintf(q, sizeof q, " %08x", x); hx += q; }
+                        }
+                        glUnmapBuffer(GL_COPY_READ_BUFFER);
+                        glog("%s\n%s\n", v.c_str(), hx.c_str());
+                    }
+                }
+            }
+            if (tps && psha.compare(0, strlen(tps), tps) == 0)
+                for (int k = 0; k < 8; ++k)
+                    glog("[trace]   pc%d %g %g %g %g   vc%d %g %g %g %g\n", k, psc[k * 4], psc[k * 4 + 1], psc[k * 4 + 2], psc[k * 4 + 3],
+                         k, vsc[k * 4], vsc[k * 4 + 1], vsc[k * 4 + 2], vsc[k * 4 + 3]);
+            if (tps && psha.compare(0, strlen(tps), tps) == 0)
+                for (int k = 128; k < 136; ++k)
+                    glog("[trace]   vc%d %g %g %g %g\n", k, vsc[k * 4], vsc[k * 4 + 1], vsc[k * 4 + 2], vsc[k * 4 + 3]);
             break;
         }
         default: break;

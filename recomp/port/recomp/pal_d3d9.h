@@ -70,6 +70,9 @@ extern uint32_t g_pal_world_w, g_pal_world_h;
 // Skyrim's Interior Lighting Fast (tes5_hooks.cpp intlight, game thread): pixel shaders with more than 2 point lights
 // are bound as their 2-light twin (pal_d3d9.cpp lightcap_map) while true
 extern bool g_pal_lightcap_on;
+// Skyrim's Specular Off (tes5_hooks.cpp specopt, port.ini specular=off): lighting pixel shaders with technique bit 0x400
+// are bound as their variant without it (pal_d3d9.cpp ps_bind_id), from the next SetPixelShader
+extern bool g_pal_spec_off;
 // Buffer read-back (OP_READ_BUFFER): only a renderer that answers it sets g_pal_buf_readback (the Linux GLES one);
 // without it every vertex/index buffer keeps its CPU copy.
 extern std::atomic<bool> g_pal_buf_readback;

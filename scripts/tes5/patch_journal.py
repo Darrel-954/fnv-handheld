@@ -21,6 +21,8 @@ ENTRIES = [   # (label, movieType 0 slider / 1 stepper / 2 on-off, options) in m
     ("Renderer (next start)", 1, ["OpenGL ES", "Vulkan"]),
     ("Extra Worker Thread", 2, None),
     ("Interior Lighting", 1, ["Full", "Fast"]),
+    ("Texture Size", 1, ["Large", "Medium", "Small"]),
+    ("Specular", 2, None),
 ]
 GAME_COUNT = 13
 

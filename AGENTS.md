@@ -42,8 +42,15 @@ with rumble. No video playback (Bink is skipped).
   Interior Lighting Fast darkens the loading-screen models while the player is in an interior (to fix later).
 - Skyrim Interior Lighting (pal_d3d9.cpp lightcap_map, tes5_hooks.cpp intlight, port.ini `lighting=fast|full`, default
   fast): lighting pixel shaders with > 2 point lights get a 2-light twin from Skyrim - Shaders.bsa (constants and
-  samplers renumbered by CTAB name), bound in interiors with Fast; keeps the first two lights of the game's list, not
-  the brightest. `FNV_PS_LIGHTCAP=N` (diagnosis) uses the N-light variant everywhere; `FNV_LIGHT_LOG=1` logs switches.
+  samplers renumbered by CTAB name), bound in interiors with Fast; Fast keeps each object's two most significant lights
+  (`FNV_LC_SELECT`, default on; 0 = the first two of the game's list). `FNV_PS_LIGHTCAP=N` (diagnosis) uses the N-light
+  variant everywhere; `FNV_LIGHT_LOG=1` logs switches.
+- Skyrim Specular (Display entry 10, port.ini `specular=on|off`, default on): Off binds each lighting pixel shader with
+  technique bit 0x400 to its twin without it (built lazily from the same map). Texture Size (entry 9, port.ini
+  `texsize=`, default small = 32 MB) sets the streaming pool; the launcher no longer pins FNV_TEX_BUDGET_MB.
+- gfx_d3dbc.cpp: a `rep` with a `defi` count becomes a literal `for` bound (the Mali blob unrolls it; Skyrim +15% in a
+  lit interior). Skyrim GLES keeps pixel constants `highp` under mediump shaders, as Vulkan does (soft-particle depth
+  terms overflowed fp16: Flames, dragon fire and other effect particles were invisible on GLES); `FNV_PC_HIGHP=0` off.
 
 ## Layout
 

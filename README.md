@@ -206,7 +206,7 @@ driver. If you stay on Panfrost, lower **Draw Distance** (Near) and **Resolution
   | Option | New Vegas | Fallout 3 | Skyrim | What it does |
   | --- | :-: | :-: | :-: | --- |
   | Image Space | ✓ | ✓ | | Post-processing: On, Menus (menus only) or Off (Fallout 3: On or Menus). |
-  | Interior Lighting | ✓ | ✓ | ✓ | Fast or Full. Fast caps the lights per object and gives +40% in lit interiors (Skyrim: +37% in a Riverwood house; objects keep two of their lights, so lit rooms look darker). |
+  | Interior Lighting | ✓ | ✓ | ✓ | Fast or Full. Fast caps the lights per object and gives +40% in lit interiors (Skyrim: +37% in a Riverwood house; each object keeps its two most significant lights, so lit rooms look close to Full). |
   | Draw Distance | ✓ | ✓ | ✓ | Full, Far, Medium, Near or Very Near. Very Near culls the most and is the biggest win on the weakest GPUs. |
   | Strip Draw Distance | ✓ | | | High (the regular draw distance) or Low (3000 units while you are on the Strip, its busiest area). |
   | FPS Cap (Skyrim: FPS Limit) | ✓ | ✓ | ✓ | Steps of 10 from 20 up to the display's refresh rate (vsync's limit: 20-60 on a 60 Hz screen, 20-80 on the R36S clone, which runs at 80 Hz), that rate itself when it is not a multiple of 10 (144 Hz: ... 140, 144), then Unlimited. |
@@ -216,10 +216,12 @@ driver. If you stay on Panfrost, lower **Draw Distance** (Near) and **Resolution
   | Anti-aliasing | ✓ | ✓ | | FXAA (default) or Off. |
   | Renderer | ✓ | ✓ | ✓ | OpenGL ES or Vulkan, next start. The default comes from the device profile (see **How it works**); `FNV_GFX_API=gles\|vulkan` before starting overrides both. |
   | Extra Worker Thread | | | ✓ | Runs the interface job on a helper thread. It measured no gain on either device and is off by default. |
+  | Specular | | | ✓ | On (default) or Off. Off drops the specular highlights of lit surfaces: +18% in a torch-lit Helgen Keep tunnel on the RG35XX Pro, at the cost of the faint glints on wet stone. |
 
   **Texture Size** (the Fallout games' own option) sets the streamed-texture pool: Small 32 MB (default), Medium 64 MB
-  or Large 96 MB. It applies at once. On a 1 GB device keep Small: Large made the RG35XX Pro swap. Skyrim uses a
-  fixed 32 MB pool (set by its `play.sh`; `FNV_TEX_BUDGET_MB=<MB>` before starting overrides it).
+  or Large 96 MB. It applies at once. On a 1 GB device keep Small: Large made the RG35XX Pro swap. Skyrim has the
+  same choice as **Texture Size** in its Display menu (port.ini `texsize=`); `FNV_TEX_BUDGET_MB=<MB>` before starting
+  overrides it in every game.
 - **Starting settings**: a new install starts with the settings used on the tested device of its profile
   (`setup/targets/<profile>.settings/` for New Vegas, `<profile>.fo3.settings/` for Fallout 3):
   - RG35XX Pro: Draw Distance Near, FPS Cap 30, FPS counter on, Interior Lighting Fast, Resolution 480x360 (New Vegas

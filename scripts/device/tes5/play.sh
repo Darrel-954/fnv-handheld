@@ -24,11 +24,11 @@ eval "export $T_VIDEO_ENV"
 export FNV_GFX_API_DEFAULT=${T_GFX_API_TES5:-${T_GFX_API:-gles}}
 # ETC2 texture pack + the streamed texture archive (Skyrim - Textures cut to its <= 64 px levels, the rest streamed from
 # the pack; the DLC archives in Data are cut the same way): Skyrim's archive list with Textures_s in place of Textures.
-# Streaming defaults: a 32 MB pool (this release's Skyrim has no Texture Size option yet: without the pin the binary's
-# 64 MB default applied, issue #5; FNV_TEX_BUDGET_MB=<MB> before starting overrides it), 512 px cap, priority ask
+# Streaming defaults: the pool follows the Display menu's Texture Size (Large 96 / Medium 64 / Small 32 MB, default
+# Small, port.ini texsize=; FNV_TEX_BUDGET_MB=<MB> before starting overrides it), 512 px cap, priority ask
 # ordering + aggressive eviction (stale textures drop to their tail every frame); proactive pageout of stale arena
 # segments.
-export FNV_TEXPACK=${FNV_TEXPACK-textures.etc2pack} FNV_TEX_BUDGET_MB=${FNV_TEX_BUDGET_MB:-32} \
+export FNV_TEXPACK=${FNV_TEXPACK-textures.etc2pack} \
   FNV_TEX_MAX=${FNV_TEX_MAX:-512} FNV_TEX_PRIORITY=${FNV_TEX_PRIORITY:-1} \
   FNV_TEX_EVICT_ALL=${FNV_TEX_EVICT_ALL:-1} FNV_TEX_MIN_AGE=${FNV_TEX_MIN_AGE:-20} \
   FNV_PAGEOUT=${FNV_PAGEOUT:-0} FNV_PAGEOUT_AGE=${FNV_PAGEOUT_AGE:-20} FNV_MLOCK=${FNV_MLOCK:-0}

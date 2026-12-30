@@ -174,6 +174,15 @@ void pal_input_script(const char* script)
                 st = 0;
                 continue;
             }
+            if (step[colon + 1] == 'B')                  // "ms:B<button>/<hold ms>": hold a mouse button (0 left, 1 right), e.g. B0/4000 (casting tests)
+            {
+                int b = 0, hold = 300;
+                sscanf(step.c_str() + colon + 2, "%d/%d", &b, &hold);
+                pal_input_mouse(0, 0, 0, b, true);
+                std::this_thread::sleep_for(std::chrono::milliseconds(hold));
+                pal_input_mouse(0, 0, 0, b, false);
+                continue;
+            }
             if (step[colon + 1] == 'M')                  // "ms:M<dx>x<dy>": move the mouse (camera turns in tests), e.g. M200x0
             {
                 int dx = 0, dy = 0;

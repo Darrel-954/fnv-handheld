@@ -448,6 +448,19 @@ struct Tr
         {
             if (!need(1)) return false;
             std::string k = "rep" + std::to_string(loop_depth++);
+            // a defi count is written as a literal, without the 255 guard: the Mali blob (g29p1) then unrolls the
+            // loop itself; with `k < ivec4(2, 0, 0, 0).x && k < 255` it does not (Skyrim's p401 specular lighting:
+            // 9.05 -> 8.11 ms per 640x480 pass on the H700, 2026-12-30). Counts from the c-buffer keep the guard.
+            static const bool guard = getenv("FNV_REP_GUARD") && atoi(getenv("FNV_REP_GUARD"));   // diagnosis: the old form
+            if (defis.count(in.p[0].num()) && !guard)
+            {
+                int n = 0;
+                sscanf(defis[in.p[0].num()].c_str(), "ivec4(%d", &n);
+                n = n < 0 ? 0 : n > 255 ? 255 : n;
+                line("for (int " + k + " = 0; " + k + " < " + std::to_string(n) + "; ++" + k + ") {");
+                ++indent;
+                return true;
+            }
             std::string cnt = int_reg(in.p[0]) + ".x";
             line("for (int " + k + " = 0; " + k + " < " + cnt + " && " + k + " < 255; ++" + k + ") {");
             ++indent;
