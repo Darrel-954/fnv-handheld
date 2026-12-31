@@ -30,6 +30,7 @@ bool fnv_fps_counter();   // fnv_hooks.cpp: Settings > Display > FPS Counter
 
 #include "pal_d3d9.h"
 #include "pal_display.h"
+extern bool g_vk_headless;   // gfx_vk.cpp: SDL's offscreen driver has no Vulkan, the surface is a headless one
 namespace portini { const char* get(const char* key); }   // the game's hooks file
 #include "gfx_gles.h"
 #include "gfx_vk.h"
@@ -48,10 +49,13 @@ int g_win_w = 640, g_win_h = 480;
 // readable by then): an explicit FNV_GFX_API=vulkan|gles (tests), else the Display menu's Renderer (port.ini
 // renderer=, pal_display.h), else the launcher's per-device default FNV_GFX_API_DEFAULT (target.conf: the RG35XX Pro
 // runs Skyrim on GLES), else Vulkan where the Mali blob's ICD file is (/usr/share/vulkan/icd.d/mali.json; user request
-// 2026-12-17). Without the blob (stock ROCKNIX, Mesa Panfrost: PanVK untested) GLES. A Vulkan window or device that
+// 2026-12-17). Without the blob (stock ROCKNIX, Mesa Panfrost) GLES; PanVK only when asked for. A Vulkan window or device that
 // cannot be made falls back to GLES.
 void glog(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
 bool g_vulkan = false;
+// the Mali blob is the running driver: its ICD file and its kernel device (ROCKNIX keeps mali.json installed when
+// `gpudriver panfrost` switches to Mesa; forcing it then left the loader no driver: vkCreateInstance -9, GLES fallback)
+bool mali_blob() { return access("/usr/share/vulkan/icd.d/mali.json", R_OK) == 0 && access("/dev/mali0", F_OK) == 0; }
 void pick_api()
 {
     static bool picked;
@@ -62,7 +66,7 @@ void pick_api()
     if (!a || !*a) { a = portini::get("renderer"); src = "port.ini renderer"; }
     if (!a || !*a) { a = getenv("FNV_GFX_API_DEFAULT"); src = "launcher default"; }
     if (a && *a) g_vulkan = strcmp(a, "gles") != 0;
-    else { g_vulkan = access("/usr/share/vulkan/icd.d/mali.json", R_OK) == 0; src = "driver"; }
+    else { g_vulkan = mali_blob(); src = "driver"; }
     glog("[gfx] renderer %s (%s)\n", g_vulkan ? "vulkan" : "gles", src);
 }
 
@@ -207,18 +211,20 @@ bool open_gfx_window()
     if (g_vulkan)
     {
         // the Mali blob's ICD (the loader would also find PanVK's); its Wayland surfaces come from the WSI layer
-        if (!getenv("VK_ICD_FILENAMES") && access("/usr/share/vulkan/icd.d/mali.json", R_OK) == 0)
+        if (!getenv("VK_ICD_FILENAMES") && mali_blob())
             setenv("VK_ICD_FILENAMES", "/usr/share/vulkan/icd.d/mali.json", 1);
         pick_win_size();
+        const char* vd = SDL_GetCurrentVideoDriver();
+        g_vk_headless = vd && !strcmp(vd, "offscreen");
         g_win = SDL_CreateWindow("Fallout: New Vegas", SDL_WINDOWPOS_UNDEFINED, SDL_WINDOWPOS_UNDEFINED, g_win_w, g_win_h,
-                                 SDL_WINDOW_VULKAN | win_mode());
+                                 (g_vk_headless ? 0 : SDL_WINDOW_VULKAN) | win_mode());
         if (!g_win)
         {
             glog("[gfx] SDL_CreateWindow (Vulkan) failed: %s; falling back to GLES\n", SDL_GetError());
             g_vulkan = false;
             return open_gfx_window();
         }
-        SDL_Vulkan_GetDrawableSize(g_win, &g_win_w, &g_win_h);
+        if (!g_vk_headless) SDL_Vulkan_GetDrawableSize(g_win, &g_win_w, &g_win_h);
         SDL_ShowCursor(SDL_DISABLE);
         open_pad();
         glog("[gfx] Vulkan window %dx%d (video driver %s)\n", g_win_w, g_win_h, SDL_GetCurrentVideoDriver());
@@ -712,6 +718,16 @@ void renderer_thread(void*)
         }
     }
     if (!vk) gl = gles_create(g_win_w, g_win_h);
+    // the "Compiling shaders" screen (first start, new pipeline list, driver update): events pumped, B or Escape skips
+    {
+        bool (*tick)() = [] {
+            pump_events();
+            const Uint8* ks = SDL_GetKeyboardState(nullptr);
+            return (g_kb_prev & 0x2000) != 0 || (ks && ks[SDL_SCANCODE_ESCAPE]);
+        };
+        if (vk) vk_precompile(vk, tick);
+        else if (gl) gles_precompile(gl, tick, [] { SDL_GL_SwapWindow(g_win); });
+    }
     g_pal_gfx_api.store(vk ? 1 : 0, std::memory_order_release);   // the Display menus' Renderer option (pal_display.h)
     D3dRing* r = pal_d3d_ring();
     pthread_setname_np(pthread_self(), "gfx");

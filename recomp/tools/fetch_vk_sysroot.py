@@ -2,7 +2,8 @@
 """Build sysroot-aarch64-vk/: static glslang + SPIRV-Tools libraries and headers (Debian arm64 packages) for the Vulkan
 renderer's run-time GLSL -> SPIR-V compiler (gfx_vk.cpp). Linked statically, so nothing extra goes to the device.
 
-usage: python3 tools/fetch_vk_sysroot.py <out dir> [--suite bookworm] [--mirror https://deb.debian.org/debian]
+usage: python3 tools/fetch_vk_sysroot.py <out dir> [--suite bookworm] [--mirror https://deb.debian.org/debian] [--arch arm64|amd64]
+(amd64: sysroot-x86_64-vk for the PC build's Vulkan pipeline tour, generic x86-64 code unlike a -v4 distribution's)
 """
 import argparse
 import io
@@ -38,9 +39,10 @@ def main():
     ap.add_argument('out')
     ap.add_argument('--suite', default='bookworm')
     ap.add_argument('--mirror', default='https://deb.debian.org/debian')
+    ap.add_argument('--arch', default='arm64')
     a = ap.parse_args()
     out = Path(a.out)
-    idx = lzma.decompress(fetch(f'{a.mirror}/dists/{a.suite}/main/binary-arm64/Packages.xz')).decode()
+    idx = lzma.decompress(fetch(f'{a.mirror}/dists/{a.suite}/main/binary-{a.arch}/Packages.xz')).decode()
     files = {}
     for block in idx.split('\n\n'):
         f = dict(l.split(': ', 1) for l in block.splitlines() if ': ' in l and not l.startswith(' '))

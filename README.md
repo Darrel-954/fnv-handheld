@@ -145,8 +145,11 @@ DLC): 6.5% faster on the RG35XX Pro and 12% on the R36S where the CPU is the lim
 Every game also gets two shader lists next to it, `glprograms.txt` (GLES) and `vkpipelines.txt` (Vulkan), from
 `profiles/<game>.glprograms.txt` and `profiles/<game>.vkpipelines.txt`. They hold only the game's shader hashes and
 pipeline settings (no game data), found by a teleport tour of every cell of the base game and all DLC plus handheld
-play: New Vegas 173 programs / 905 pipelines, Fallout 3 212 / 1275. The game prepares those shaders in the background
-instead of while you play (kept in `shadercache/` and `vkshaders/`), so the first session stutters less.
+play: New Vegas 173 programs / 905 pipelines, Fallout 3 212 / 1275. On the first start a "Compiling shaders" screen
+prepares them before the main menu, on every core but one, and shows how many are left and about how long it takes;
+B skips it (what is left is then prepared in the background from the main menu on). They are kept in `shadercache/`
+and `vkshaders/`, so later starts skip the screen; a driver update prepares them again. `FNV_PRECOMPILE=0` turns the
+screen off.
 
 ## 2. Copy to the SD card
 
@@ -346,10 +349,18 @@ Skyrim folder). What differs from New Vegas:
   update, so new options arrive with an update). Two shader lists (the game's shader hashes and pipeline settings,
   found by a tour of every cell and of every item; no game data) go in next to the game: `glprograms.txt`
   (`profiles/tes5.glprograms.txt`, 2838 programs) for GLES and `vkpipelines.txt` (`profiles/tes5.vkpipelines.txt`,
-  6328 pipelines) for Vulkan. The game prepares those shaders in the background from the main menu on, instead of
-  while you play. With GLES the first start spends about a minute on that in the main menu (an R36S did 1798 programs
-  in 39 s) and keeps them in `shadercache/`; Vulkan keeps its pipelines in `vkshaders/`. Later starts skip it. It is
-  not a hang.
+  6328 pipelines) for Vulkan. The first start shows a "Compiling shaders" screen that prepares them before the main
+  menu: about 4 minutes on the RG35XX Pro and 8 (Vulkan) to 11 (GLES) minutes on an R36S. It shows the count and the
+  time left, and B skips it; whatever is left is then prepared in the background, and places not prepared yet stutter
+  on their first visit. Later starts skip the screen. It is not a hang.
+- **Lock-up fix:** the game could freeze for good after a few minutes of play (the picture stops, the sound goes on):
+  a texture load that had just finished was marked as still loading when the game re-queued it at the same moment,
+  and the frame waited for it forever. The race is in the original game, but on the handhelds the timing makes it far
+  more likely; the port now keeps the finished state.
+- **Physics at low frame rates:** the game simulates at most 3 physics steps of 1/60 s a frame and leaves the rest
+  for later, so below 20 fps everything physical ran in slow motion and caught up later. The port now simulates each
+  frame's whole time (up to 8 steps, `FNV_HAVOK_STEPS`), and nothing near a cart is updated less often while a cart is
+  loaded (the intro carts used to overturn).
 - **Stuck NPCs:** an NPC stuck where it cannot reach (for example a random-encounter thief on a ledge outside
   Falkreath) can keep asking the game for the nearest point it could walk to, about ten times a second, and each answer
   searches the whole surrounding navmesh: on an R36S that took a third of the frame rate. The port lets each NPC's

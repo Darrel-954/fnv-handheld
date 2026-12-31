@@ -1,3 +1,5 @@
+00458550   # hash-table lookup (bucket chain walk): native (FNV_FAST_458550=0: lifted; CHECK compares eax/out)
+004c1570   # vector blend (three vec3s scaled by a constant): native (FNV_FAST_4C1570=0: lifted; CHECK compares output bits)
 # Lifted Skyrim (TESV.exe) functions wrapped by hand-written hooks in tes5_hooks.cpp (none yet: feasibility test).
 0069a9f0   # shadow map + shadow-mask passes: their draws dropped unless FNV_SHADOWS=1
 00692290   # full-size R32F depth pass after the main pass: draws dropped with FNV_DEPTHPASS=0 (test)
@@ -43,3 +45,9 @@
 006134e0   # PathingRequestClosePoint constructor: the requesting actor (for the cap)
 006c5810   # Actor method that starts closest-point searches: the actor (for the cap)
 00616fb0   # background PathBuilderClosePointPath build: the request (for the cap)
+0064bbc0   # bone basis combine (called from 0xbf1600): native (FNV_FAST_64BBC0=0: lifted; FNV_FAST_64BBC0_CHECK=1 compares)
+00e06850   # spline FindKeyInterval: native (FNV_SPLINE_NATIVE=0: lifted; FNV_SPLINE_CHECK=1 compares)
+00e069d0   # spline readKnots: native (same envs)
+00e06af0   # spline DecodeSplineFrames: forwarder only (lifted; a native version faulted on the H700)
+00d0db50   # Havok frame time setup (delta, complex): physics covers the whole frame below 20 fps (FNV_HAVOK_STEPS)
+00581690   # cart tether creation (cart, horse): no animation throttling while a cart is loaded; telemetry (FNV_CART_LOG)

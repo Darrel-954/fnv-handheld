@@ -52,6 +52,7 @@ bool fnv_fxaa();   // fnv_hooks.cpp: Settings > Display "Anti-aliasing"
 #endif
 #include <vulkan/vulkan.h>
 #include <fcntl.h>
+#include <dlfcn.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -68,6 +69,8 @@ bool fnv_fxaa();   // fnv_hooks.cpp: Settings > Display "Anti-aliasing"
 
 #include "fnv_recomp_host.h"   // fnv_host_log
 
+bool g_vk_headless = false;   // set by host_linux_gfx.cpp (SDL offscreen driver): see drawable_size()
+const std::vector<uint32_t>* pal_lightcap_twin(const std::string& key);   // pal_d3d9.cpp: a capped-light twin's bytecode
 namespace {
 void vlog(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
 void vlog(const char* fmt, ...)
@@ -94,10 +97,10 @@ void vlog(const char* fmt, ...)
     X(vkCmdClearDepthStencilImage) X(vkCmdBlitImage) X(vkCmdCopyBufferToImage) X(vkCmdCopyImageToBuffer) X(vkDestroyImage) X(vkFreeMemory)    \
     X(vkMapMemory) X(vkDeviceWaitIdle) X(vkDestroySwapchainKHR) X(vkCreateBuffer) X(vkDestroyBuffer)                \
     X(vkGetBufferMemoryRequirements) X(vkBindBufferMemory) X(vkCreateImageView) X(vkDestroyImageView)                \
-    X(vkCreateSampler) X(vkCreateShaderModule) X(vkCreateRenderPass) X(vkCreateFramebuffer) X(vkDestroyFramebuffer)    \
+    X(vkCreateSampler) X(vkCreateShaderModule) X(vkDestroyShaderModule) X(vkCreateRenderPass) X(vkCreateFramebuffer) X(vkDestroyFramebuffer)    \
     X(vkCmdBeginRenderPass) X(vkCmdEndRenderPass) X(vkCreateDescriptorSetLayout) X(vkCreatePipelineLayout)            \
     X(vkCreateDescriptorPool) X(vkResetDescriptorPool) X(vkAllocateDescriptorSets) X(vkUpdateDescriptorSets)          \
-    X(vkCreateGraphicsPipelines) X(vkDestroyPipeline) X(vkCreatePipelineCache) X(vkGetPipelineCacheData) X(vkCmdBindPipeline)              \
+    X(vkCreateGraphicsPipelines) X(vkDestroyPipeline) X(vkCreatePipelineCache) X(vkDestroyPipelineCache) X(vkGetPipelineCacheData) X(vkCmdBindPipeline)              \
     X(vkCmdBindDescriptorSets) X(vkCmdBindVertexBuffers) X(vkCmdBindIndexBuffer) X(vkCmdDraw) X(vkCmdDrawIndexed)     \
     X(vkCmdSetViewport) X(vkCmdSetScissor) X(vkCmdSetDepthBias) X(vkCmdSetBlendConstants)                            \
     X(vkCmdSetStencilCompareMask) X(vkCmdSetStencilWriteMask) X(vkCmdSetStencilReference) X(vkCmdPushConstants)       \
@@ -106,6 +109,15 @@ void vlog(const char* fmt, ...)
 #define VK_DECL(f) PFN_##f f;
 VK_FUNCS(VK_DECL)
 PFN_vkGetInstanceProcAddr gipa;
+// SDL's offscreen video driver has no Vulkan: with it the window is a plain one and the surface a headless one
+// (VK_EXT_headless_surface: NVIDIA, Mesa), sized by the window; tests and the pipeline tour run without a display
+static int headless_w = 640, headless_h = 480;
+static void drawable_size(SDL_Window* win, int* w, int* h)
+{
+    if (g_vk_headless) { *w = headless_w; *h = headless_h; return; }
+    SDL_Vulkan_GetDrawableSize(win, w, h);
+}
+
 PFN_vkCreateInstance pvkCreateInstance;
 
 bool ok(VkResult r, const char* what)
@@ -562,7 +574,7 @@ struct Vk
     uint32_t cur_bias[2] = {~0u, ~0u}, cur_bf = ~0u, cur_st[3] = {~0u, ~0u, ~0u};
     // text overlay
     std::string ov_text, ov_drawn;
-    bool ov_left = false, ov_bottom = false;   // overlay in the bottom centre (text flag \x04)
+    bool ov_left = false, ov_bottom = false, ov_mid = false;   // overlay in the bottom centre (text flag \x04)
     std::unique_ptr<Tex> ov;
     // occlusion depth map (stage 5)
     std::unordered_map<uint32_t, uint32_t> ds_draws;      // draws into each depth surface since its last clear
@@ -612,6 +624,15 @@ struct Vk
                 if (sh_quit && sh_jobs.empty()) return;
                 j = std::move(sh_jobs.front()); sh_jobs.pop_front();
             }
+            sh_do(j);
+        }
+#endif
+    }
+    // one compile (any thread): glslang, the .spv file, the result for collect_shaders()
+    void sh_do(const ShJob& j)
+    {
+#ifdef FNV_VK_GLSLANG
+        {
             ShRes r; r.h = j.h; r.stage = j.stage; r.src = j.src;
             uint64_t t0 = SDL_GetPerformanceCounter();
             r.good = glsl_to_spirv(j.stage, j.src, r.spv, r.log);
@@ -632,6 +653,8 @@ struct Vk
                 sh_results.push_back(std::move(r));
             }
         }
+#else
+        (void)j;
 #endif
     }
     // Renderer thread: turn finished compiles into VkShaderModules (draws needing a pending module are skipped).
@@ -1886,7 +1909,8 @@ struct Vk
         if (flat) strcat(sha, "f");
         shaders.erase(id);
         auto found = by_sha.find(sha);
-        if (found != by_sha.end()) { shaders[id] = found->second; return; }
+        // (one the warm-up made from the game files, id 0, lacks the water rewrite: a water shader is made again)
+        if (found != by_sha.end() && !(water && found->second->id == 0)) { shaders[id] = found->second; return; }
         if (n + 32 > bytes) n = bytes > 32 ? bytes - 32 : 0;
         shaders[id] = make_shader(id, stage, water, flat, sha, w + 8, n / 4);
     }
@@ -1897,6 +1921,7 @@ struct Vk
     {
         uint32_t stage = 0;
         const std::vector<uint32_t>* c = shsrc_find(sha, &stage);
+        if (!c && (c = pal_lightcap_twin(sha))) stage = 1;   // a capped-light twin (Interior Lighting Fast)
         if (!c) return nullptr;
         ++src_used;
         return make_shader(0, stage, false, false, sha.c_str(), c->data(), (uint32_t)c->size()).get();
@@ -2817,17 +2842,18 @@ struct Vk
             if (!pipe)
             {
                 record_pipeline(vsh, psh, d);   // the full state: lists stay valid with dynamic state on or off
+                const uint64_t skey = store_dir.empty() || vsh->sha.empty() || psh->sha.empty() ? 0 : store_key(vsh->sha, psh->sha);
                 PipeDesc dn = d;
                 eds_norm(dn);
                 if (pipe_async || pj_flight.count(k))
                 {
                     // the worker builds it (or is already building it for the warm-up): skip this draw meanwhile
-                    if (!pj_flight.count(k)) pj_submit(k, dn, false);
+                    if (!pj_flight.count(k)) pj_submit(k, dn, false, skey);
                     ++async_skips; ++skip_other;
                     return;
                 }
                 double ms = 0;
-                pipe = build_pipeline(dn, &ms);
+                pipe = build_stored(dn, skey, &ms);
                 if (!pipe) { warn("vkCreateGraphicsPipelines failed"); ++skip_other; return; }
                 pipe_ms += ms;
                 ++new_pipelines;
@@ -3079,7 +3105,7 @@ struct Vk
         for (uint32_t i = 0; i < d.nb; ++i) k.push_back(d.vb[i].binding | d.vb[i].inputRate << 5 | (uint64_t)d.vb[i].stride << 8 | 1ull << 63);
     }
     // any thread: vkCreateGraphicsPipelines on the shared (internally synchronised) pipeline cache
-    VkPipeline build_pipeline(const PipeDesc& d, double* ms) const
+    VkPipeline build_pipeline(const PipeDesc& d, double* ms, VkPipelineCache cache = VK_NULL_HANDLE, bool use_global = true) const
     {
         VkSpecializationMapEntry me[3] = {{0, 0, 4}, {1, 4, 4}, {2, 8, 4}};
         int32_t spec[3] = {(int32_t)d.afunc, (int32_t)d.bgra, (int32_t)d.drop};
@@ -3172,8 +3198,108 @@ struct Vk
         ci.renderPass = d.rp;
         uint64_t t0 = SDL_GetPerformanceCounter();
         VkPipeline p = VK_NULL_HANDLE;
-        if (vkCreateGraphicsPipelines(dev, pcache, 1, &ci, nullptr, &p) != VK_SUCCESS) p = VK_NULL_HANDLE;
+        if (vkCreateGraphicsPipelines(dev, cache ? cache : use_global ? pcache : VK_NULL_HANDLE, 1, &ci, nullptr, &p) != VK_SUCCESS)
+            p = VK_NULL_HANDLE;
         if (ms) *ms = (SDL_GetPerformanceCounter() - t0) * 1000.0 / SDL_GetPerformanceFrequency();
+        return p;
+    }
+    // ---- pipeline store (FNV_VK_PIPESTORE, default 1) ------------------------------------------------------------------
+    // The driver-cache data of the pipelines of one shader pair kept together, in one append-only pack,
+    // vkshaders/p_<driver stamp>.pack, with an index file next to it (.idx: hash, offset, length per entry; the last
+    // entry of a hash wins), instead of one shared VkPipelineCache: the shared one is read whole at start-up and stays
+    // in memory (the full shipped list made it 35 MB on the H700, +16-21 MB rss at the menu); the store reads a pair's
+    // entry (tens of KB) when a draw first needs one of its pipelines, into a temporary cache (the build is a cache
+    // hit), and appends the entry again when a build added to it. Per pair, not per pipeline: per-pipeline caches lost
+    // the reuse of compiled shaders between a pair's pipelines (the H700's full list took 489 s instead of 212 s, 61 MB
+    // instead of 35 MB). One pack, not a file each: those took 675 MB of the card (large allocation units). Any thread.
+    const bool pipe_store = !getenv("FNV_VK_PIPESTORE") || atoi(getenv("FNV_VK_PIPESTORE"));
+    std::string store_dir;   // the pack's path, set by vk_create (with the stamp); empty: the shared cache as before
+    mutable std::mutex store_mx;
+    mutable std::unordered_map<uint64_t, std::pair<uint64_t, uint32_t>> store_index;   // pair hash -> data offset, length
+    mutable int store_fd = -1, store_ifd = -1;
+    mutable uint64_t store_end = 0;
+    mutable std::atomic<uint64_t> store_hits{0}, store_new{0}, store_grown{0};
+    // the shared cache's file: with the store it holds only the renderer's own few pipelines (occlusion, FXAA, depth
+    // copy), under another name so an old pipelines.bin (all of a session's pipelines) is not read any more
+    const char* pcache_file() const { return store_dir.empty() ? "/pipelines.bin" : "/internal.bin"; }
+    static uint64_t store_key(const std::string& vs, const std::string& ps) { return hash64(vs + " " + ps, 0x2545f4914f6cdd1dull); }
+    void store_open()
+    {
+        store_fd = open(store_dir.c_str(), O_RDWR | O_CREAT, 0644);
+        store_ifd = open((store_dir + ".idx").c_str(), O_RDWR | O_CREAT, 0644);
+        struct stat st, si;
+        if (store_fd < 0 || store_ifd < 0 || fstat(store_fd, &st) != 0 || fstat(store_ifd, &si) != 0)
+        {
+            if (store_fd >= 0) close(store_fd);
+            if (store_ifd >= 0) close(store_ifd);
+            store_fd = store_ifd = -1; store_dir.clear(); return;
+        }
+        std::vector<uint64_t> idx((size_t)si.st_size / 16 * 2);
+        size_t ni = idx.empty() || pread(store_ifd, idx.data(), idx.size() * 8, 0) == (ssize_t)(idx.size() * 8) ? idx.size() / 2 : 0;
+        uint64_t end = 0;
+        size_t k = 0;
+        for (; k < ni; ++k)
+        {
+            uint64_t h = idx[2 * k], ol = idx[2 * k + 1], off = ol & 0xffffffffffull, len = ol >> 40;
+            if (!len || off + len > (uint64_t)st.st_size) break;   // a torn tail (a crash mid-append)
+            store_index[h] = {off, (uint32_t)len};
+            end = std::max(end, off + len);
+        }
+        store_end = end;
+        if (ftruncate(store_fd, (off_t)end) != 0 || ftruncate(store_ifd, (off_t)(k * 16)) != 0) {}
+        vlog("[vk] pipeline store %s: %zu shader pairs, %.1f MB\n", store_dir.c_str(), store_index.size(), end / 1048576.0);
+    }
+    std::vector<uint8_t> store_get(uint64_t key) const
+    {
+        std::vector<uint8_t> data;
+        std::unique_lock<std::mutex> lk(store_mx);
+        auto it = store_index.find(key);
+        if (it == store_index.end()) return data;
+        auto e = it->second;
+        lk.unlock();
+        data.resize(e.second);
+        if (pread(store_fd, data.data(), e.second, (off_t)e.first) != (ssize_t)e.second) data.clear();
+        return data;
+    }
+    // a cache's data as the pair's entry (appended; the index's newest entry wins)
+    void store_put(uint64_t key, VkPipelineCache c) const
+    {
+        size_t n = 0;
+        if (vkGetPipelineCacheData(dev, c, &n, nullptr) != VK_SUCCESS || !n || n >= (1u << 24)) return;
+        std::vector<uint8_t> out(n);
+        if (vkGetPipelineCacheData(dev, c, &n, out.data()) != VK_SUCCESS) return;
+        std::lock_guard<std::mutex> lk(store_mx);
+        if (pwrite(store_fd, out.data(), n, (off_t)store_end) != (ssize_t)n) return;
+        uint64_t rec[2] = {key, store_end | (uint64_t)n << 40};
+        struct stat si;
+        if (fstat(store_ifd, &si) != 0 || pwrite(store_ifd, rec, 16, si.st_size) != 16) return;
+        store_index[key] = {store_end, (uint32_t)n};
+        store_end += n;
+    }
+    VkPipelineCache store_cache(const std::vector<uint8_t>& data) const
+    {
+        VkPipelineCacheCreateInfo cci{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO, nullptr, 0, data.size(), data.data()};
+        VkPipelineCache c = VK_NULL_HANDLE;
+        if (vkCreatePipelineCache(dev, &cci, nullptr, &c) == VK_SUCCESS) return c;
+        cci.initialDataSize = 0; cci.pInitialData = nullptr;
+        return vkCreatePipelineCache(dev, &cci, nullptr, &c) == VK_SUCCESS ? c : VK_NULL_HANDLE;
+    }
+    // one pipeline of the pair `key` (0: the shared cache, as without the store)
+    VkPipeline build_stored(const PipeDesc& d, uint64_t key, double* ms) const
+    {
+        if (store_dir.empty() || !key) return build_pipeline(d, ms);
+        std::vector<uint8_t> data = store_get(key);
+        VkPipelineCache c = store_cache(data);
+        if (!c) return build_pipeline(d, ms);
+        VkPipeline p = build_pipeline(d, ms, c);
+        if (p)
+        {   // a build the entry did not cover grew the cache: store the grown entry
+            size_t n = 0;
+            if (vkGetPipelineCacheData(dev, c, &n, nullptr) == VK_SUCCESS && n > data.size())
+            { store_put(key, c); ++(data.empty() ? store_new : store_grown); }
+            else ++store_hits;
+        }
+        vkDestroyPipelineCache(dev, c, nullptr);
         return p;
     }
 
@@ -3187,7 +3313,7 @@ struct Vk
     // FNV_VK_PIPELIST names more list files (comma-separated) to warm from (default: vkpipelines.txt in the game
     // folder, if there is one). FNV_VK_PIPE_ASYNC=1: a draw that needs a
     // pipeline nobody has built skips while the worker builds it (no stall; the object is missing for a few frames).
-    struct PipeJob { std::vector<uint64_t> key; PipeDesc d; bool warm = false; };
+    struct PipeJob { std::vector<uint64_t> key; PipeDesc d; bool warm = false; uint64_t skey = 0; };
     struct PipeRes { std::vector<uint64_t> key; VkPipeline p = VK_NULL_HANDLE; double ms = 0; bool warm = false; };
     std::mutex pj_mx; std::condition_variable pj_cv;
     std::deque<PipeJob> pj_jobs; std::deque<PipeRes> pj_results;
@@ -3201,6 +3327,14 @@ struct Vk
     std::vector<WarmRec> warm;                 // records not yet built (renderer thread)
     size_t warm_cur = 0;
     std::unordered_set<std::string> rec_seen;  // records already in the local list
+    // the GLES program list (glprograms.txt, "G1 <vs sha> <ps sha> <flags>": the shipped cell-tour list) as shader pairs
+    // whose Vulkan modules are compiled at the menu (FNV_VK_GLWARM, default 1): a pipeline first met in play then only
+    // builds the pipeline, its modules come from vkshaders/*.spv
+    struct PairRec { std::string vs, ps; uint64_t retry = 0; };
+    std::vector<PairRec> pair_warm;
+    size_t pair_cur = 0;
+    uint64_t pair_total = 0, pair_done = 0, pair_dropped = 0;
+    bool pair_logged = false;
     uint64_t warm_built = 0, warm_hit = 0, warm_dropped = 0, warm_total = 0, async_skips = 0, async_built = 0, pj_dups = 0;
     double warm_ms = 0, async_ms = 0;
     double warm_t0 = 0, warm_t1 = 0;           // seconds since start: first warm job, list finished
@@ -3222,7 +3356,7 @@ struct Vk
                     j = std::move(pj_jobs.front()); pj_jobs.pop_front();
                 }
                 PipeRes r; r.key = std::move(j.key); r.warm = j.warm;
-                r.p = build_pipeline(j.d, &r.ms);
+                r.p = build_stored(j.d, j.skey, &r.ms);
                 if (r.p && j.warm && prewarm == 2) { vkDestroyPipeline(dev, r.p, nullptr); r.p = VK_NULL_HANDLE; }
                 std::lock_guard<std::mutex> lk(pj_mx);
                 pj_results.push_back(std::move(r));
@@ -3230,12 +3364,12 @@ struct Vk
         });
         pj_thread.detach();
     }
-    void pj_submit(const std::vector<uint64_t>& key, const PipeDesc& d, bool w)
+    void pj_submit(const std::vector<uint64_t>& key, const PipeDesc& d, bool w, uint64_t skey = 0)
     {
         pj_start();
         pj_flight.insert(key);
         std::lock_guard<std::mutex> lk(pj_mx);
-        pj_jobs.push_back(PipeJob{key, d, w});
+        pj_jobs.push_back(PipeJob{key, d, w, skey});
         pj_cv.notify_one();
     }
     // renderer thread, each frame: install finished pipelines
@@ -3352,13 +3486,41 @@ struct Vk
             }
         }
         warm_total = warm.size();
+        const bool glwarm = prewarm && (!getenv("FNV_VK_GLWARM") || atoi(getenv("FNV_VK_GLWARM")));
+        if (glwarm)
+        {
+            const char* g = getenv("FNV_GL_PROGLIST");
+            if (!g) { struct stat st; if (stat("glprograms.txt", &st) == 0) g = "glprograms.txt"; }
+            std::unordered_set<std::string> pairs;
+            for (const WarmRec& w : warm) pairs.insert(w.vs + " " + w.ps);   // their modules come with the pipelines
+            std::string all = g ? g : "";
+            for (size_t a = 0; a < all.size();)
+            {
+                size_t b = all.find(',', a);
+                if (b == std::string::npos) b = all.size();
+                if (FILE* f = b > a ? fopen(all.substr(a, b - a).c_str(), "r") : nullptr)
+                {
+                    char buf[256], vs[64], ps[64]; unsigned fl;
+                    while (fgets(buf, sizeof buf, f))
+                        if (sscanf(buf, "G1 %63s %63s %u", vs, ps, &fl) == 3 && pairs.insert(std::string(vs) + " " + ps).second)
+                            pair_warm.push_back(PairRec{vs, ps});
+                    fclose(f);
+                }
+                a = b + 1;
+            }
+            pair_total = pair_warm.size();
+        }
         {   // the listed shaders not created yet: looked for in the game's shader files on a thread
             std::unordered_set<std::string> need;
             for (const WarmRec& w : warm)
                 for (const std::string* k : {&w.vs, &w.ps})
                     if (!by_sha.count(*k)) need.insert(*k);
+            for (const PairRec& w : pair_warm)
+                for (const std::string* k : {&w.vs, &w.ps})
+                    if (!by_sha.count(*k)) need.insert(*k);
             shsrc_start(need);
         }
+        if (pair_total) vlog("[vk] GLES program list: %llu more shader pairs to compile\n", (unsigned long long)pair_total);
         vlog("[vk] pipeline list: %zu records (%d local, %d from FNV_VK_PIPELIST) to warm, mode %d\n", warm.size(), local, extra, prewarm);
     }
     void record_pipeline(const Shader* vsh, const Shader* psh, const PipeDesc& d)
@@ -3372,9 +3534,41 @@ struct Vk
     }
     // renderer thread, each frame: queue a few listed pipelines whose shaders exist (the game creates its shaders at
     // start-up, so most records resolve during the main menu)
+    // renderer thread, each frame after the pipeline records: a few GLES-list pairs' modules (program_sh compiles them,
+    // asynchronously when sh_async; a pair whose modules are pending comes back later)
+    void pair_step()
+    {
+        if (pair_warm.empty())
+        {
+            if (pair_total && !pair_logged)
+            {
+                pair_logged = true;
+                vlog("[vk] GLES-list shader pairs done at %.1f s: %llu compiled or cached, %llu dropped (shaders not found)\n",
+                     SDL_GetTicks() / 1000.0, (unsigned long long)pair_done, (unsigned long long)pair_dropped);
+            }
+            return;
+        }
+        int looked = 0, made = 0;
+        while (!pair_warm.empty() && looked < 32 && made < 4)
+        {
+            if (pair_cur >= pair_warm.size()) pair_cur = 0;
+            PairRec& w = pair_warm[pair_cur];
+            ++looked;
+            if (w.retry > serial) { ++pair_cur; continue; }
+            auto v = by_sha.find(w.vs), p = by_sha.find(w.ps);
+            Shader* vsh = v != by_sha.end() ? v->second.get() : src_shader(w.vs);
+            Shader* psh = p != by_sha.end() ? p->second.get() : src_shader(w.ps);
+            Program* pr = vsh && psh ? program_sh(vsh, psh) : nullptr;
+            if (pr) { ++pair_done; ++made; w = std::move(pair_warm.back()); pair_warm.pop_back(); continue; }
+            if (serial > 36000 || (vsh && psh && (!vsh->ok || !psh->ok)))
+            { ++pair_dropped; w = std::move(pair_warm.back()); pair_warm.pop_back(); continue; }
+            w.retry = serial + 30; ++pair_cur;
+        }
+    }
     void warm_step()
     {
-        if (warm.empty()) return;
+        if (precompiling) return;
+        if (warm.empty()) { pair_step(); return; }
         int looked = 0, queued = 0;
         std::vector<uint64_t> key;
         while (!warm.empty() && looked < 64 && queued < 8 && pj_flight.size() < 32)
@@ -3400,7 +3594,7 @@ struct Vk
             pipe_key(key, pr, d);
             eds_norm(d);
             if (pipelines.count(key) || pj_flight.count(key)) ++warm_hit;
-            else { if (!warm_t0) warm_t0 = SDL_GetTicks() / 1000.0; pj_submit(key, d, true); ++queued; }
+            else { if (!warm_t0) warm_t0 = SDL_GetTicks() / 1000.0; pj_submit(key, d, true, store_dir.empty() ? 0 : store_key(w.vs, w.ps)); ++queued; }
             w = std::move(warm.back()); warm.pop_back();
         }
     }
@@ -3411,7 +3605,7 @@ struct Vk
         if (vkGetPipelineCacheData(dev, pcache, &n, nullptr) != VK_SUCCESS || !n) return;
         std::vector<uint8_t> d(n);
         if (vkGetPipelineCacheData(dev, pcache, &n, d.data()) != VK_SUCCESS) return;
-        std::string path = cache_dir + "/pipelines.bin", tmp = path + ".tmp";
+        std::string path = cache_dir + pcache_file(), tmp = path + ".tmp";
         if (FILE* f = fopen(tmp.c_str(), "wb"))
         {
             bool w = fwrite(d.data(), 1, n, f) == n;
@@ -3419,6 +3613,260 @@ struct Vk
         }
         saved_pipelines = new_pipelines;
     }
+
+    // ---- the "Compiling shaders" screen (FNV_PRECOMPILE, default 1; needs FNV_VK_PREWARM) -----------------------------
+    // Before the game's first frame, the listed pipelines (vkpipelines.txt, the local pipelines.txt) and the GLES list's
+    // shader pairs whose work is not done yet are compiled on every core but one, with a progress screen: SPIR-V into
+    // vkshaders/*.spv, pipelines into the driver's cache (pipelines.bin; built and destroyed, as FNV_VK_PREWARM=2).
+    // vkshaders/precompiled.txt holds the records done (a hash each) under a stamp of the driver's pipeline-cache UUID
+    // and version: a later start with nothing new shows no screen, a driver update compiles again. The modules made
+    // for it are destroyed afterwards (play makes them again from the .spv files). B (or Escape) skips: what is left
+    // goes to the menu-time warm-up as before.
+    bool precompiling = false;
+    std::string pc_stamp() const
+    {
+        std::string st = "S1 ";
+        char b[8];
+        for (int i = 0; i < VK_UUID_SIZE; ++i) { snprintf(b, sizeof b, "%02x", props.pipelineCacheUUID[i]); st += b; }
+        char t[64];
+        snprintf(t, sizeof t, " %08x %08x %08x", props.driverVersion, props.vendorID, props.deviceID);
+        return st + t;
+    }
+    // the time left from the current phase's own rate (shaders compile far faster than pipelines build: one rate for
+    // both promised 3 minutes where 7 were left on the clone): phase work done / total since phase_t0
+    double phase_t0 = 0; uint64_t phase_base = 0;
+    bool pc_eta = false;   // only in the pipeline phase (the bulk; the shader phase's rate says nothing about it)
+    void pc_screen(const char* title, uint64_t done, uint64_t total, double t0, bool skippable)
+    {
+        char txt[256];
+        double now = SDL_GetTicks() / 1000.0, el = now - t0;
+        if (el < 0.5) return;   // a little work (a few new records): no screen flash
+        int pct = total ? (int)(100 * done / total) : 0;
+        char eta[64] = "";
+        const uint64_t pd = done > phase_base ? done - phase_base : 0;
+        const double pel = now - (phase_t0 ? phase_t0 : t0);
+        if (pc_eta && pd >= 8 && done < total && pel > 2)
+        {
+            double left = pel / pd * (total - done);
+            if (left >= 90) snprintf(eta, sizeof eta, "\nABOUT %d MIN LEFT", (int)(left / 60 + 0.5));
+            else snprintf(eta, sizeof eta, "\nABOUT %d SEC LEFT", (int)left + 1);
+        }
+        snprintf(txt, sizeof txt, "\x05%s\n\n%llu OF %llu  %d%%%s%s", title, (unsigned long long)done, (unsigned long long)total,
+                 pct, eta, skippable ? "\n\nPRESS B TO SKIP" : "");
+        ov_text = txt;
+        present();
+        begin_frame();
+    }
+    // renderer thread, right after vk_create; tick() pumps events and says whether to skip
+    void precompile(bool (*tick)())
+    {
+        if (!prewarm || (getenv("FNV_PRECOMPILE") && !atoi(getenv("FNV_PRECOMPILE")))) return;
+        if (warm.empty() && pair_warm.empty()) return;
+        const std::string list = cache_dir + "/precompiled.txt", stamp = pc_stamp();
+        std::unordered_set<uint64_t> done;
+        struct stat st;
+        bool have_cache = !store_dir.empty() ? !store_index.empty()
+                                             : stat((cache_dir + "/pipelines.bin").c_str(), &st) == 0 && st.st_size > 0;
+        if (FILE* f = have_cache ? fopen(list.c_str(), "r") : nullptr)
+        {
+            char b[256];
+            if (fgets(b, sizeof b, f) && std::string(b).find(stamp) == 0)
+                while (fgets(b, sizeof b, f)) done.insert(strtoull(b, nullptr, 16));
+            fclose(f);
+        }
+        auto rec_h = [](const std::string& line) { return hash64(line); };
+        auto pair_h = [](const PairRec& p) { return hash64(p.vs + " " + p.ps, 0x7f4a7c159e3779b9ull); };
+        // the done ones leave the warm-up lists (their pipelines are in the driver cache, their modules on disk)
+        size_t before = warm.size() + pair_warm.size();
+        warm.erase(std::remove_if(warm.begin(), warm.end(), [&](const WarmRec& w) { return done.count(rec_h(w.line)) > 0; }), warm.end());
+        pair_warm.erase(std::remove_if(pair_warm.begin(), pair_warm.end(), [&](const PairRec& w) { return done.count(pair_h(w)) > 0; }),
+                        pair_warm.end());
+        warm_total = warm.size(); pair_total = pair_warm.size();
+        vlog("[vk] precompile: %zu of %zu listed records done before (%s)\n", before - warm.size() - pair_warm.size(), before,
+             done.empty() ? "none" : "stamp matches");
+        if (warm.empty() && pair_warm.empty()) return;
+        precompiling = true;
+        const double t0 = SDL_GetTicks() / 1000.0;
+        const std::string saved_ov = ov_text;
+        bool skip = false;
+        // 1. the shader bytecode scan of the game files (gfx_shsrc; ~0.1 s): no screen for the first second
+        while (!shsrc_done() && !(skip = tick()))
+        {
+            pc_screen("READING SHADERS", 0, 1, t0, true);
+            SDL_Delay(20);
+        }
+        auto shader_of = [&](const std::string& sha) -> Shader* {
+            auto it = by_sha.find(sha);
+            return it != by_sha.end() ? it->second.get() : src_shader(sha);
+        };
+        {   // nothing whose shaders the files hold: no screen (the rest waits for the game to create its shaders)
+            size_t can = 0;
+            for (const WarmRec& w : warm) can += shader_of(w.vs) && shader_of(w.ps);
+            for (const PairRec& w : pair_warm) can += shader_of(w.vs) && shader_of(w.ps);
+            if (!can && !skip)
+            {
+                vlog("[vk] precompile: nothing to do (%zu records, %zu pairs need shaders the game has not made yet)\n", warm.size(),
+                     pair_warm.size());
+                ov_text = saved_ov; precompiling = false;
+                return;
+            }
+        }
+        // 2. SPIR-V: queue every missing module (program_sh queues them, sh_async), compile on the spare cores
+        std::unordered_set<uint64_t> mods_before;
+        for (auto& kv : modules) mods_before.insert(kv.first);
+        const bool was_async = sh_async;
+        sh_async = true;
+        size_t pend0 = 0;
+        for (const WarmRec& w : warm) if (Shader *v = shader_of(w.vs), *p = shader_of(w.ps); v && p) program_sh(v, p);
+        for (const PairRec& w : pair_warm) if (Shader *v = shader_of(w.vs), *p = shader_of(w.ps); v && p) program_sh(v, p);
+        {
+            std::lock_guard<std::mutex> lk(sh_mx);
+            pend0 = sh_pending.size();
+        }
+        unsigned nthreads = std::max(1u, std::min(8u, std::thread::hardware_concurrency()) - 1);
+        std::atomic<bool> stop{false};
+        std::vector<std::thread> th;
+#ifdef FNV_VK_GLSLANG
+        for (unsigned i = 0; i < nthreads; ++i)
+            th.emplace_back([this, &stop] {
+                for (;;)
+                {
+                    ShJob j;
+                    {
+                        std::lock_guard<std::mutex> lk(sh_mx);
+                        if (stop || sh_jobs.empty()) return;
+                        j = std::move(sh_jobs.front()); sh_jobs.pop_front();
+                    }
+                    sh_do(j);
+                }
+            });
+#endif
+        phase_t0 = SDL_GetTicks() / 1000.0; phase_base = 0;
+        while (!skip && !sh_pending.empty())
+        {
+            collect_shaders();
+            pc_screen("COMPILING SHADERS", pend0 - sh_pending.size(), pend0 + warm.size(), t0, true);   // pipelines follow
+            skip = tick();
+            SDL_Delay(50);
+        }
+        stop = true;
+        for (auto& t : th) t.join();
+        th.clear();
+        collect_shaders();
+        sh_async = was_async;
+        // 3. pipelines: descriptions on this thread (render passes), builds on the spare cores, destroyed when done
+        std::vector<PipeDesc> descs;
+        std::vector<uint64_t> dkeys;   // the store's pair key of each desc
+        std::vector<size_t> owner;   // warm index of each desc
+        std::vector<char> rec_ok(warm.size(), 0), pair_ok(pair_warm.size(), 0);
+        std::vector<uint64_t> key;
+        size_t miss_vs = 0, miss_ps = 0, bad_tr = 0, bad_prog = 0;
+        for (size_t i = 0; i < pair_warm.size() && !skip; ++i)
+        {
+            Shader *v = shader_of(pair_warm[i].vs), *p = shader_of(pair_warm[i].ps);
+            pair_ok[i] = v && p && program_sh(v, p) != nullptr;
+        }
+        for (size_t i = 0; i < warm.size() && !skip; ++i)
+        {
+            WarmRec& w = warm[i];
+            Shader *v = shader_of(w.vs), *p = shader_of(w.ps);
+            Program* pr = v && p ? program_sh(v, p) : nullptr;
+            if (!pr) { ++(!v ? miss_vs : !p ? miss_ps : !v->ok || !p->ok ? bad_tr : bad_prog); continue; }
+            PipeDesc d = w.d;
+            d.vs = pr->vs; d.fs = pr->fs;
+            d.rp = render_pass_fmt(w.fmt, (int)d.ncolor, 0);
+            pipe_key(key, pr, d);
+            eds_norm(d);
+            if (pipelines.count(key)) { rec_ok[i] = 1; continue; }
+            descs.push_back(d); dkeys.push_back(store_dir.empty() ? 0 : store_key(w.vs, w.ps)); owner.push_back(i);
+        }
+        // one job per shader pair: its pipelines in one temporary cache (compiled shaders reused), stored once
+        std::vector<std::vector<size_t>> groups;
+        {
+            std::unordered_map<uint64_t, size_t> gi;
+            for (size_t k = 0; k < descs.size(); ++k)
+            {
+                if (!dkeys[k]) { groups.push_back({k}); continue; }
+                auto it = gi.emplace(dkeys[k], groups.size()).first;
+                if (it->second == groups.size()) groups.emplace_back();
+                groups[it->second].push_back(k);
+            }
+        }
+        std::atomic<size_t> next{0}, built{0};
+        std::vector<char> desc_ok(descs.size(), 0);
+        for (unsigned i = 0; i < nthreads + 1 && !skip; ++i)
+            th.emplace_back([&] {
+                for (;;)
+                {
+                    if (skip_flag.load()) return;
+                    size_t g = next++;
+                    if (g >= groups.size()) return;
+                    const uint64_t key = dkeys[groups[g][0]];
+                    VkPipelineCache c = key ? store_cache(store_get(key)) : VK_NULL_HANDLE;
+                    for (size_t k : groups[g])
+                    {
+                        double ms = 0;
+                        VkPipeline pl = build_pipeline(descs[k], &ms, c);
+                        if (pl) { vkDestroyPipeline(dev, pl, nullptr); desc_ok[k] = 1; }
+                        ++built;
+                    }
+                    if (c) { store_put(key, c); vkDestroyPipelineCache(dev, c, nullptr); }
+                }
+            });
+        phase_t0 = SDL_GetTicks() / 1000.0; phase_base = pend0; pc_eta = true;
+        while (!skip && built.load() < descs.size())
+        {
+            pc_screen("COMPILING SHADERS", pend0 + built.load(), pend0 + descs.size(), t0, true);
+            skip = tick();
+            SDL_Delay(50);
+        }
+        skip_flag = true;
+        for (auto& t : th) t.join();
+        skip_flag = false;
+        new_pipelines += built.load();
+        for (size_t k = 0; k < descs.size(); ++k) if (desc_ok[k]) rec_ok[owner[k]] = 1;
+        // 4. what is done: written down, out of the warm-up lists
+        size_t nrec = 0, npair = 0;
+        for (size_t i = 0; i < warm.size(); ++i) if (rec_ok[i]) { done.insert(rec_h(warm[i].line)); ++nrec; }
+        for (size_t i = 0; i < pair_warm.size(); ++i) if (pair_ok[i]) { done.insert(pair_h(pair_warm[i])); ++npair; }
+        {
+            size_t k = 0;
+            for (size_t i = 0; i < warm.size(); ++i) if (!rec_ok[i]) warm[k++] = std::move(warm[i]);
+            warm.resize(k);
+            k = 0;
+            for (size_t i = 0; i < pair_warm.size(); ++i) if (!pair_ok[i]) pair_warm[k++] = std::move(pair_warm[i]);
+            pair_warm.resize(k);
+        }
+        warm_total = warm.size(); pair_total = pair_warm.size();
+        save_pipeline_cache();
+        std::string tmp = list + ".tmp";
+        if (FILE* f = fopen(tmp.c_str(), "w"))
+        {
+            fprintf(f, "%s\n", stamp.c_str());
+            for (uint64_t h : done) fprintf(f, "%016llx\n", (unsigned long long)h);
+            if (fclose(f) == 0) rename(tmp.c_str(), list.c_str());
+        }
+        // 5. the modules made here go (the game makes its own when it needs them, from the .spv files)
+        std::unordered_set<VkShaderModule> gone;
+        for (auto it = modules.begin(); it != modules.end();)
+        {
+            if (mods_before.count(it->first)) { ++it; continue; }
+            if (it->second) { gone.insert(it->second); vkDestroyShaderModule(dev, it->second, nullptr); }
+            it = modules.erase(it);
+        }
+        for (auto& kv : by_sha) if (gone.count(kv.second->fs)) kv.second->fs = VK_NULL_HANDLE;
+        for (auto it = programs.begin(); it != programs.end();)
+            if (gone.count(it->second.vs) || gone.count(it->second.fs)) it = programs.erase(it); else ++it;
+        vlog("[vk] precompile %s at %.1f s (%.1f s): %llu shaders compiled, %zu pipelines built, %zu records and %zu shader pairs "
+             "done, %zu records and %zu pairs left to the warm-up; %zu modules released\n", skip ? "skipped" : "finished",
+             SDL_GetTicks() / 1000.0, SDL_GetTicks() / 1000.0 - t0, (unsigned long long)pend0, built.load(), nrec, npair,
+             warm.size(), pair_warm.size(), gone.size());
+        vlog("[vk] precompile: records not built: %zu without the vertex shader, %zu without the pixel shader (not in the game's "
+             "shader files), %zu not translated, %zu without modules\n", miss_vs, miss_ps, bad_tr, bad_prog);
+        ov_text = saved_ov;
+        precompiling = false;
+    }
+    std::atomic<bool> skip_flag{false};
 
     void stretch(const uint32_t* w)
     {
@@ -3913,14 +4361,14 @@ struct Vk
         // leading flags: \x01 thermal throttling (red text), \x03 a lowered clock ceiling (amber), \x02 top-left corner (else top centre); '\n' lines
         size_t k = 0;
         bool hot = false, capped = false;
-        ov_left = false; ov_bottom = false;
-        for (; k < ov_text.size() && (ov_text[k] == '\x01' || ov_text[k] == '\x02' || ov_text[k] == '\x03' || ov_text[k] == '\x04'); ++k)
-            (ov_text[k] == '\x01' ? hot : ov_text[k] == '\x03' ? capped : ov_text[k] == '\x04' ? ov_bottom : ov_left) = true;
+        ov_left = false; ov_bottom = false; ov_mid = false;   // \x05: the middle of the screen, larger (the precompile screen)
+        for (; k < ov_text.size() && (ov_text[k] >= '\x01' && ov_text[k] <= '\x05'); ++k)
+            (ov_text[k] == '\x01' ? hot : ov_text[k] == '\x03' ? capped : ov_text[k] == '\x04' ? ov_bottom : ov_text[k] == '\x05' ? ov_mid : ov_left) = true;
         std::vector<std::string> lines(1);
         for (; k < ov_text.size(); ++k) if (ov_text[k] == '\n') lines.emplace_back(); else lines.back() += ov_text[k];
         size_t n = 0;
         for (auto& l : lines) n = std::max(n, l.size());
-        int scale = swap_ext.height >= 400 ? 2 : 1;
+        int scale = (swap_ext.height >= 400 ? 2 : 1) + (ov_mid ? 1 : 0);
         uint32_t ink = hot ? 0xffff3030u : capped ? 0xffffb000u : 0xffffffffu;                           // BGRA bytes (A8R8G8B8)
         uint32_t w = (uint32_t)(((int)n * 6 + 3) * scale), h = (uint32_t)(((int)lines.size() * 9 + 2) * scale);
         std::vector<uint32_t> px((size_t)w * h, 0xff000000u);              // opaque black box, white (or red) text
@@ -3956,7 +4404,7 @@ bool Vk::make_swapchain()
 {
     if (!swap_images.empty()) return true;
     int w = 0, h = 0;
-    SDL_Vulkan_GetDrawableSize(win, &w, &h);
+    drawable_size(win, &w, &h);
     an_link = an_ahb_props && android_sdl::link_connect(w, h);
     swap_fmt = VK_FORMAT_R8G8B8A8_UNORM;
     swap_ext = {(uint32_t)w, (uint32_t)h};
@@ -4022,7 +4470,7 @@ bool Vk::make_swapchain()
             for (auto m : modes)
                 if (m == want && mode == VK_PRESENT_MODE_FIFO_KHR) mode = m;
     VkExtent2D ext = caps.currentExtent;
-    if (ext.width == 0xffffffffu) { int w, h; SDL_Vulkan_GetDrawableSize(win, &w, &h); ext = {(uint32_t)w, (uint32_t)h}; }
+    if (ext.width == 0xffffffffu) { int w, h; drawable_size(win, &w, &h); ext = {(uint32_t)w, (uint32_t)h}; }
     VkSwapchainCreateInfoKHR si{VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR};
     si.surface = surface;
     si.minImageCount = caps.minImageCount + 1 <= (caps.maxImageCount ? caps.maxImageCount : 8) ? caps.minImageCount + 1 : caps.minImageCount;
@@ -4102,7 +4550,13 @@ void Vk::present()
             vkCmdClearColorImage(cb, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &b.subresourceRange);
         }
 #endif
-        if (back)
+        if (precompiling)
+        {   // the precompile screen: black under the overlay (the back buffer holds nothing yet); opaque (kmsgrab
+            // showed alpha-0 black as white)
+            VkClearColorValue black{{0.0f, 0.0f, 0.0f, 1.0f}};
+            vkCmdClearColorImage(cb, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &b.subresourceRange);
+        }
+        else if (back)
         {
             touch(back);
             barrier(cb, back, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
@@ -4130,8 +4584,9 @@ void Vk::present()
                 VkImageBlit bl{};
                 bl.srcSubresource = bl.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
                 bl.srcOffsets[1] = {ow, oh, 1};
-                bl.dstOffsets[0] = {x0, (ov_bottom || g_kb_active) ? (int32_t)swap_ext.height - oh : 0, 0};
-                bl.dstOffsets[1] = {x0 + ow, (ov_bottom || g_kb_active) ? (int32_t)swap_ext.height : oh, 1};
+                int32_t y0 = (ov_bottom || g_kb_active) ? (int32_t)swap_ext.height - oh : ov_mid ? ((int32_t)swap_ext.height - oh) / 2 : 0;
+                bl.dstOffsets[0] = {x0, y0, 0};
+                bl.dstOffsets[1] = {x0 + ow, y0 + oh, 1};
                 vkCmdBlitImage(cb, o->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bl,
                                VK_FILTER_NEAREST);
             }
@@ -4203,6 +4658,9 @@ void Vk::present()
         if (ds_none)
             vlog("[vk] depth passes: %llu load+store, %llu test only, %llu untouched; %llu upgraded mid-pass\n",
                  (unsigned long long)dpass[0], (unsigned long long)dpass[1], (unsigned long long)dpass[2], (unsigned long long)dsplits);
+        if (!store_dir.empty())
+            vlog("[vk] pipeline store: %llu builds from it, %llu new pairs, %llu pairs grown\n", (unsigned long long)store_hits.load(),
+                 (unsigned long long)store_new.load(), (unsigned long long)store_grown.load());
         if (warm_total || async_built || async_skips)
             vlog("[vk] pipeline worker: warm %llu/%llu built (%.0f ms), %llu present, %zu pending; async %llu built (%.0f ms), %llu draws "
                  "skipped; %llu duplicates\n", (unsigned long long)warm_built, (unsigned long long)warm_total, warm_ms,
@@ -4308,28 +4766,78 @@ Vk* vk_create(SDL_Window* win, int window_w, int window_h)
 {
     Vk* v = new Vk;
     v->win = win;
-    gipa = (PFN_vkGetInstanceProcAddr)SDL_Vulkan_GetVkGetInstanceProcAddr();
-    if (!gipa) { vlog("[vk] no Vulkan loader: %s\n", SDL_GetError()); return nullptr; }
-    pvkCreateInstance = (PFN_vkCreateInstance)gipa(VK_NULL_HANDLE, "vkCreateInstance");
+    std::vector<const char*> exts;
     unsigned next = 0;
-    SDL_Vulkan_GetInstanceExtensions(win, &next, nullptr);
-    std::vector<const char*> exts(next);
-    SDL_Vulkan_GetInstanceExtensions(win, &next, exts.data());
+    if (g_vk_headless)
+    {
+        headless_w = window_w; headless_h = window_h;
+        void* lib = dlopen("libvulkan.so.1", RTLD_NOW | RTLD_LOCAL);
+        gipa = lib ? (PFN_vkGetInstanceProcAddr)dlsym(lib, "vkGetInstanceProcAddr") : nullptr;
+        if (!gipa) { vlog("[vk] no Vulkan loader (libvulkan.so.1) for the headless surface\n"); return nullptr; }
+        exts = {"VK_KHR_surface", "VK_EXT_headless_surface"}; next = (unsigned)exts.size();
+    }
+    else
+    {
+        gipa = (PFN_vkGetInstanceProcAddr)SDL_Vulkan_GetVkGetInstanceProcAddr();
+        if (!gipa) { vlog("[vk] no Vulkan loader: %s\n", SDL_GetError()); return nullptr; }
+        SDL_Vulkan_GetInstanceExtensions(win, &next, nullptr);
+        exts.resize(next);
+        SDL_Vulkan_GetInstanceExtensions(win, &next, exts.data());
+    }
+    pvkCreateInstance = (PFN_vkCreateInstance)gipa(VK_NULL_HANDLE, "vkCreateInstance");
     VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO, nullptr, "Fallout: New Vegas", 1, "fnv-handheld", 1, VK_API_VERSION_1_1};
     VkInstanceCreateInfo ici{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, nullptr, 0, &app, 0, nullptr, next, exts.data()};
-    if (!ok(pvkCreateInstance(&ici, nullptr, &v->inst), "vkCreateInstance")) return nullptr;
+    VkResult ir = pvkCreateInstance(&ici, nullptr, &v->inst);
+    if (ir == VK_ERROR_INCOMPATIBLE_DRIVER)
+    {   // the spec lets a Vulkan 1.0 driver refuse apiVersion 1.1 (PanVK on the G31 reports 1.0 but takes 1.1 through
+        // the loader; kept as a fallback); nothing here needs 1.1 (no negative viewports)
+        app.apiVersion = VK_API_VERSION_1_0;
+        ir = pvkCreateInstance(&ici, nullptr, &v->inst);
+        if (ir == VK_SUCCESS) vlog("[vk] Vulkan 1.0 instance (the driver refused 1.1)\n");
+    }
+    if (!ok(ir, "vkCreateInstance")) return nullptr;
 #ifdef FNV_ANDROID   // no surface / swapchain extensions there (frames go to the app as AHardwareBuffers)
 #define VK_LOAD(f) f = (PFN_##f)gipa(v->inst, #f); if (!f && !strstr(#f, "KHR")) { vlog("[vk] missing %s\n", #f); return nullptr; }
 #else
 #define VK_LOAD(f) f = (PFN_##f)gipa(v->inst, #f); if (!f) { vlog("[vk] missing %s\n", #f); return nullptr; }
 #endif
     VK_FUNCS(VK_LOAD)
-    if (!SDL_Vulkan_CreateSurface(win, v->inst, &v->surface)) { vlog("[vk] SDL_Vulkan_CreateSurface: %s\n", SDL_GetError()); return nullptr; }
+    if (g_vk_headless)
+    {
+        auto mk = (PFN_vkCreateHeadlessSurfaceEXT)gipa(v->inst, "vkCreateHeadlessSurfaceEXT");
+        VkHeadlessSurfaceCreateInfoEXT hci{VK_STRUCTURE_TYPE_HEADLESS_SURFACE_CREATE_INFO_EXT};
+        if (!mk || mk(v->inst, &hci, nullptr, &v->surface) != VK_SUCCESS) { vlog("[vk] no headless surface\n"); return nullptr; }
+        vlog("[vk] headless surface %dx%d (SDL offscreen)\n", window_w, window_h);
+    }
+    else if (!SDL_Vulkan_CreateSurface(win, v->inst, &v->surface)) { vlog("[vk] SDL_Vulkan_CreateSurface: %s\n", SDL_GetError()); return nullptr; }
     uint32_t n = 1;
     // a driver that refuses the GPU (PanVK on Bifrost without PAN_I_WANT_A_BROKEN_VULKAN_DRIVER=1) fails here: the
     // count is then not to be trusted, and the caller falls back to GLES
     VkResult er = vkEnumeratePhysicalDevices(v->inst, &n, &v->pd);
     if ((er != VK_SUCCESS && er != VK_INCOMPLETE) || !n || !v->pd) { vlog("[vk] no physical device (%d)\n", (int)er); return nullptr; }
+    if (g_vk_headless)   // (handhelds: the first device, as before) headless: the first that presents there, a discrete GPU first
+    {
+        VkPhysicalDevice all[8]; uint32_t na = 8;
+        vkEnumeratePhysicalDevices(v->inst, &na, all);
+        VkPhysicalDevice pick = VK_NULL_HANDLE; bool pick_discrete = false;
+        for (uint32_t i = 0; i < na; ++i)
+        {
+            VkPhysicalDeviceProperties pp; vkGetPhysicalDeviceProperties(all[i], &pp);
+            uint32_t nqf = 0; vkGetPhysicalDeviceQueueFamilyProperties(all[i], &nqf, nullptr);
+            std::vector<VkQueueFamilyProperties> q(nqf); vkGetPhysicalDeviceQueueFamilyProperties(all[i], &nqf, q.data());
+            bool can = false;
+            for (uint32_t f = 0; f < nqf && !can; ++f)
+            {
+                VkBool32 pr = VK_FALSE; vkGetPhysicalDeviceSurfaceSupportKHR(all[i], f, v->surface, &pr);
+                can = pr && (q[f].queueFlags & VK_QUEUE_GRAPHICS_BIT);
+            }
+            bool disc = pp.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
+            vlog("[vk] device %u: %s, %s, headless present %s\n", i, pp.deviceName, disc ? "discrete" : "other", can ? "yes" : "no");
+            if (can && (!pick || (disc && !pick_discrete))) { pick = all[i]; pick_discrete = disc; }
+        }
+        if (!pick) { vlog("[vk] no device presents to the headless surface\n"); return nullptr; }
+        v->pd = pick;
+    }
     vkGetPhysicalDeviceProperties(v->pd, &v->props);
     vkGetPhysicalDeviceMemoryProperties(v->pd, &v->memprops);
     VkPhysicalDeviceFeatures have{}, want{};
@@ -4585,10 +5093,18 @@ Vk* vk_create(SDL_Window* win, int window_w, int window_h)
         VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1024};
         VkDescriptorPoolCreateInfo pci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0, 256, 1, &ps};
         vkCreateDescriptorPool(v->dev, &pci, nullptr, &v->ubo_pool);
+        if (v->pipe_store)
+        {
+            char b[40];
+            snprintf(b, sizeof b, "/p_%016llx.pack", (unsigned long long)hash64(v->pc_stamp()));
+            v->store_dir = v->cache_dir + b;
+            mkdir(v->cache_dir.c_str(), 0755);
+            v->store_open();
+        }
         v->load_pipe_lists();
         // pipeline cache from the last run
         std::vector<uint8_t> data;
-        if (FILE* f = fopen((v->cache_dir + "/pipelines.bin").c_str(), "rb"))
+        if (FILE* f = fopen((v->cache_dir + v->pcache_file()).c_str(), "rb"))
         {
             fseek(f, 0, SEEK_END);
             long n = ftell(f);
@@ -4726,3 +5242,4 @@ void vk_packet(Vk* v, uint32_t op, const uint32_t* w, uint32_t bytes)
 
 void vk_present(Vk* v) { v->present(); }
 void vk_overlay(Vk* v, const char* text) { v->ov_text = text ? text : ""; }
+void vk_precompile(Vk* v, bool (*tick)()) { v->precompile(tick); }

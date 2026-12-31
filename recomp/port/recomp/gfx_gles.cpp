@@ -35,6 +35,7 @@
 #include <unordered_set>
 #include <mutex>
 #include <thread>
+#include <atomic>
 #include <chrono>
 #include <map>
 #include <memory>
@@ -53,6 +54,7 @@
 bool fnv_fxaa();   // fnv_hooks.cpp: Settings > Display "Anti-aliasing"
 #include "pal_occlusion.h"
 
+const std::vector<uint32_t>* pal_lightcap_twin(const std::string& key);   // pal_d3d9.cpp: a capped-light twin's bytecode
 namespace {
 
 void glog(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
@@ -1545,6 +1547,7 @@ struct Gles
         {   // the game's shader files (gfx_shsrc.h: Skyrim's Shaders.bsa and executable), once their scan is done
             uint32_t stage = 0;
             const std::vector<uint32_t>* c = shsrc_find(sha, &stage);
+            if (!c && (c = pal_lightcap_twin(sha))) stage = 1;   // a capped-light twin (Interior Lighting Fast)
             if (!c) return nullptr;
             ++src_used;
             auto s = make_shader(0, stage, sha, c->data(), (uint32_t)c->size());
@@ -1991,6 +1994,146 @@ struct Gles
             }
             w = std::move(gwarm.back()); gwarm.pop_back();
         }
+    }
+    // ---- the "Compiling shaders" screen (FNV_PRECOMPILE, default 1; needs FNV_SHADER_PREWARM and the binary cache) -----
+    // Before the game's first frame, the listed programs (glprograms.txt, the local programs.txt) whose binaries are
+    // not cached are linked on every core but one (one shared EGL context each) with a progress screen, and deleted:
+    // the binary cache keeps them (its file names hash the sources and the driver, so a driver update compiles again).
+    // Records whose shaders the game files do not hold stay with the menu-time warm-up. B (or Escape) skips.
+    void pc_screen(const char* title, uint64_t done, uint64_t total, double t0, void (*swap)())
+    {
+        double el = gfx_now_ms() / 1000.0 - t0;
+        if (el < 0.5) return;   // a little work: no screen flash
+        char eta[64] = "", txt[256];
+        if (done >= 8 && done < total && el > 2)
+        {
+            double left = el / done * (total - done);
+            if (left >= 90) snprintf(eta, sizeof eta, "\nABOUT %d MIN LEFT", (int)(left / 60 + 0.5));
+            else snprintf(eta, sizeof eta, "\nABOUT %d SEC LEFT", (int)left + 1);
+        }
+        snprintf(txt, sizeof txt, "\x05%s\n\n%llu OF %llu  %d%%%s\n\nPRESS B TO SKIP", title, (unsigned long long)done,
+                 (unsigned long long)total, total ? (int)(100 * done / total) : 0, eta);
+        ov_text = txt;
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, read_fbo);
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
+        set_enable(GL_SCISSOR_TEST, 0, gs.scissor);
+        if (gs.cmask != 15) { glColorMask(1, 1, 1, 1); gs.cmask = 15; }
+        glClearColor(0, 0, 0, 1);
+        glClear(GL_COLOR_BUFFER_BIT);
+        draw_overlay();
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        cur_fbo = ~0u;
+        static const char* shot = getenv("FNV_PRECOMPILE_SHOT");   // debugging: the screen at ~25% to a PPM file
+        static bool shot_done = false;
+        if (shot && !shot_done && total && done * 4 >= total)
+        {
+            shot_done = true;
+            std::vector<uint8_t> px((size_t)win_w * win_h * 4);
+            glReadPixels(0, 0, win_w, win_h, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
+            if (FILE* f = fopen(shot, "wb"))
+            {
+                fprintf(f, "P6\n%d %d\n255\n", win_w, win_h);
+                for (int y = win_h - 1; y >= 0; --y)
+                    for (int x = 0; x < win_w; ++x) fwrite(&px[((size_t)y * win_w + x) * 4], 1, 3, f);
+                fclose(f);
+            }
+        }
+        swap();
+    }
+    void precompile(bool (*tick)(), void (*swap)())
+    {
+        if (!gprewarm || (getenv("FNV_PRECOMPILE") && !atoi(getenv("FNV_PRECOMPILE")))) return;
+        if (!glist_loaded) load_program_list();
+        if (gwarm.empty()) return;
+        const double t0 = gfx_now_ms() / 1000.0;
+        const std::string saved_ov = ov_text;
+        bool skip = false;
+        while (!shsrc_done() && !(skip = tick())) { pc_screen("READING SHADERS", 0, 1, t0, swap); usleep(20000); }
+        // what is left: resolvable records without a cached binary
+        std::vector<Job> todo;
+        std::vector<WarmRec> todo_rec;   // the record of each job (a skip hands the unbuilt back to the warm-up)
+        size_t cached = 0, unresolved = 0;
+        std::vector<WarmRec> keep;
+        for (WarmRec& w : gwarm)
+        {
+            Shader* vsh = warm_shader(w.vs); Shader* psh = warm_shader(w.ps);
+            if (!vsh || !psh || !vsh->ok || !psh->ok) { ++unresolved; keep.push_back(std::move(w)); continue; }
+            std::string vsrc, fsrc;
+            program_sources(vsh, psh, w.flags & 1, (w.flags >> 1) & 1, (int)(w.flags >> 2), vsrc, fsrc);
+            struct stat st;
+            if (stat(cache_path(vsrc, fsrc).c_str(), &st) == 0) { ++cached; continue; }
+            todo.push_back({0, std::move(vsrc), std::move(fsrc), 0});
+            todo_rec.push_back(w);
+        }
+        gwarm.swap(keep);   // the unresolved stay for the menu-time warm-up (the game may create their shaders)
+        glog("[gfx] precompile: %zu programs to link, %zu cached, %zu need shaders the game has not made yet\n", todo.size(), cached,
+             unresolved);
+        if (todo.empty() || skip) { ov_text = saved_ov; return; }
+        EGLDisplay dpy = eglGetCurrentDisplay();
+        EGLContext main_ctx = eglGetCurrentContext();
+        EGLint cfg_id = 0, n = 0;
+        eglQueryContext(dpy, main_ctx, EGL_CONFIG_ID, &cfg_id);
+        EGLint want[] = {EGL_CONFIG_ID, cfg_id, EGL_NONE};
+        EGLConfig cfg;
+        const char* ext = eglQueryString(dpy, EGL_EXTENSIONS);
+        const bool surfaceless = ext && strstr(ext, "EGL_KHR_surfaceless_context");
+        unsigned nthreads = std::max(1u, std::min(8u, std::thread::hardware_concurrency()) - 1);
+        std::atomic<size_t> next{0}, built{0};
+        std::atomic<bool> stop{false};
+        std::vector<std::thread> th;
+        if (eglChooseConfig(dpy, want, &cfg, 1, &n) && n > 0)
+            for (unsigned i = 0; i < nthreads; ++i)
+            {
+                EGLint attrs[] = {EGL_CONTEXT_CLIENT_VERSION, 3, EGL_NONE};
+                EGLContext ctx = eglCreateContext(dpy, cfg, main_ctx, attrs);
+                if (ctx == EGL_NO_CONTEXT) break;
+                EGLSurface surf = EGL_NO_SURFACE;
+                if (!surfaceless)
+                {
+                    EGLint pa[] = {EGL_SURFACE_TYPE, EGL_PBUFFER_BIT, EGL_RENDERABLE_TYPE, 0x40 /*EGL_OPENGL_ES3_BIT*/, EGL_NONE};
+                    EGLConfig pc;
+                    EGLint sa[] = {EGL_WIDTH, 1, EGL_HEIGHT, 1, EGL_NONE};
+                    if (eglChooseConfig(dpy, pa, &pc, 1, &n) && n > 0) surf = eglCreatePbufferSurface(dpy, pc, sa);
+                    if (surf == EGL_NO_SURFACE) { eglDestroyContext(dpy, ctx); break; }
+                }
+                th.emplace_back([&, ctx, surf] {
+                    if (eglMakeCurrent(dpy, surf, surf, ctx))
+                        for (;;)
+                        {
+                            if (stop.load()) break;
+                            size_t k = next++;
+                            if (k >= todo.size()) break;
+                            if (GLuint p = cached_program(todo[k].vsrc, todo[k].fsrc)) glDeleteProgram(p);
+                            ++built;
+                        }
+                    eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+                    eglDestroyContext(dpy, ctx);
+                    if (surf != EGL_NO_SURFACE) eglDestroySurface(dpy, surf);
+                });
+            }
+        if (th.empty())
+        {   // no extra context: link here, a screen update between programs
+            for (size_t k = 0; k < todo.size() && !skip; ++k)
+            {
+                if (GLuint p = cached_program(todo[k].vsrc, todo[k].fsrc)) glDeleteProgram(p);
+                ++built;
+                pc_screen("COMPILING SHADERS", built.load(), todo.size(), t0, swap);
+                skip = tick();
+            }
+        }
+        while (!th.empty() && !skip && built.load() < todo.size())
+        {
+            pc_screen("COMPILING SHADERS", built.load(), todo.size(), t0, swap);
+            skip = tick();
+            usleep(50000);
+        }
+        stop = true;
+        for (auto& t : th) t.join();
+        if (skip)   // the ones not started go back to the menu-time warm-up
+            for (size_t k = std::min(next.load(), todo.size()); k < todo.size(); ++k) gwarm.push_back(todo_rec[k]);
+        glog("[gfx] precompile %s after %.1f s: %zu of %zu programs linked on %zu threads\n", skip ? "skipped" : "finished",
+             gfx_now_ms() / 1000.0 - t0, built.load(), todo.size(), th.size());
+        ov_text = saved_ov;
     }
     GLuint cached_program(const std::string& vsrc, const std::string& fsrc)
     {
@@ -3657,7 +3800,7 @@ struct Gles
     std::string ov_text, ov_drawn;
     GLuint ov_tex = 0;
     int ov_w = 0, ov_h = 0;
-    bool ov_left = false, ov_bottom = false;   // overlay in the bottom centre (text flag \x04)
+    bool ov_left = false, ov_bottom = false, ov_mid = false;   // overlay in the bottom centre (text flag \x04)
     static const uint8_t* glyph(char c)
     {
         static const uint8_t digits[10][7] = {
@@ -3709,9 +3852,10 @@ struct Gles
             // leading flags: \x01 thermal throttling (red text), \x03 a lowered clock ceiling (amber), \x02 top-left corner (else top centre); '\n' lines
             size_t k = 0;
             bool hot = false, capped = false;
-            ov_left = false; ov_bottom = false;
-            for (; k < ov_text.size() && (ov_text[k] == '\x01' || ov_text[k] == '\x02' || ov_text[k] == '\x03' || ov_text[k] == '\x04'); ++k)
-                (ov_text[k] == '\x01' ? hot : ov_text[k] == '\x03' ? capped : ov_text[k] == '\x04' ? ov_bottom : ov_left) = true;
+            ov_left = false; ov_bottom = false; ov_mid = false;   // \x05: the middle, larger (the precompile screen)
+            for (; k < ov_text.size() && ov_text[k] >= '\x01' && ov_text[k] <= '\x05'; ++k)
+                (ov_text[k] == '\x01' ? hot : ov_text[k] == '\x03' ? capped : ov_text[k] == '\x04' ? ov_bottom : ov_text[k] == '\x05' ? ov_mid : ov_left) = true;
+            if (ov_mid) scale += 1;
             std::vector<std::string> lines(1);
             for (; k < ov_text.size(); ++k) if (ov_text[k] == '\n') lines.emplace_back(); else lines.back() += ov_text[k];
             size_t n = 0;
@@ -3740,7 +3884,7 @@ struct Gles
             unit_tex[0] = 0;                                               // unit 0's binding changed behind the cache
         }
         glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, ov_tex, 0);
-        int x0 = ov_left ? 0 : (win_w - ov_w) / 2, top = ov_bottom ? ov_h : win_h;   // GL window origin: bottom left
+        int x0 = ov_left ? 0 : (win_w - ov_w) / 2, top = ov_bottom ? ov_h : ov_mid ? (win_h + ov_h) / 2 : win_h;   // GL origin: bottom left
         glBlitFramebuffer(0, 0, ov_w, ov_h, x0, top, x0 + ov_w, top - ov_h, GL_COLOR_BUFFER_BIT, GL_NEAREST);
     }
 
@@ -4234,3 +4378,4 @@ Gles* gles_create(int w, int h)
 void gles_packet(Gles* g, uint32_t op, const uint32_t* p, uint32_t bytes) { g->packet(op, p, bytes); }
 void gles_present(Gles* g) { g->present(); }
 void gles_overlay(Gles* g, const char* text) { g->ov_text = text; }
+void gles_precompile(Gles* g, bool (*tick)(), void (*swap)()) { g->precompile(tick, swap); }

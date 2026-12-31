@@ -393,6 +393,23 @@ pipeline cache, 75 pipelines 5.4 s on the renderer -> 21 ms with the list (warm-
 after a shader change (old cache), 114 pipelines 4.8 s -> 55 ms. `FNV_VK_VARY_MEDIUMP=1` (16-bit vertex outputs for
 half-precision pixel shaders) measured no difference on the Strip and stays off.
 
+**"Compiling shaders" screen and pipeline store** (`gfx_vk.cpp`, `gfx_gles.cpp`; `FNV_PRECOMPILE`, default 1): before
+the renderer reads its first packet, both renderers compile what `vkpipelines.txt` / `glprograms.txt` name and is not
+done yet, on every core but one, under a full-screen count and ETA; B or Escape skips (the rest goes to the menu-time
+warm-up). Nothing is drawn under 0.5 s. Done records go to `vkshaders/precompiled.txt` under the driver's
+pipeline-cache UUID + version (a driver update compiles again). Vulkan keeps the driver-cache data per shader pair in
+an append-only `vkshaders/p_<stamp>.pack` + `.idx` (`FNV_VK_PIPESTORE`, default 1) instead of one shared
+`pipelines.bin` held in memory; Interior Lighting's 2-light twin shaders resolve through `pal_lightcap_twin`. Cold
+compile, Skyrim: RG35XX Pro 241 s (Vulkan), R36S clone 499 s (Vulkan) / 688 s (GLES).
+
+**Skyrim runtime fixes from the private tree (2026-12-31 sync):** IOManager try-insert (0x00af8870) writes the old
+task state back with a CAS (`recomp/tools/recomp.py` TES5_AFTER 0xaf894c: a finished IO task put back to "running"
+hung the game); Havok frame time 0x00d0db50 simulates the whole frame in up to `FNV_HAVOK_STEPS` (8) steps instead
+of 3 steps and a debt; no actor/animation throttling while a cart is loaded (tether 0x00581690); native 0x00458550,
+0x004c1570, 0x0064bbc0 and the spline helpers 0x00e06850 / 0x00e069d0 (bit-exact, `*_CHECK=1` compares with the
+lifted code, `FNV_FAST_*=0` / `FNV_SPLINE_NATIVE=0` turn them off); XAudio2 mixes source voices in runs per buffer
+(bit-identical; `FNV_XAUDIO_REF=1` the old path).
+
 **GLES program list and warm-up** (the same idea for GL, `gfx_gles.cpp`): each linked program is appended to
 `<shadercache>/programs.txt` (`G1 <vs sha> <ps sha> <flags>`: alpha test, occlusion count, blend drop). At start the
 listed programs whose binaries are not cached are linked on the async shader context, behind the draws' own programs,

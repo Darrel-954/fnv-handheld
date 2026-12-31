@@ -119,6 +119,15 @@ if GFX and ANDROID:   # the front end over port/recomp/android_sdl (EGL, no SDL)
 elif GFX and X64:
     CFLAGS += ['-DFNV_GFX=1', '-isystem', '/usr/include/SDL2']   # (not -isystem /usr/include: breaks libstdc++'s include_next)
     CFLAGS += ['-isystem', str(Path(os.environ.get('FNV_VULKAN_HEADERS', ROOT.parent / 'dl/Vulkan-Headers/include')))]
+    # FNV_X64_VK=1 (opt-in; the Vulkan pipeline tour on another PC): the Vulkan renderer's GLSL -> SPIR-V compiler,
+    # static glslang + SPIRV-Tools from sysroot-x86_64-vk (tools/fetch_vk_sysroot.py --arch amd64: Debian's generic
+    # x86-64 builds; this PC's own packages are x86-64-v4 and die on older CPUs), and glibc_x64_compat.h (math
+    # functions pinned to their old symbol versions: runs on a distribution one glibc release behind). Without it the
+    # x86_64 renderer only uses SPIR-V already in its disk cache.
+    X64_VK = Path(os.environ.get('FNV_X64_VK_SYSROOT', ROOT.parent / 'sysroot-x86_64-vk'))
+    if os.environ.get('FNV_X64_VK') == '1' and (X64_VK / 'lib/libglslang.a').exists():
+        FILE_CFLAGS['gfx_vk.cpp'] = ['-DFNV_VK_GLSLANG=1', '-isystem', str(X64_VK / 'include')]
+        CFLAGS += ['-include', str(ROOT / 'port/recomp/glibc_x64_compat.h')]
 elif GFX:
     CFLAGS += ['-DFNV_GFX=1', '-isystem', str(GFX_SYSROOT / 'include'), '-isystem', str(GFX_SYSROOT / 'include/SDL2')]
     # Vulkan renderer (gfx_vk.cpp): Khronos headers only; libvulkan.so.1 is loaded at run time through SDL
@@ -130,6 +139,7 @@ elif GFX:
     VK_GLSLANG = AARCH64 and (VK_SYSROOT / 'lib/libglslang.a').exists()
     if VK_GLSLANG:     # per-file flags: the other objects' keys stay as they were
         FILE_CFLAGS['gfx_vk.cpp'] = ['-DFNV_VK_GLSLANG=1', '-isystem', str(VK_SYSROOT / 'include')]
+
     if any(p.parent == ETCPAK for p in EXTRA_SRCS):
         CFLAGS += ['-DFNV_ETCPAK=1', '-isystem', str(ETCPAK)]
 if MESHOPT_SRCS:     # per-file: the lifted shards' keys stay as they were
@@ -188,6 +198,10 @@ if GFX and ANDROID:
                     '-lSPIRV-Tools-opt', '-lSPIRV-Tools']
 elif GFX and X64:
     LDFLAGS += ['-lSDL2', '-lEGL', '-lGLESv2']
+    if 'gfx_vk.cpp' in FILE_CFLAGS:
+        LDFLAGS += ['-L' + str(X64_VK / 'lib'), '-Wl,-Bstatic', '-lglslang', '-lSPIRV', '-lMachineIndependent',
+                    '-lGenericCodeGen', '-lOSDependent', '-lOGLCompiler', '-lglslang-default-resource-limits',
+                    '-lSPIRV-Tools-opt', '-lSPIRV-Tools', '-Wl,-Bdynamic']
 elif GFX:
     LDFLAGS += ['-L' + str(GFX_SYSROOT / 'lib'), '-Wl,-rpath-link,' + str(GFX_SYSROOT / 'lib'),
                 '-Wl,--allow-shlib-undefined', '-lSDL2', '-lEGL', '-lGLESv2']

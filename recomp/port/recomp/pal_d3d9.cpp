@@ -2807,3 +2807,28 @@ void pal_d3dx_load_surface_from_memory(FnvCpu& s) { d3dx_load_surface_from_memor
 
 // the OP_CREATE_SHADER key, for the warm-up's scan of the game's shader files (gfx_shsrc.cpp)
 void pal_sha1(const uint8_t* p, uint32_t n, uint32_t out[5]) { sha1(p, n, out); }
+// a capped-light twin's bytecode by its own SHA-1 key (the precompile screen asks for the twins its list names: they
+// are made here from the game's shaders, so gfx_shsrc's scan of the files never finds them); null if none
+const std::vector<uint32_t>* pal_lightcap_twin(const std::string& key)
+{
+#ifdef FNV_GAME_TES5
+    static std::unordered_map<std::string, const std::vector<uint32_t>*> by_key;
+    static std::once_flag once;
+    std::call_once(once, [] {
+        if (auto* lc = lightcap_map())
+            for (auto& kv : *lc)
+            {
+                uint32_t h[5];
+                sha1((const uint8_t*)kv.second.data(), (uint32_t)kv.second.size() * 4, h);
+                char k[48];
+                snprintf(k, sizeof k, "%08x%08x%08x%08x%08x", h[0], h[1], h[2], h[3], h[4]);
+                by_key[k] = &kv.second;
+            }
+    });
+    auto it = by_key.find(key);
+    return it != by_key.end() ? it->second : nullptr;
+#else
+    (void)key;
+    return nullptr;
+#endif
+}

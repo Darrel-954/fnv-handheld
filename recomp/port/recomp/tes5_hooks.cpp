@@ -1,3 +1,4 @@
+#include <thread>
 // Skyrim (FNV_GAME=tes5, TESV.exe 2011 edition, final 2013 patch; feasibility test 2026-12-22): the engine hooks for
 // TESV.exe, the counterpart of fnv_hooks.cpp / fo3_hooks.cpp. None yet: the runtime symbols the PAL and host expect
 // from the other games' hooks get neutral definitions here.
@@ -64,7 +65,7 @@ void set(const char* key, const char* value)
 volatile bool g_fnv_mem_pressure = false;
 void animpar_flush() {}
 void packmt_present() {}
-void texpool_present();   // after fpsopt below: Havok's step follows the FPS cap
+void texpool_present();
 int fnv_imagespace_mode() { return 0; }
 PalHiZ g_pal_hiz;
 bool g_pal_occlusion = false;
@@ -88,23 +89,6 @@ int cap()
     return c;
 }
 void set_cap(int c) { g_cap.store(c, std::memory_order_relaxed); char b[12]; snprintf(b, sizeof b, "%d", c); portini::set("fpscap", b); }
-// Havok's fixed step (fMaxTime:HAVOK, the Setting at 0x012d19e4, its float at +4, read every step: 0x007474b4,
-// 0x00d0f74e): 1/60 s by default, and above 60 fps the physics misbehave. With a cap above 60 (or none, on a display
-// faster than 60 Hz) the step follows the frame rate, the usual fix; back to the game's value at 60 and below.
-void havok_step(int fps)
-{
-    static uint32_t orig;
-    static bool set;
-    const int rate = fps > 0 ? fps : pal_display_hz();
-    if (rate > 60)
-    {
-        float f = 1.0f / (float)rate;
-        uint32_t u; memcpy(&u, &f, 4);
-        if (!set) { orig = M32(0x012d19e8u); set = true; }
-        if (M32(0x012d19e8u) != u) M32(0x012d19e8u) = u;
-    }
-    else if (set) { M32(0x012d19e8u) = orig; set = false; }
-}
 }  // namespace fpsopt
 int fnv_fps_cap()
 {
@@ -123,8 +107,6 @@ void texpool_present()
         const char* v = portini::get("texsize");
         g_pal_tex_pool.store(v && !strcmp(v, "large") ? 0u : v && !strcmp(v, "medium") ? 1u : 2u, std::memory_order_relaxed);
     }
-    static const bool menu = !getenv("FNV_FPS_CAP") && !getenv("FNV_BENCH") && !getenv("FNV_HEADLESS");
-    if (menu) fpsopt::havok_step(fpsopt::cap());
 }
 bool fnv_fps_counter()
 {
@@ -872,6 +854,137 @@ void f_00ace100(FnvCpu& s)
     }
     s.eax = o;
     s.esp += 8;   // ret 4
+}
+
+// ---- vector blend (0x004c1570, thiscall(this, out*, uint16 index), ret 8) ---------------------------------------------
+// Picks three vec3s from the array at this+8 by the record's three words (record = this+0x14 + index*16) and writes
+// out[i] = ((p1[i] + p0[i]) + p2[i]) * [0x1087c4c], each step rounded to float32 as the x87 stores did.
+// FNV_FAST_4C1570=0: lifted; FNV_FAST_4C1570_CHECK=1: native vs lifted output bits compared.
+void f_004c1570_orig(FnvCpu& s);
+namespace fast4c1570
+{
+const bool on = !(getenv("FNV_FAST_4C1570") && !atoi(getenv("FNV_FAST_4C1570")));
+const bool check = getenv("FNV_FAST_4C1570_CHECK") && atoi(getenv("FNV_FAST_4C1570_CHECK"));
+uint32_t n_checked = 0, n_bad = 0;
+inline void blend(uint32_t self, uint32_t out, uint32_t idx)
+{
+    const uint32_t rec = M32(self + 0x14) + idx * 16;
+    const uint32_t base = M32(self + 0x8);
+    const uint32_t p[3] = {base + 12u * M16(rec), base + 12u * M16(rec + 2), base + 12u * M16(rec + 4)};
+    const float c = LF32(0x1087c4cu);
+    for (int i = 0; i < 3; ++i)
+    {
+        const float v = (LF32(p[1] + 4 * i) + LF32(p[0] + 4 * i)) + LF32(p[2] + 4 * i);
+        MF(out + 4 * i) = v * c;
+    }
+}
+}  // namespace fast4c1570
+void f_004c1570(FnvCpu& s)
+{
+    if (!fast4c1570::on) { f_004c1570_orig(s); return; }
+    const uint32_t self = s.ecx, out = M32(s.esp + 4), idx = M16(s.esp + 8);
+    if (!fast4c1570::check)
+    {
+        fast4c1570::blend(self, out, idx);
+        s.eax = out;       // the lifted code leaves eax = out (loaded at 004c15a0); callers use it
+        s.esp += 12;       // ret 8
+        return;
+    }
+    uint32_t pre[3] = {M32(out), M32(out + 4), M32(out + 8)};
+    fast4c1570::blend(self, out, idx);
+    uint32_t nat[3] = {M32(out), M32(out + 4), M32(out + 8)};
+    M32(out) = pre[0]; M32(out + 4) = pre[1]; M32(out + 8) = pre[2];
+    const uint32_t esp0 = s.esp, ecx0 = s.ecx;
+    f_004c1570_orig(s);
+    ++fast4c1570::n_checked;
+    if (M32(out) != nat[0] || M32(out + 4) != nat[1] || M32(out + 8) != nat[2])
+    {
+        if (++fast4c1570::n_bad <= 20)
+        {
+            char b[200];
+            snprintf(b, sizeof b, "[fast4c1570] mismatch self=%08x out=%08x idx=%u: native %08x %08x %08x; lifted %08x %08x %08x (%u of %u)\n",
+                     self, out, idx, nat[0], nat[1], nat[2], M32(out), M32(out + 4), M32(out + 8),
+                     fast4c1570::n_bad, fast4c1570::n_checked);
+            fnv_host_log(b);
+        }
+    }
+    if (fast4c1570::n_checked % 2000000 == 0)
+    {
+        char b[120];
+        snprintf(b, sizeof b, "[fast4c1570] %u calls checked, %u mismatches\n", fast4c1570::n_checked, fast4c1570::n_bad);
+        fnv_host_log(b);
+    }
+    s.esp = esp0 + 12;   // orig already added 8 (ret 8); restore to the native convention
+    s.ecx = ecx0;
+}
+
+// ---- hash-table lookup (0x00458550, thiscall(this, table, mask, key_ptr, out*), ret 0x10) -------------------------------
+// Bucket = table + 12 * ((this[1] - 1) & mask); walk the chain at bucket+8 comparing node[0] to **key_ptr until a
+// match (write node[4] to *out, return 1) or the chain ends at this[4] / an empty bucket (return 0).
+// FNV_FAST_458550=0: lifted; FNV_FAST_458550_CHECK=1: native vs lifted eax/out compared.
+void f_00458550_orig(FnvCpu& s);
+namespace fast458550
+{
+const bool on = !(getenv("FNV_FAST_458550") && !atoi(getenv("FNV_FAST_458550")));
+const bool check = getenv("FNV_FAST_458550_CHECK") && atoi(getenv("FNV_FAST_458550_CHECK"));
+uint32_t n_checked = 0, n_bad = 0;
+// Returns the low byte for eax; edx/ecx end-state mimics the lifted body (callers reuse eax's upper bytes).
+inline uint32_t lookup(uint32_t self, uint32_t table, uint32_t mask, uint32_t key_ptr, uint32_t out, uint32_t& edx, uint32_t& ecx)
+{
+    if (table == 0) return 0;
+    uint32_t node = table + 12u * ((M32(self + 4) - 1) & mask);
+    edx = node;
+    if (M32(node + 8) == 0) return 0;
+    const uint32_t key = M32(key_ptr);   // arg3 points directly at the key value
+    for (;;)
+    {
+        if (M32(node) == key) { M32(out) = M32(node + 4); ecx = out; edx = node; return 1; }
+        node = M32(node + 8);
+        edx = node;
+        if (node == M32(self + 0x10)) return 0;
+    }
+}
+}  // namespace fast458550
+void f_00458550(FnvCpu& s)
+{
+    if (!fast458550::on) { f_00458550_orig(s); return; }
+    const uint32_t self = s.ecx, table = M32(s.esp + 4), mask = M32(s.esp + 8), key_ptr = M32(s.esp + 12), out = M32(s.esp + 16);
+    if (!fast458550::check)
+    {
+        uint32_t edx = s.edx, ecx = s.ecx;
+        const uint32_t r = fast458550::lookup(self, table, mask, key_ptr, out, edx, ecx);
+        s.eax = (s.eax & ~0xffu) | r;   // only al is set by the lifted body
+        s.edx = edx; s.ecx = ecx;
+        s.esp += 20;   // ret 0x10
+        return;
+    }
+    const uint32_t pre_out = M32(out), pre_eax = s.eax, pre_edx = s.edx, pre_ecx = s.ecx;
+    uint32_t edx = pre_edx, ecx = pre_ecx;
+    const uint32_t nat = fast458550::lookup(self, table, mask, key_ptr, out, edx, ecx);
+    const uint32_t nat_out = M32(out), nat_eax = (pre_eax & ~0xffu) | nat;
+    M32(out) = pre_out;
+    s.eax = pre_eax; s.edx = pre_edx; s.ecx = pre_ecx;
+    const uint32_t esp0 = s.esp, ecx0 = s.ecx;
+    f_00458550_orig(s);
+    ++fast458550::n_checked;
+    if ((s.eax & 0xffu) != nat || M32(out) != nat_out)
+    {
+        if (++fast458550::n_bad <= 20)
+        {
+            char b[200];
+            snprintf(b, sizeof b, "[fast458550] mismatch self=%08x table=%08x mask=%08x key_ptr=%08x out=%08x: native al=%u out=%08x; lifted al=%u out=%08x (%u of %u)\n",
+                     self, table, mask, key_ptr, out, nat, nat_out, s.eax & 0xffu, M32(out), fast458550::n_bad, fast458550::n_checked);
+            fnv_host_log(b);
+        }
+    }
+    if (fast458550::n_checked % 2000000 == 0)
+    {
+        char b[120];
+        snprintf(b, sizeof b, "[fast458550] %u calls checked, %u mismatches\n", fast458550::n_checked, fast458550::n_bad);
+        fnv_host_log(b);
+    }
+    s.esp = esp0 + 20;   // orig already added 0x10 (ret 0x10); restore to the native convention
+    s.ecx = ecx0;
 }
 
 // ---- the culler's other Process (0x00b07f40, thiscall(object), ret 4): same tests -------------------------------------
@@ -1779,6 +1892,7 @@ std::atomic<uint32_t> calls{0}, skipped{0}, kept_coll{0};
 uint32_t last_report;
 }
 void f_00c6c140_orig(FnvCpu& s);
+namespace actthr { bool cart_loaded(); }   // below
 void f_00c6c140(FnvCpu& s)
 {
     if (animthr::iv > 0.f && animthr::in_cell)
@@ -1808,7 +1922,7 @@ void f_00c6c140(FnvCpu& s)
             {
                 const float now = LF32(ud), last = e->t.load(std::memory_order_relaxed);
                 if (!(now > 1.f) || now < last) e->t.store(now, std::memory_order_relaxed);
-                else if (now - last < animthr::iv && animthr::offscreen_or_far(node))
+                else if (now - last < animthr::iv && !actthr::cart_loaded() && animthr::offscreen_or_far(node))
                 {
                     animthr::skipped.fetch_add(1, std::memory_order_relaxed);
                     if (animthr::lg)
@@ -1876,12 +1990,40 @@ namespace actthr
 const float iv = [] { const char* e = getenv("FNV_ACTOR_THROTTLE"); float hz = e ? (float)atof(e) : 10.f; return hz > 0.f ? 1.f / hz : 0.f; }();
 std::atomic<uint32_t> calls{0}, skipped{0}, skipped_occ{0};
 uint32_t last_report = 0;
+// While a cart is loaded nothing is throttled, here or in animthr (issue #4, 2026-12-29). The cart hangs from a keyframed
+// body that follows the horse's skeleton, and the driver's and passengers' bodies follow theirs inside it: at 10 updates a
+// second they moved in jumps and threw the cart over (30-60 fps, the horses behind the camera in the intro: within 2 s;
+// horses alone, or everyone within 800 units, exempt: still now and then). Horses are noted at 0x00581690, the only
+// place that tethers one, by form ID; a cart is loaded while one of them asked for an update in the last second.
+std::atomic<uint32_t> cart_horse[32];
+std::atomic<float> cart_seen{-1e9f};
+void add_cart_horse(uint32_t id)
+{
+    static uint32_t n = 0;           // script thread, one at a time
+    cart_seen.store((float)fnv_host_elapsed());
+    for (auto& e : cart_horse) if (e.load(std::memory_order_relaxed) == id) return;
+    cart_horse[n++ % 32].store(id, std::memory_order_relaxed);
+}
+bool cart_loaded() { return (float)fnv_host_elapsed() - cart_seen.load(std::memory_order_relaxed) < 1.f; }
+bool cart_near(uint32_t ref)         // an actor's update call: note a cart horse
+{
+    static const bool off = getenv("FNV_CART_EXEMPT") && !atoi(getenv("FNV_CART_EXEMPT"));   // tests: the old behaviour
+    if (off || !cart_horse[0].load(std::memory_order_relaxed)) return false;
+    const uint32_t id = M32(ref + 0xc);
+    for (auto& e : cart_horse)
+    {
+        const uint32_t v = e.load(std::memory_order_relaxed);
+        if (!v) break;
+        if (v == id) { cart_seen.store((float)fnv_host_elapsed(), std::memory_order_relaxed); return true; }
+    }
+    return cart_loaded();
+}
 }
 void f_006aec80_orig(FnvCpu& s);
 void f_006aec80(FnvCpu& s)   // per-actor 3D update if marked (thiscall, returns al = updated)
 {
     const uint32_t ref = s.ecx;
-    if (actthr::iv <= 0.f || !(M32(ref + 0x7c) & 1) || ref == M32(0x01b2e8e4u)) { f_006aec80_orig(s); return; }
+    if (actthr::iv <= 0.f || !(M32(ref + 0x7c) & 1) || ref == M32(0x01b2e8e4u) || actthr::cart_near(ref)) { f_006aec80_orig(s); return; }
     actthr::calls.fetch_add(1, std::memory_order_relaxed);
     {
         const uint32_t save_ecx = s.ecx;
@@ -2411,3 +2553,257 @@ void f_0060d670(FnvCpu& s)
     }
     f_0060d670_orig(s);
 }
+
+// ---- native bone basis combine 0x0064bbc0 (ecx=out, [esp+4]=P, [esp+8]=L; ret 8) -------------------------------
+// Lifted SSE chain is a quaternion multiply: s=(t1+t0)+t2 with t_i=P_i*L_i;
+// Z0 = P0*L3 + (L0*P3 + (P1*L2-P2*L1)); Z1 = P1*L3 + (L1*P3 + (P2*L0-P0*L2));
+// Z2 = P2*L3 + L2*P3; out = (Z0, Z1, Z2, t3-s). Separate float ops only (-ffp-contract=off).
+namespace fast64bbc0
+{
+const bool on = !(getenv("FNV_FAST_64BBC0") && !atoi(getenv("FNV_FAST_64BBC0")));
+const bool check = getenv("FNV_FAST_64BBC0_CHECK") && atoi(getenv("FNV_FAST_64BBC0_CHECK"));
+uint32_t n_checked = 0, n_bad = 0;
+void combine(uint32_t out, uint32_t p, uint32_t l)
+{
+    const float p0 = MF(p), p1 = MF(p + 4), p2 = MF(p + 8), p3 = MF(p + 12);
+    const float l0 = MF(l), l1 = MF(l + 4), l2 = MF(l + 8), l3 = MF(l + 12);
+    const float t0 = p0 * l0, t1 = p1 * l1, t2 = p2 * l2, t3 = p3 * l3;
+    const float s = t2 + (t1 + t0);
+    const float z0 = p0 * l3 + (l0 * p3 + (p1 * l2 - p2 * l1));
+    const float z1 = p1 * l3 + (l1 * p3 + (p2 * l0 - p0 * l2));
+    const float z2 = p2 * l3 + (l2 * p3 + (p0 * l1 - p1 * l0));
+    MF(out) = z0; MF(out + 4) = z1; MF(out + 8) = z2; MF(out + 12) = t3 - s;
+}
+}
+void f_0064bbc0_orig(FnvCpu& s);
+void f_0064bbc0(FnvCpu& s)
+{
+    const uint32_t out = s.ecx, p = M32(s.esp + 4), l = M32(s.esp + 8);
+    if (!fast64bbc0::on) { f_0064bbc0_orig(s); return; }
+    if (fast64bbc0::check)
+    {
+        const uint32_t esp0 = s.esp, ecx0 = s.ecx, eax0 = s.eax, ebx0 = s.ebx, esi0 = s.esi, edi0 = s.edi;
+        uint32_t pw[4], lw[4], lifted[4];
+        for (int i = 0; i < 4; ++i) { pw[i] = M32(p + 4 * i); lw[i] = M32(l + 4 * i); }
+        f_0064bbc0_orig(s);                                          // lifted first: its result stands
+        for (int i = 0; i < 4; ++i) lifted[i] = M32(out + 4 * i);
+        for (int i = 0; i < 4; ++i) { M32(p + 4 * i) = pw[i]; M32(l + 4 * i) = lw[i]; }  // out may alias an input
+        fast64bbc0::combine(out, p, l);
+        ++fast64bbc0::n_checked;
+        if (memcmp((void*)(uintptr_t)out, lifted, 16) && ++fast64bbc0::n_bad <= 20)
+        {
+            char b[320];
+            snprintf(b, sizeof b, "[64bbc0] mismatch P=%08x %08x %08x %08x L=%08x %08x %08x %08x out=%08x: native %08x %08x %08x %08x vs lifted %08x %08x %08x %08x\n",
+                     pw[0], pw[1], pw[2], pw[3], lw[0], lw[1], lw[2], lw[3], out,
+                     M32(out), M32(out + 4), M32(out + 8), M32(out + 12),
+                     lifted[0], lifted[1], lifted[2], lifted[3]);
+            fnv_host_log(b);
+        }
+        for (int i = 0; i < 4; ++i) { M32(out + 4 * i) = lifted[i]; M32(p + 4 * i) = pw[i]; M32(l + 4 * i) = lw[i]; }
+        s.esp = esp0; s.ecx = ecx0; s.eax = eax0; s.ebx = ebx0; s.esi = esi0; s.edi = edi0;
+        if (fast64bbc0::n_checked % 200000 == 0)
+        {
+            char b[120];
+            snprintf(b, sizeof b, "[64bbc0] %u calls checked, %u mismatches\n", fast64bbc0::n_checked, fast64bbc0::n_bad);
+            fnv_host_log(b);
+        }
+    }
+    else fast64bbc0::combine(out, p, l);
+    s.esp += 12;   // ret 8
+}
+
+// ---- native spline helpers (FNV_SPLINE_NATIVE, default on; FNV_SPLINE_CHECK=1: dual-run compare) -----------------
+// 0xe06850 FindKeyInterval(n, p, t, knots): binary search over knot bytes. 0xe069d0 readKnots: header + U fill.
+// 0xe06af0 DecodeSplineFrames stays lifted (a native loop calling the unpackers through fnv_guest_call faulted on the
+// H700); its tes5_hooks.txt entry is a plain forwarder so the lift does not change.
+namespace splinenat
+{
+const bool on = !(getenv("FNV_SPLINE_NATIVE") && !atoi(getenv("FNV_SPLINE_NATIVE")));
+const bool check = getenv("FNV_SPLINE_CHECK") && atoi(getenv("FNV_SPLINE_CHECK"));
+uint32_t n_checked = 0, n_bad = 0;
+void report_bad(const char* name)
+{
+    if (++n_bad <= 20) { char b[128]; snprintf(b, sizeof b, "[spline] %s mismatch (%u of %u checked)\n", name, n_bad, n_checked); fnv_host_log(b); }
+}
+uint32_t find_key_interval(uint32_t n, uint32_t p, uint8_t t, const uint8_t* k)
+{
+    if (t >= k[n + 1]) return n;
+    if (t <= k[0]) return p;
+    int32_t lo = (int32_t)n + 1, hi = (int32_t)p;
+    for (;;)
+    {
+        const int32_t mid = (lo + hi) >> 1;
+        if (t < k[mid]) lo = mid;
+        else if (t < k[mid + 1]) return (uint32_t)mid;
+        else hi = mid;
+    }
+}
+// readKnots: returns span; writes *n_out, *p_out, U[2p] floats (byte * frameDuration in double)
+uint32_t read_knots(uint32_t* cursor, uint32_t* n_out, uint32_t* p_out, uint32_t t, float fd, float* U)
+{
+    uint32_t addr = *cursor;
+    const uint32_t n = M16(addr); addr += 2;
+    const uint32_t p = M8(addr);
+    const uint8_t* knots = (const uint8_t*)(uintptr_t)(addr + 1);
+    const uint32_t span = find_key_interval(n, p, (uint8_t)t, knots);
+    for (uint32_t i = 0; i < 2 * p; ++i)
+        U[i] = (float)((double)knots[(int32_t)span - (int32_t)p + 1 + (int32_t)i] * (double)fd);
+    *cursor = (uint32_t)(uintptr_t)knots + p + n + 2;
+    *n_out = n; *p_out = p;
+    return span;
+}
+}
+void f_00e06850_orig(FnvCpu& s);
+void f_00e06850(FnvCpu& s)
+{
+    const uint32_t n = M32(s.esp + 4), p = M32(s.esp + 8), t = M8(s.esp + 12), knots = M32(s.esp + 16);
+    if (!splinenat::on) { f_00e06850_orig(s); return; }
+    const uint32_t r = splinenat::find_key_interval(n, p, t, (const uint8_t*)(uintptr_t)knots);
+    if (splinenat::check)
+    {
+        const uint32_t esp0 = s.esp, ecx0 = s.ecx, eax0 = s.eax, ebx0 = s.ebx, esi0 = s.esi, edi0 = s.edi;
+        f_00e06850_orig(s);
+        ++splinenat::n_checked;
+        if (s.eax != r) splinenat::report_bad("FindKeyInterval");
+        s.esp = esp0; s.ecx = ecx0; s.eax = r; s.ebx = ebx0; s.esi = esi0; s.edi = edi0;
+    }
+    else s.eax = r;
+    s.esp += 4;   // ret
+}
+void f_00e069d0_orig(FnvCpu& s);
+void f_00e069d0(FnvCpu& s)
+{
+    if (!splinenat::on) { f_00e069d0_orig(s); return; }
+    uint32_t* cursor = (uint32_t*)(uintptr_t)M32(s.esp + 4);
+    if (M8(*cursor + 2) > 4) { f_00e069d0_orig(s); return; }   // native U fill only for small degrees
+    uint32_t* n_out = (uint32_t*)(uintptr_t)M32(s.esp + 8);
+    uint32_t* p_out = (uint32_t*)(uintptr_t)M32(s.esp + 12);
+    const uint32_t t = M32(s.esp + 16);
+    const float fd = MF(s.esp + 20);
+    float* U = (float*)(uintptr_t)M32(s.esp + 24);
+    const uint32_t maxu = 2 * M8(*cursor + 2);   // p is the byte after the u16 header
+    if (!splinenat::check || maxu > 16)
+    {
+        s.eax = splinenat::read_knots(cursor, n_out, p_out, t, fd, U);
+        s.esp += 4;   // ret
+        return;
+    }
+    uint32_t saved_cursor = *cursor, saved_n = *n_out, saved_p = *p_out;
+    float native_U[16];
+    const uint32_t r = splinenat::read_knots(cursor, n_out, p_out, t, fd, U);
+    for (uint32_t i = 0; i < maxu; ++i) native_U[i] = U[i];
+    const uint32_t nc = *cursor, nn = *n_out, np = *p_out;
+    *cursor = saved_cursor; *n_out = saved_n; *p_out = saved_p;
+    const uint32_t esp0 = s.esp, ecx0 = s.ecx, eax0 = s.eax, ebx0 = s.ebx, esi0 = s.esi, edi0 = s.edi;
+    f_00e069d0_orig(s);
+    ++splinenat::n_checked;
+    bool bad = (s.eax != r) || (*cursor != nc) || (*n_out != nn) || (*p_out != np);
+    for (uint32_t i = 0; i < maxu && !bad; ++i) bad = memcmp(&U[i], &native_U[i], 4) != 0;
+    if (bad && splinenat::n_bad < 3)
+    {
+        char b[320];
+        snprintf(b, sizeof b, "[spline] readKnots detail: in cursor=%08x t=%08x fd=%08x U=%08x | native span=%u cur=%08x n=%u p=%u U=%08x %08x %08x %08x %08x %08x | lifted span=%u cur=%08x n=%u p=%u U=%08x %08x %08x %08x %08x %08x\n",
+                 saved_cursor, t, *(uint32_t*)&fd, (uint32_t)(uintptr_t)U, r, nc, nn, np,
+                 *(uint32_t*)&native_U[0], maxu > 1 ? *(uint32_t*)&native_U[1] : 0u, maxu > 2 ? *(uint32_t*)&native_U[2] : 0u,
+                 maxu > 3 ? *(uint32_t*)&native_U[3] : 0u, maxu > 4 ? *(uint32_t*)&native_U[4] : 0u, maxu > 5 ? *(uint32_t*)&native_U[5] : 0u,
+                 s.eax, *cursor, *n_out, *p_out, *(uint32_t*)&U[0], maxu > 1 ? *(uint32_t*)&U[1] : 0u, maxu > 2 ? *(uint32_t*)&U[2] : 0u,
+                 maxu > 3 ? *(uint32_t*)&U[3] : 0u, maxu > 4 ? *(uint32_t*)&U[4] : 0u, maxu > 5 ? *(uint32_t*)&U[5] : 0u);
+        fnv_host_log(b);
+    }
+    if (bad) splinenat::report_bad("readKnots");
+    s.esp = esp0; s.ecx = ecx0; s.eax = r; s.ebx = ebx0; s.esi = esi0; s.edi = edi0;
+    s.esp += 4;   // ret
+}
+void f_00e06af0_orig(FnvCpu& s);
+void f_00e06af0(FnvCpu& s) { f_00e06af0_orig(s); }
+
+
+// ---- Havok frame time (issue #4, the intro cart) ----------------------------------------------------------------------
+// 0x00d0db50(delta, complex, ..) sets this frame's physics time [0x012d18dc] and step [0x012d18e0]:
+//   step = fMaxTime (1/60 s; complex, i.e. a dragon loaded: 1/30), time = min(debt + delta, maxSteps (3; complex 1) * step),
+// the rest is kept as debt [0x01bb5e20]. So below 20 fps (30 with a dragon) physics ran in slow motion: 27 s of debt after
+// 25 s of the intro ride at 9 fps, 107 s at the end at 12 fps, the carts behind the scene; and a debt left by a load made
+// physics run fast afterwards. Bodies that follow animations get the velocity distance / time (0x00d36c2b).
+// So: each frame is simulated whole, in n equal steps of about 1/60 s, at most FNV_HAVOK_STEPS (default 8; 0 = stock), then
+// longer ones (the engine scales its solver iterations with the step, 0x00d0dc10). Above 60 fps: one step a frame.
+// This is not what threw the carts over: that was the actor throttle (actthr above).
+void f_00d0db50_orig(FnvCpu& s);
+void f_00581690_orig(FnvCpu& s);
+namespace cartlog
+{
+const bool on = getenv("FNV_CART_LOG") != nullptr;
+struct Pair { uint32_t cart, horse; };
+std::vector<Pair> v;
+double game_t = 0, next = 0;
+void tick(FnvCpu& s, float d)
+{
+    game_t += d;
+    static const int jit = getenv("FNV_CART_JITTER") ? atoi(getenv("FNV_CART_JITTER")) : 0;   // tests: uneven frames, up to <ms> longer, 1 in 16 four times that
+    if (jit > 0 && !v.empty())
+    {
+        static uint32_t r = 12345; r = r * 1664525u + 1013904223u;
+        const int ms = (int)((r >> 8) % (uint32_t)jit) * ((r >> 27) < 2 ? 4 : 1);
+        std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+    }
+    static double ref_next = 0;
+    static std::vector<uint32_t> refs = [] { std::vector<uint32_t> r; if (const char* e = getenv("FNV_REF_LOG")) for (const char* q = e; *q;) { char* x; r.push_back((uint32_t)strtoul(q, &x, 16)); q = *x ? x + 1 : x; } return r; }();
+    if (game_t >= ref_next) for (uint32_t fid : refs)   // FNV_REF_LOG=<hex form ids, comma-separated> (tests): positions via LookupFormByID 0x00451a30
+    {
+        const uint32_t f = fnv_guest_call(s, 0x00451a30u, &fid, 1);
+        if (!f) continue;
+        const uint32_t cell = M32(f + 0x40);
+        char b[260]; snprintf(b, sizeof b, "[ref] t %.2f %08x form %08x pos %.1f %.1f %.1f rot %.4f %.4f %.4f flags %08x cell %08x (%08x)\n", game_t, fid, f,
+                              LF32(f + 0x34), LF32(f + 0x38), LF32(f + 0x3c), LF32(f + 0x28), LF32(f + 0x2c), LF32(f + 0x30), M32(f + 8),
+                              cell, cell ? M32(cell + 0xc) : 0);
+        fnv_host_log(b);
+    }
+    if (game_t >= ref_next) ref_next = game_t + 0.5;
+    if (v.empty() || game_t < next) return;
+    next = game_t + 0.5;
+    int i = 0;
+    for (const Pair& p : v)
+    {
+        const uint32_t ecx0 = s.ecx;
+        s.ecx = p.cart;
+        const uint32_t n = fnv_guest_call(s, 0x004d52c0u, nullptr, 0);
+        s.ecx = ecx0;
+        const float up = n ? LF32(n + 0x54 + 32) : 9.f;
+        const float x = n ? LF32(n + 0x78) : 0, y = n ? LF32(n + 0x7c) : 0, z = n ? LF32(n + 0x80) : 0;
+        const float hx = LF32(p.horse + 0x34), hy = LF32(p.horse + 0x38), hz = LF32(p.horse + 0x3c);
+        char b[260];
+        snprintf(b, sizeof b, "[cart] t %.2f #%d dt %.1f sim %.1f step %.1f debt %.1f up %.3f cart %.0f %.0f %.0f horse %.0f %.0f %.0f dist %.0f\n",
+                 game_t, i++, d * 1e3, LF32(0x012d18dcu) * 1e3, LF32(0x012d18e0u) * 1e3, LF32(0x01bb5e20u) * 1e3, up, x, y, z, hx, hy, hz,
+                 sqrtf((x - hx) * (x - hx) + (y - hy) * (y - hy)));
+        fnv_host_log(b);
+    }
+}
+}
+void f_00581690(FnvCpu& s)
+{
+    const uint32_t a = M32(s.esp + 4), b = M32(s.esp + 8);
+    if (b) actthr::add_cart_horse(M32(b + 0xc));
+    f_00581690_orig(s);
+    if (!cartlog::on || !a || !b) return;
+    for (auto& p : cartlog::v) if (p.cart == a) { p.horse = b; return; }
+    cartlog::v.push_back({a, b});
+    char m[120]; snprintf(m, sizeof m, "[cart] tether cart %08x horse %08x (forms %08x %08x)\n", M32(a + 0xc), M32(b + 0xc), a, b); fnv_host_log(m);
+}
+void f_00d0db50(FnvCpu& s)
+{
+    static const int maxn = getenv("FNV_HAVOK_STEPS") ? atoi(getenv("FNV_HAVOK_STEPS")) : 8;
+    const float d = LF32(s.esp + 4);
+    f_00d0db50_orig(s);
+    const float step = LF32(0x012d18e0u);
+    if (maxn > 0 && d > 0.f && step > 0.f)
+    {
+        const float t = fminf(d, 0.25f);   // a hitch longer than that is dropped, not owed
+        int n = (int)ceilf(t / step - 0.25f);
+        n = n < 1 ? 1 : n > maxn ? maxn : n;
+        const float h = t / (float)n, zero = 0.f;
+        memcpy(&M32(0x012d18dcu), &t, 4);
+        memcpy(&M32(0x012d18e0u), &h, 4);
+        memcpy(&M32(0x01bb5e20u), &zero, 4);
+    }
+    if (cartlog::on) cartlog::tick(s, d);
+}
+

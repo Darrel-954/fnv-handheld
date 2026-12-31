@@ -322,8 +322,9 @@ void prepare(Voice* v, XBuf& b)
     else if (!v->wma) b.frames = v->block ? b.bytes / v->block : 0;
 }
 
-// one pass of a source voice into tmp (in_ch x kQuantum); false: nothing produced
-bool mix_source(Voice* v, float* tmp)
+// one pass of a source voice into tmp (in_ch x kQuantum); false: nothing produced. The reference version (sample() per
+// channel and output frame); mix_source below produces the same floats in runs (FNV_XAUDIO_REF=1 uses this one).
+bool mix_source_ref(Voice* v, float* tmp)
 {
     if (!v->started || v->queue.empty()) return false;
     const uint32_t ch = v->in_ch;
@@ -374,22 +375,142 @@ bool mix_source(Voice* v, float* tmp)
     return any;
 }
 
+// Runs of output frames from one buffer while the source frame stays inside it (and, for xWMA, inside the decoded
+// window), the sample format picked once per run: the same arithmetic as mix_source_ref frame by frame (position in
+// double, t = (float)(pos - f), a + (b - a) * t), so the output is bit-identical. The clone's intro profile had the
+// engine thread at 19% of a core, nearly all of it the per-frame buffer checks and format dispatch (2026-12-31).
+template <int FMT>   // 0: 16-bit PCM, 1: float PCM, 2: 8-bit PCM, 3: decoded xWMA window
+static uint32_t mix_run(Voice* v, XBuf& b, float* tmp, uint32_t i, uint32_t lend, double step)
+{
+    const uint32_t ch = v->in_ch, blk = v->block;
+    const uint8_t* data = (const uint8_t*)(uintptr_t)b.data;
+    auto load = [&](uint32_t f, uint32_t c) -> float {
+        if (FMT == 3)
+        {
+            if (f < b.win_base) return 0.f;
+            size_t k = (size_t)(f - b.win_base) * ch + c;
+            return k < b.pcm.size() ? b.pcm[k] : 0.f;
+        }
+        const uint8_t* q = data + (size_t)f * blk;
+        if (FMT == 1) { float x; memcpy(&x, q + 4 * c, 4); return x; }
+        if (FMT == 2) return ((int)q[c] - 128) / 128.f;
+        int16_t x; memcpy(&x, q + 2 * c, 2); return x / 32768.f;
+    };
+    const uint32_t i0 = i;
+    while (i < kQuantum)
+    {
+        const uint32_t f = (uint32_t)v->pos;
+        if (f >= lend) break;
+        const uint32_t f2 = f + 1 < lend ? f + 1 : f;
+        if (FMT == 3 && b.npk && (f2 < b.win_base || f2 >= b.win_base + b.pcm.size() / ch) && (f2 < b.win_base || b.next_pk < b.npk))
+            wma_need(v, b, f2);
+        const float t = (float)(v->pos - f);
+        float* o = tmp + (size_t)i * ch;
+        for (uint32_t c = 0; c < ch; ++c)
+        {
+            const float a = load(f, c);
+            o[c] = a + (load(f2, c) - a) * t;
+        }
+        v->pos += step;
+        v->played += step;
+        ++i;
+    }
+    return i - i0;
+}
+
+static const bool g_xaudio_ref = getenv("FNV_XAUDIO_REF") && atoi(getenv("FNV_XAUDIO_REF"));
+bool mix_source_fast(Voice* v, float* tmp);
+// FNV_XAUDIO_CHECK=1 (testing): PCM voices also run the reference on a copy each pass; any difference in the samples,
+// position or callbacks is logged (xWMA voices are left out: the copy would share the decoder)
+static const bool g_xaudio_check = getenv("FNV_XAUDIO_CHECK") && atoi(getenv("FNV_XAUDIO_CHECK"));
+static uint64_t g_check_passes = 0, g_check_bad = 0;
+bool mix_source(Voice* v, float* tmp)
+{
+    if (g_xaudio_ref) return mix_source_ref(v, tmp);
+    if (!g_xaudio_check || v->wma) return mix_source_fast(v, tmp);
+    Voice copy = *v;
+    std::vector<float> ref(v->in_ch * kQuantum, 0.f);
+    const size_t ncb = g_cbs.size();
+    bool ra = mix_source_ref(&copy, ref.data());
+    std::vector<Cb> refcb(g_cbs.begin() + ncb, g_cbs.end());
+    g_cbs.resize(ncb);
+    bool fa = mix_source_fast(v, tmp);
+    bool same = ra == fa && copy.pos == v->pos && copy.played == v->played && copy.queue.size() == v->queue.size() &&
+                refcb.size() == g_cbs.size() - ncb && !memcmp(ref.data(), tmp, ref.size() * 4);
+    for (size_t k = 0; same && k < refcb.size(); ++k)
+        same = refcb[k].obj == g_cbs[ncb + k].obj && refcb[k].slot == g_cbs[ncb + k].slot && refcb[k].a1 == g_cbs[ncb + k].a1;
+    ++g_check_passes;
+    if (!same && g_check_bad++ < 20) xlog("[xaudio] check: voice %08x differs from the reference (tag %u, %u bits, %u ch)%c", v->obj, v->tag, v->bits, v->in_ch, 10);
+    if (g_check_passes % 20000 == 0) xlog("[xaudio] check: %llu voice passes compared, %llu differ%c", (unsigned long long)g_check_passes, (unsigned long long)g_check_bad, 10);
+    return fa;
+}
+bool mix_source_fast(Voice* v, float* tmp)
+{
+    if (!v->started || v->queue.empty()) return false;
+    double step = (double)v->in_rate * v->ratio / PAL_AUDIO_RATE;
+    bool any = false;
+    int guard = 0;
+    for (uint32_t i = 0; i < kQuantum && !v->queue.empty();)
+    {
+        XBuf& b = v->queue.front();
+        if (!b.started) { b.started = true; prepare(v, b); v->pos = b.begin; queue_cb(v->callback, kBufferStart, b.ctx, 2); }
+        uint32_t end = b.length ? b.begin + b.length : b.frames;
+        if (end > b.frames) end = b.frames;
+        uint32_t lend = b.loop_count ? (b.loop_len ? b.loop_begin + b.loop_len : end) : end;
+        if (lend > end) lend = end;
+        uint32_t f = (uint32_t)v->pos;
+        if (f >= lend)
+        {
+            if (b.loop_count && lend > b.loop_begin)
+            {
+                v->pos -= lend - b.loop_begin;
+                if (b.loop_count != 255) --b.loop_count;
+                queue_cb(v->callback, kLoopEnd, b.ctx, 2);
+                if (++guard > 64) break;
+                continue;
+            }
+            uint32_t ctx = b.ctx, fl = b.flags;
+            XT("[xt] %.3f %08x buffer end (ctx %08x, %u frames)%c", tnow(), v->obj, ctx, b.frames, 10);
+            v->queue.pop_front();
+            v->pos = 0;
+            queue_cb(v->callback, kBufferEnd, ctx, 2);
+            if (fl & 0x40) queue_cb(v->callback, kStreamEnd, 0, 1);    // XAUDIO2_END_OF_STREAM
+            if (++guard > 64) break;
+            continue;
+        }
+        uint32_t n = v->wma ? mix_run<3>(v, b, tmp, i, lend, step) : v->tag == 3 ? mix_run<1>(v, b, tmp, i, lend, step)
+                   : v->bits == 8 ? mix_run<2>(v, b, tmp, i, lend, step) : mix_run<0>(v, b, tmp, i, lend, step);
+        if (n) any = true;
+        i += n;
+    }
+    return any;
+}
+
 void filter(Voice* v, float* buf, uint32_t ch)
 {
     if (v->ftype == 0 && v->ffreq >= 1.f) return;   // low-pass at the maximum frequency: off
     if (v->flow.size() != ch) { v->flow.assign(ch, 0.f); v->fband.assign(ch, 0.f); }
-    float f = v->ffreq, q = v->foneoverq;
-    for (uint32_t i = 0; i < kQuantum; ++i)
+    const float f = v->ffreq, q = v->foneoverq;
+    // the state variable filter per channel, the output tap picked once (was per sample; same arithmetic)
+    auto run = [&](auto tap) {
         for (uint32_t c = 0; c < ch; ++c)
         {
-            float& lo = v->flow[c];
-            float& bp = v->fband[c];
-            float in = buf[i * ch + c];
-            lo += f * bp;
-            float hi = in - lo - q * bp;
-            bp += f * hi;
-            buf[i * ch + c] = v->ftype == 0 ? lo : v->ftype == 1 ? bp : v->ftype == 2 ? hi : hi + lo;
+            float lo = v->flow[c], bp = v->fband[c];
+            for (uint32_t i = 0; i < kQuantum; ++i)
+            {
+                float in = buf[i * ch + c];
+                lo += f * bp;
+                float hi = in - lo - q * bp;
+                bp += f * hi;
+                buf[i * ch + c] = tap(lo, bp, hi);
+            }
+            v->flow[c] = lo; v->fband[c] = bp;
         }
+    };
+    if (v->ftype == 0) run([](float lo, float, float) { return lo; });
+    else if (v->ftype == 1) run([](float, float bp, float) { return bp; });
+    else if (v->ftype == 2) run([](float, float, float hi) { return hi; });
+    else run([](float lo, float, float hi) { return hi + lo; });
 }
 
 void route(Voice* v, const float* buf, uint32_t ch)
@@ -527,6 +648,11 @@ void engine_thread(void*)
         }
         ++g_passes;
     emit:
+        {   // FNV_XAUDIO_DUMP=<file>: the mixed stereo float output of the first FNV_XAUDIO_DUMP_PASSES (3000 = 30 s) passes
+            static FILE* df = getenv("FNV_XAUDIO_DUMP") ? fopen(getenv("FNV_XAUDIO_DUMP"), "wb") : nullptr;
+            static uint32_t dleft = getenv("FNV_XAUDIO_DUMP_PASSES") ? (uint32_t)atoi(getenv("FNV_XAUDIO_DUMP_PASSES")) : 3000u;
+            if (df && dleft) { fwrite(out, sizeof out, 1, df); if (--dleft == 0) { fclose(df); df = nullptr; } }
+        }
         if (sink)
         {
             uint32_t w = g_rw.load(std::memory_order_relaxed);

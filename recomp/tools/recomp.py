@@ -145,6 +145,15 @@ TES5_AFTER = {
     # (9.0000095), a fifth segment overwrites the count and the loop after it runs off the stack (crash after New
     # Game, 2026-12-23). Cap the limit at 4 segments until x87 precision control is modelled.
     0xd68fcd: 'if (MD(s.esp + 0x20u) > 9.0) MD(s.esp + 0x20u) = 9.0;',
+    # IOManager try-insert 0x00af8870 (from AddTask 0x00af6b60, which requeues or reprioritises a task, also one an IO
+    # thread is running): CAS state (+0xc) old -> 2, insert; when the insert fails, a plain store at 0xaf8953 puts
+    # `old` back. If the IO thread finished the task in between (0x00af8730: state 4 -> 5), that store turns 5 back
+    # into 4 and nobody ever finishes it: waiters (0x00af8bb0) Sleep forever (clone hang 2026-12-31, a
+    # BSTextureDB::QueuedHandles at 4, IO threads idle). Here edx = &state, ecx = old: put it back only if still 2, and
+    # aim the store at this frame's own dead slot [esp+0x14]. The success path (plain store of 1) is left: in the same
+    # race it only requeues a finished task.
+    0xaf894c: '{ uint32_t e_ = 2u; __atomic_compare_exchange_n((uint32_t*)fnv_ptr(s.edx), &e_, s.ecx, false, '
+              '__ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST); s.edx = s.esp + 0x14u; }',
 }
 GAME_AFTER = FO3_AFTER if game.FO3 else TES5_AFTER if game.TES5 else {}
 
