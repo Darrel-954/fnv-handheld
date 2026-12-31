@@ -678,7 +678,7 @@ if [ -n "$DEPLOY" ]; then
   $SSH "$DEPLOY" "mkdir -p '$DEPLOY_PATH/$G_DIR'" || die "cannot create $DEPLOY_PATH/$G_DIR on $DEPLOY"
   RS="rsync -rt --no-perms --no-o --no-g --partial -e"
   # binary and launcher first (small), then the bulk data; --partial so an interrupted copy resumes
-  GLIB=; [ -d "$F/glibc" ] && GLIB="$F/glibc/"
+  GLIB=; [ -d "$F/glibc" ] && GLIB="$F/glibc"   # no trailing slash: rsync copies the folder itself, not its contents
   GLP=; for L in glprograms vkpipelines; do [ -f "$F/$L.txt" ] && GLP="$GLP $F/$L.txt"; done
   $RS "$SSH" "$F/$G_BIN" "$F/play.sh" "$F/target.conf" $GLIB $GLP "$DEPLOY:$DEPLOY_PATH/$G_DIR/"
   $RS "$SSH" "$OUT/$G_LAUNCHER" "$DEPLOY:$DEPLOY_PATH/"
