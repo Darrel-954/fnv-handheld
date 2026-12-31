@@ -77,9 +77,9 @@ RAM. The recompiled binary is a translation of Bethesda's code, so it cannot be 
   If the hash does not match, verify the game files (in Steam: right-click the game > Properties > Installed Files >
   Verify integrity). All DLC you own are included automatically.
 - Linux packages:
-  - Arch: `clang lld llvm python git curl unzip xz wine zlib`
-  - Debian/Ubuntu: `clang lld llvm python3 python3-venv git curl unzip xz-utils wine zlib1g-dev`
-  - Fedora: `clang lld llvm python3 git curl unzip xz wine zlib-devel`
+  - Arch: `clang lld llvm python git curl unzip xz wine zlib mingw-w64-crt`
+  - Debian/Ubuntu: `clang lld llvm python3 python3-venv git curl unzip xz-utils wine zlib1g-dev gcc-mingw-w64-i686`
+  - Fedora: `clang lld llvm python3 git curl unzip xz wine zlib-devel mingw32-crt`
 - clang with C++17: tested with clang 18 (Ubuntu 24.04) and clang 23.
 - **Wine with Wine Mono**, to run Steamless (a Windows .NET tool; New Vegas from Steam and Skyrim). A fresh Wine prefix
   asks to install Wine Mono the first time: accept. On Arch, the `wine-mono` package installs it system-wide.

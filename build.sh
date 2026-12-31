@@ -234,7 +234,7 @@ die() { printf 'error: %s\n' "$*" >&2; exit 1; }
 
 # ---- 0. checks ------------------------------------------------------------------------------------------------------
 missing=
-TOOLS="clang clang++ ld.lld llvm-objcopy python3 git curl unzip xz tar sha256sum"
+TOOLS="clang clang++ ld.lld llvm-objcopy llvm-nm python3 git curl unzip xz tar sha256sum"
 [ $IN_WSL = 1 ] || TOOLS="$TOOLS wine"                                  # WSL runs Steamless on Windows itself
 for t in $TOOLS; do
   command -v $t >/dev/null || missing="$missing $t"
@@ -242,6 +242,16 @@ done
 [ -z "$missing" ] || die "missing tools:$missing (see README.md, Requirements)"
 echo '#include <zlib.h>' | clang -E -x c - >/dev/null 2>&1 || die "zlib headers missing (zlib1g-dev / zlib)"
 python3 -c 'import venv' 2>/dev/null || die "python3 venv module missing (python3-venv)"
+# the Windows import libraries (mingw-w64, 32-bit): step 3 reads every imported function's argument size from them
+# (recomp/tools/gen_import_table.py; issue #6: without them it stops with "no argument size for: ..."). Fedora keeps
+# them under sys-root/mingw/lib.
+if [ -z "${FNV_MINGW_LIB:-}" ]; then
+  for d in /usr/i686-w64-mingw32/lib /usr/i686-w64-mingw32/sys-root/mingw/lib; do
+    [ -f "$d/libkernel32.a" ] && { export FNV_MINGW_LIB=$d; break; }
+  done
+fi
+[ -f "${FNV_MINGW_LIB:-/usr/i686-w64-mingw32/lib}/libkernel32.a" ] ||
+  die "the 32-bit mingw-w64 import libraries are missing (libkernel32.a): install mingw-w64-crt (Arch), gcc-mingw-w64-i686 (Debian/Ubuntu) or mingw32-crt (Fedora)"
 [ "$(uname -m)" = x86_64 ] || die "the build machine must be x86-64 Linux"
 [ -f "$GAME/$G_EXE" ] && [ -f "$GAME/Data/$G_ESM" ] || die "$GAME is not a $G_NAME folder (no $G_EXE and Data/$G_ESM)"
 
