@@ -97,8 +97,8 @@ Skyrim 2011 (`TESV.exe` 1.9.32.0.8, Steam; SE/AE are a different game) builds wi
 builds -O2 with PGO from `profiles/tes5.proftext` (an RG35XX Pro GLES session and an R36S Vulkan session, merged), cuts `Skyrim - Textures.bsa` to its
 small levels (`Skyrim - Textures_s.bsa`, the rest streams from the ETC2 pack), patches the Journal menu
 (`scripts/tes5/patch_journal.py` -> `Data/Interface/quest_journal.swf`: the Display options) and copies
-`profiles/tes5.glprograms.txt` as `glprograms.txt` (GLES program warm-up list, 2838) and `profiles/tes5.vkpipelines.txt`
-as `vkpipelines.txt` (Vulkan pipeline warm-up list, 6328: shader hashes + pipeline state; the runtime skips records
+`profiles/tes5.glprograms.txt` as `glprograms.txt` (GLES program warm-up list, 2721) and `profiles/tes5.vkpipelines.txt`
+as `vkpipelines.txt` (Vulkan pipeline warm-up list, 6162: shader hashes + pipeline state; the runtime skips records
 whose shaders it cannot resolve) — the game's shader hashes from a cell tour, an every-item tour and play, no game
 data. Per-target renderer for Skyrim: `T_GFX_API_TES5` (else `T_GFX_API`). Skyrim lifts fold
 small displacements into guest loads/stores (`recomp/tools/recomp.py` ea_fold, `FNV_EA` in fnv_recomp.h; New Vegas's
@@ -399,7 +399,10 @@ done yet, on every core but one, under a full-screen count and ETA; B or Escape 
 warm-up). Nothing is drawn under 0.5 s. Done records go to `vkshaders/precompiled.txt` under the driver's
 pipeline-cache UUID + version (a driver update compiles again). Vulkan keeps the driver-cache data per shader pair in
 an append-only `vkshaders/p_<stamp>.pack` + `.idx` (`FNV_VK_PIPESTORE`, default 1) instead of one shared
-`pipelines.bin` held in memory; Interior Lighting's 2-light twin shaders resolve through `pal_lightcap_twin`. Cold
+`pipelines.bin` held in memory; The lists name the game's shaders; `pal_ps_variants()` (pal_d3d9.cpp) adds each record again with the variants the
+session's settings bind (Interior Lighting Fast's 2-light twin, Specular Off's no-specular one, both together),
+`pal_lightcap_twin()` gives their bytecode, and listed variants these settings never bind are skipped
+(`pal_ps_variant_unused()`). Skyrim defaults: 6301 pipelines built (+378 derived); Fast + Specular Off: 8818. Cold
 compile, Skyrim: RG35XX Pro 241 s (Vulkan), R36S clone 499 s (Vulkan) / 688 s (GLES).
 
 **Skyrim runtime fixes from the private tree (2026-12-31 sync):** IOManager try-insert (0x00af8870) writes the old

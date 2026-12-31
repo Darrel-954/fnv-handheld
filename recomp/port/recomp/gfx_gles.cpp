@@ -54,7 +54,9 @@
 bool fnv_fxaa();   // fnv_hooks.cpp: Settings > Display "Anti-aliasing"
 #include "pal_occlusion.h"
 
-const std::vector<uint32_t>* pal_lightcap_twin(const std::string& key);   // pal_d3d9.cpp: a capped-light twin's bytecode
+const std::vector<uint32_t>* pal_lightcap_twin(const std::string& key);   // pal_d3d9.cpp: a pixel-shader variant's bytecode
+const std::vector<std::string>* pal_ps_variants(const std::string& key);  // pal_d3d9.cpp: the variants bound in place of a game shader
+bool pal_ps_variant_unused(const std::string& key);                      // pal_d3d9.cpp: a variant these settings never bind
 namespace {
 
 void glog(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
@@ -1902,7 +1904,7 @@ struct Gles
                 while (!line.empty() && (line.back() == '\n' || line.back() == '\r')) line.pop_back();
                 if (!grec_seen.insert(line).second) continue;
                 ++n;
-                if (gprewarm) gwarm.push_back(WarmRec{v, p_, fl});
+                if (gprewarm && !pal_ps_variant_unused(p_)) gwarm.push_back(WarmRec{v, p_, fl});
             }
             fclose(f);
             return n;
@@ -1922,6 +1924,22 @@ struct Gles
                 i = c == std::string::npos ? a.size() : c + 1;
             }
         }
+        // Skyrim's pixel-shader variants (pal_ps_variants): every record again with each variant this session binds in
+        // place of its pixel shader (Interior Lighting Fast's twin, Specular Off's no-specular one), unless a list has it
+        size_t derived = 0;
+        if (gprewarm)
+            for (size_t i = 0, n0 = gwarm.size(); i < n0; ++i)
+                if (const std::vector<std::string>* vars = pal_ps_variants(gwarm[i].ps))
+                    for (const std::string& v : *vars)
+                    {
+                        char b[160];
+                        snprintf(b, sizeof b, "G1 %s %s %u", gwarm[i].vs.c_str(), v.c_str(), gwarm[i].flags);
+                        if (!grec_seen.insert(b).second) continue;
+                        WarmRec w = gwarm[i];
+                        w.ps = v;
+                        gwarm.push_back(std::move(w));
+                        ++derived;
+                    }
         gwarm_total = gwarm.size();
         {   // the listed shaders the pack does not hold: looked for in the game's shader files on a thread
             std::unordered_set<std::string> need;
@@ -1930,7 +1948,7 @@ struct Gles
                     if (!by_sha.count(*k) && !pack_index.count(*k)) need.insert(*k);
             shsrc_start(need);
         }
-        glog("[gfx] program list: %zu records to check (%d local, %d shipped)\n", gwarm.size(), local < 0 ? 0 : local, extra);
+        glog("[gfx] program list: %zu records to check (%d local, %d shipped, %zu shader variants of them)\n", gwarm.size(), local < 0 ? 0 : local, extra, derived);
     }
     void record_program(const Shader* v, const Shader* p_, uint32_t flags)
     {

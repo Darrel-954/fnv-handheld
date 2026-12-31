@@ -2302,6 +2302,22 @@ static const std::unordered_map<std::string, std::vector<uint32_t>>* lightcap_ma
                  cap, e ? " (FNV_PS_LIGHTCAP: everywhere)" : "", files, replaced, cap, unmapped, nospec,
                  std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
         fnv_host_log(b);
+        // FNV_LC_DUMP=<file> (diagnostics): "cap|ns|nscap <game shader SHA-1> <variant SHA-1>" for every variant made here
+        if (const char* dp = getenv("FNV_LC_DUMP"))
+            if (FILE* df = fopen(dp, "w"))
+            {
+                auto hx = [](const std::vector<uint32_t>& t) {
+                    uint32_t h[5]; sha1((const uint8_t*)t.data(), (uint32_t)t.size() * 4, h);
+                    char k[48]; snprintf(k, sizeof k, "%08x%08x%08x%08x%08x", h[0], h[1], h[2], h[3], h[4]); return std::string(k);
+                };
+                for (auto& kv : m) fprintf(df, "cap %s %s\n", kv.first.c_str(), hx(kv.second).c_str());
+                for (auto& kv : g_lc_nospec)
+                {
+                    if (!kv.second.ns.empty()) fprintf(df, "ns %s %s\n", kv.first.c_str(), hx(kv.second.ns).c_str());
+                    if (!kv.second.nscap.empty()) fprintf(df, "nscap %s %s\n", kv.first.c_str(), hx(kv.second.nscap).c_str());
+                }
+                fclose(df);
+            }
     });
     return &m;
 }
@@ -2807,26 +2823,94 @@ void pal_d3dx_load_surface_from_memory(FnvCpu& s) { d3dx_load_surface_from_memor
 
 // the OP_CREATE_SHADER key, for the warm-up's scan of the game's shader files (gfx_shsrc.cpp)
 void pal_sha1(const uint8_t* p, uint32_t n, uint32_t out[5]) { sha1(p, n, out); }
-// a capped-light twin's bytecode by its own SHA-1 key (the precompile screen asks for the twins its list names: they
-// are made here from the game's shaders, so gfx_shsrc's scan of the files never finds them); null if none
+// The pixel-shader variants made here from the game's shaders (Skyrim): Interior Lighting Fast's capped-light twin,
+// Specular Off's no-specular one, and both together. gfx_shsrc's scan of the shader files never finds them, so the
+// renderers' warm-up asks here: pal_lightcap_twin() gives a variant's bytecode by its own SHA-1 key, and
+// pal_ps_variants() the variants this session can bind in place of a game shader (by the settings at start), so each
+// renderer adds the records of its list again with those (the lists name the game's shaders and do not go stale when
+// the way the variants are made changes).
+#ifdef FNV_GAME_TES5
+namespace intlight { bool fast(); bool specular(); }   // tes5_hooks.cpp: port.ini lighting= / specular=
+namespace {
+struct PsVariants
+{
+    std::unordered_map<std::string, const std::vector<uint32_t>*> by_key;   // variant SHA-1 -> its tokens
+    std::unordered_map<std::string, std::vector<std::string>> of;          // game shader SHA-1 -> the variants wanted
+    std::unordered_set<std::string> wanted;                                 // every variant in `of`
+};
+const PsVariants& ps_variants()
+{
+    static PsVariants v;
+    static std::once_flag once;
+    std::call_once(once, [] {
+        auto* lc = lightcap_map();
+        if (!lc) return;
+        auto key = [](const std::vector<uint32_t>& t) {
+            uint32_t h[5];
+            sha1((const uint8_t*)t.data(), (uint32_t)t.size() * 4, h);
+            char k[48];
+            snprintf(k, sizeof k, "%08x%08x%08x%08x%08x", h[0], h[1], h[2], h[3], h[4]);
+            return std::string(k);
+        };
+        const bool fast = intlight::fast(), spec_off = !intlight::specular();
+        for (auto& kv : *lc)
+        {
+            const std::string k = key(kv.second);
+            v.by_key[k] = &kv.second;
+            if (fast) { v.of[kv.first].push_back(k); v.wanted.insert(k); }
+        }
+        for (auto& kv : g_lc_nospec)
+        {
+            if (!kv.second.ns.empty())
+            {
+                const std::string k = key(kv.second.ns);
+                v.by_key[k] = &kv.second.ns;
+                if (spec_off) { v.of[kv.first].push_back(k); v.wanted.insert(k); }
+            }
+            if (!kv.second.nscap.empty())
+            {
+                const std::string k = key(kv.second.nscap);
+                v.by_key[k] = &kv.second.nscap;
+                if (spec_off && fast) { v.of[kv.first].push_back(k); v.wanted.insert(k); }
+            }
+        }
+        char b[200];
+        snprintf(b, sizeof b, "[shader] variants for the warm-up lists: %zu known, %zu game shaders get %zu (Interior Lighting %s, Specular %s)\n",
+                 v.by_key.size(), v.of.size(), v.wanted.size(), fast ? "Fast" : "Full", spec_off ? "Off" : "On");
+        fnv_host_log(b);
+    });
+    return v;
+}
+}  // namespace
+#endif
 const std::vector<uint32_t>* pal_lightcap_twin(const std::string& key)
 {
 #ifdef FNV_GAME_TES5
-    static std::unordered_map<std::string, const std::vector<uint32_t>*> by_key;
-    static std::once_flag once;
-    std::call_once(once, [] {
-        if (auto* lc = lightcap_map())
-            for (auto& kv : *lc)
-            {
-                uint32_t h[5];
-                sha1((const uint8_t*)kv.second.data(), (uint32_t)kv.second.size() * 4, h);
-                char k[48];
-                snprintf(k, sizeof k, "%08x%08x%08x%08x%08x", h[0], h[1], h[2], h[3], h[4]);
-                by_key[k] = &kv.second;
-            }
-    });
-    auto it = by_key.find(key);
-    return it != by_key.end() ? it->second : nullptr;
+    const auto& v = ps_variants();
+    auto it = v.by_key.find(key);
+    return it != v.by_key.end() ? it->second : nullptr;
+#else
+    (void)key;
+    return nullptr;
+#endif
+}
+// a variant this session's settings never bind (e.g. a no-specular record of a list made with Specular Off): skipped
+bool pal_ps_variant_unused(const std::string& key)
+{
+#ifdef FNV_GAME_TES5
+    const auto& v = ps_variants();
+    return v.by_key.count(key) && !v.wanted.count(key);
+#else
+    (void)key;
+    return false;
+#endif
+}
+const std::vector<std::string>* pal_ps_variants(const std::string& key)
+{
+#ifdef FNV_GAME_TES5
+    const auto& v = ps_variants();
+    auto it = v.of.find(key);
+    return it != v.of.end() ? &it->second : nullptr;
 #else
     (void)key;
     return nullptr;
