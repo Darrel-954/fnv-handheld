@@ -21,7 +21,6 @@ namespace {
 struct Code { uint32_t stage; std::vector<uint32_t> words; };
 std::unordered_map<std::string, Code> g_code;   // written by the scan thread only, read after g_done
 std::atomic<bool> g_done{false};
-std::once_flag g_once;
 
 // the files that hold shaders: FNV_SHADER_SRC=<file>,<file>,.. overrides; =0 turns the scan off
 std::vector<std::string> sources()
@@ -121,12 +120,17 @@ void run(std::unordered_set<std::string> need)
 }
 } // namespace
 
+// renderer thread: once at start, and again after a shader-related setting changed (a new list of shaders to load;
+// a scan still running keeps going and this request is dropped)
 void shsrc_start(const std::unordered_set<std::string>& need)
 {
-    std::call_once(g_once, [&] {
-        if (need.empty()) { g_done.store(true); return; }
-        std::thread(run, need).detach();
-    });
+    static bool started = false;
+    if (started && !g_done.load(std::memory_order_acquire)) return;
+    started = true;
+    if (need.empty()) { g_done.store(true, std::memory_order_release); return; }
+    g_done.store(false, std::memory_order_release);
+    std::unordered_map<std::string, Code>().swap(g_code);
+    std::thread(run, need).detach();
 }
 bool shsrc_done() { return g_done.load(std::memory_order_acquire); }
 const std::vector<uint32_t>* shsrc_find(const std::string& key, uint32_t* stage)

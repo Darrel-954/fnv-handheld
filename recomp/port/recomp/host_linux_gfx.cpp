@@ -718,16 +718,17 @@ void renderer_thread(void*)
         }
     }
     if (!vk) gl = gles_create(g_win_w, g_win_h);
-    // the "Compiling shaders" screen (first start, new pipeline list, driver update): events pumped, B or Escape skips
-    {
-        bool (*tick)() = [] {
-            pump_events();
-            const Uint8* ks = SDL_GetKeyboardState(nullptr);
-            return (g_kb_prev & 0x2000) != 0 || (ks && ks[SDL_SCANCODE_ESCAPE]);
-        };
-        if (vk) vk_precompile(vk, tick);
-        else if (gl) gles_precompile(gl, tick, [] { SDL_GL_SwapWindow(g_win); });
-    }
+    // the "Compiling shaders" screen (first start, new pipeline list, driver update; again after a shader-related
+    // setting changed, OP_SHADER_SETTINGS below): events pumped, B or Escape skips
+    bool (*tick)() = [] {
+        pump_events();
+        const Uint8* ks = SDL_GetKeyboardState(nullptr);
+        return (g_kb_prev & 0x2000) != 0 || (ks && ks[SDL_SCANCODE_ESCAPE]);
+    };
+    void (*swap)() = [] { SDL_GL_SwapWindow(g_win); };
+    if (vk) vk_precompile(vk, tick);
+    else if (gl) gles_precompile(gl, tick, swap);
+    bool shader_settings = false;   // OP_SHADER_SETTINGS seen: compile after this frame's Present
     g_pal_gfx_api.store(vk ? 1 : 0, std::memory_order_release);   // the Display menus' Renderer option (pal_display.h)
     D3dRing* r = pal_d3d_ring();
     pthread_setname_np(pthread_self(), "gfx");
@@ -752,7 +753,8 @@ void renderer_thread(void*)
             continue;
         }
         const uint32_t* p = (const uint32_t*)(uintptr_t)(r->data + rd + 8);
-        if (vk) vk_packet(vk, op, p, len);
+        if (op == OP_SHADER_SETTINGS) shader_settings = true;
+        else if (vk) vk_packet(vk, op, p, len);
         else gles_packet(gl, op, p, len);
         if (op == OP_PRESENT)
         {
@@ -766,6 +768,13 @@ void renderer_thread(void*)
             }
             pump_events();
             t_swap += now_s() - t0;
+            if (shader_settings)
+            {   // between frames: the game thread waits on the ring meanwhile
+                shader_settings = false;
+                if (vk) vk_settings_recompile(vk, tick);
+                else gles_settings_recompile(gl, tick, swap);
+                t_frame0 = now_s(); nframes = 0; t_idle = t_swap = 0;
+            }
             if (++nframes == 300)
             {
                 double total = now_s() - t_frame0;

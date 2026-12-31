@@ -100,8 +100,15 @@ extern std::atomic<uint32_t> g_pal_tex_pool;   // pal_d3d9.cpp
 // Skyrim has no Texture Size option global to publish (unlike New Vegas / Fallout 3), so the Display menu's Texture
 // Size entry (dispopt) writes port.ini texsize=large|medium|small here; default Small (32 MB) unless
 // FNV_TEX_BUDGET_MB overrides it.
+namespace dispopt { void apply(int k, int v); }   // below: the Display menu's entries
+namespace intlight { bool specular(); }
+double fnv_host_elapsed();
 void texpool_present()
 {
+    // FNV_TEST_SPECULAR_FLIP=<s> (tests): Specular flips once, s seconds after start, as the Display menu would
+    static const double flip_at = getenv("FNV_TEST_SPECULAR_FLIP") ? atof(getenv("FNV_TEST_SPECULAR_FLIP")) : 0;
+    static bool flipped = false;
+    if (flip_at > 0 && !flipped && fnv_host_elapsed() >= flip_at) { flipped = true; dispopt::apply(9, intlight::specular() ? 0 : 1); }
     if (!getenv("FNV_TEX_BUDGET_MB"))
     {
         const char* v = portini::get("texsize");
@@ -2322,13 +2329,13 @@ void apply(int k, int v)
         portini::set("worker", v ? "on" : "off");
         what = v ? "extra worker on" : "extra worker off";
         break;
-    case 7:                                // from the next frame (intlight::frame)
-        intlight::g_fast = v ? 1 : 0;
+    case 7:                                // from the next frame (intlight::frame); the renderer compiles the new shaders
+        if (intlight::fast() != (v != 0)) { intlight::g_fast = v ? 1 : 0; pal_d3d9_shader_settings(); }
         portini::set("lighting", v ? "fast" : "full");
         what = v ? "interior lighting fast" : "interior lighting full";
         break;
-    case 9:                                // from the next frame (intlight::frame)
-        intlight::g_spec = v ? 1 : 0;
+    case 9:                                // from the next frame (intlight::frame); the renderer compiles the new shaders
+        if (intlight::specular() != (v != 0)) { intlight::g_spec = v ? 1 : 0; pal_d3d9_shader_settings(); }
         portini::set("specular", v ? "on" : "off");
         what = v ? "specular on" : "specular off";
         break;

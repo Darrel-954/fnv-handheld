@@ -352,10 +352,10 @@ Skyrim folder). What differs from New Vegas:
   6162 pipelines) for Vulkan. The first start shows a "Compiling shaders" screen that prepares them before the main
   menu: about 4 minutes on the RG35XX Pro and 8 (Vulkan) to 11 (GLES) minutes on an R36S. It shows the count and the
   time left, and B skips it; whatever is left is then prepared in the background, and places not prepared yet stutter
-  on their first visit. Later starts skip the screen. It is not a hang. The lists name the game's own shaders; the
-  variants the Interior Lighting and Specular options use are added for the settings you start with, so Specular Off
-  prepares about half as many again. After changing either option in the game, the next start prepares the new
-  ones.
+  on their first visit. Later starts skip the screen. It is not a hang. Only the shaders your settings draw are
+  prepared: Interior Lighting and Specular change which ones (their lighting variants are made by the port), so
+  changing either in the Display menu shows the screen again for the shaders the new setting needs (a few minutes on
+  the handhelds the first time; switching back later is instant).
 - **Lock-up fix:** the game could freeze for good after a few minutes of play (the picture stops, the sound goes on):
   a texture load that had just finished was marked as still loading when the game re-queued it at the same moment,
   and the frame waited for it forever. The race is in the original game, but on the handhelds the timing makes it far

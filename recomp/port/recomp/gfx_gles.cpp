@@ -55,8 +55,8 @@ bool fnv_fxaa();   // fnv_hooks.cpp: Settings > Display "Anti-aliasing"
 #include "pal_occlusion.h"
 
 const std::vector<uint32_t>* pal_lightcap_twin(const std::string& key);   // pal_d3d9.cpp: a pixel-shader variant's bytecode
-const std::vector<std::string>* pal_ps_variants(const std::string& key);  // pal_d3d9.cpp: the variants bound in place of a game shader
-bool pal_ps_variant_unused(const std::string& key);                      // pal_d3d9.cpp: a variant these settings never bind
+std::vector<std::string> pal_ps_variants(const std::string& key);        // pal_d3d9.cpp: the shaders drawn in place of a lighting shader
+bool pal_ps_variant_unused(const std::string& key);                      // pal_d3d9.cpp: a lighting shader these settings never draw
 namespace {
 
 void glog(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
@@ -1904,7 +1904,7 @@ struct Gles
                 while (!line.empty() && (line.back() == '\n' || line.back() == '\r')) line.pop_back();
                 if (!grec_seen.insert(line).second) continue;
                 ++n;
-                if (gprewarm && !pal_ps_variant_unused(p_)) gwarm.push_back(WarmRec{v, p_, fl});
+                if (gprewarm) gwarm.push_back(WarmRec{v, p_, fl});
             }
             fclose(f);
             return n;
@@ -1924,13 +1924,14 @@ struct Gles
                 i = c == std::string::npos ? a.size() : c + 1;
             }
         }
-        // Skyrim's pixel-shader variants (pal_ps_variants): every record again with each variant this session binds in
-        // place of its pixel shader (Interior Lighting Fast's twin, Specular Off's no-specular one), unless a list has it
-        size_t derived = 0;
+        // Skyrim's lighting shaders (pal_ps_variants): every record again with each shader the current settings draw in
+        // place of its pixel shader (Interior Lighting Fast's twin, Specular Off's no-specular one, or the game's own for
+        // a variant recorded under other settings), unless a list has it; then the records of shaders never drawn go
+        size_t derived = 0, unused = 0;
         if (gprewarm)
+        {
             for (size_t i = 0, n0 = gwarm.size(); i < n0; ++i)
-                if (const std::vector<std::string>* vars = pal_ps_variants(gwarm[i].ps))
-                    for (const std::string& v : *vars)
+                for (const std::string& v : pal_ps_variants(gwarm[i].ps))
                     {
                         char b[160];
                         snprintf(b, sizeof b, "G1 %s %s %u", gwarm[i].vs.c_str(), v.c_str(), gwarm[i].flags);
@@ -1940,6 +1941,10 @@ struct Gles
                         gwarm.push_back(std::move(w));
                         ++derived;
                     }
+            const size_t n1 = gwarm.size();
+            gwarm.erase(std::remove_if(gwarm.begin(), gwarm.end(), [](const WarmRec& w) { return pal_ps_variant_unused(w.ps); }), gwarm.end());
+            unused = n1 - gwarm.size();
+        }
         gwarm_total = gwarm.size();
         {   // the listed shaders the pack does not hold: looked for in the game's shader files on a thread
             std::unordered_set<std::string> need;
@@ -1948,7 +1953,7 @@ struct Gles
                     if (!by_sha.count(*k) && !pack_index.count(*k)) need.insert(*k);
             shsrc_start(need);
         }
-        glog("[gfx] program list: %zu records to check (%d local, %d shipped, %zu shader variants of them)\n", gwarm.size(), local < 0 ? 0 : local, extra, derived);
+        glog("[gfx] program list: %zu records to check (%d local, %d shipped, %zu shader variants added, %zu never drawn left out)\n", gwarm.size(), local < 0 ? 0 : local, extra, derived, unused);
     }
     void record_program(const Shader* v, const Shader* p_, uint32_t flags)
     {
@@ -2057,6 +2062,16 @@ struct Gles
             }
         }
         swap();
+    }
+    // renderer thread, after a Present: a shader-related setting changed (OP_SHADER_SETTINGS). The lists are read
+    // again (their variants follow the new settings), and what is not linked yet gets the screen as at start
+    void settings_recompile(bool (*tick)(), void (*swap)())
+    {
+        if (!cache_on) return;
+        gwarm.clear(); grec_seen.clear();
+        gwarm_cur = 0; gwarm_logged = false;
+        load_program_list();
+        precompile(tick, swap);
     }
     void precompile(bool (*tick)(), void (*swap)())
     {
@@ -4378,7 +4393,7 @@ struct Gles
         case OP_QUERY_END: query_end(w[0]); break;
         case OP_TEX_NEED: tex_need = w[0]; break;
         case OP_DBG_TINT: dbg_tint = w[0]; break;
-        case OP_PRESENT: case OP_TEX_STAGE_STATE: case OP_SET_TRANSFORM: break;
+        case OP_PRESENT: case OP_TEX_STAGE_STATE: case OP_SET_TRANSFORM: case OP_SHADER_SETTINGS: break;
         default: warn("unknown packet " + std::to_string(op)); break;
         }
     }
@@ -4397,3 +4412,4 @@ void gles_packet(Gles* g, uint32_t op, const uint32_t* p, uint32_t bytes) { g->p
 void gles_present(Gles* g) { g->present(); }
 void gles_overlay(Gles* g, const char* text) { g->ov_text = text; }
 void gles_precompile(Gles* g, bool (*tick)(), void (*swap)()) { g->precompile(tick, swap); }
+void gles_settings_recompile(Gles* g, bool (*tick)(), void (*swap)()) { g->settings_recompile(tick, swap); }

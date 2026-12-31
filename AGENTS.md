@@ -399,10 +399,14 @@ done yet, on every core but one, under a full-screen count and ETA; B or Escape 
 warm-up). Nothing is drawn under 0.5 s. Done records go to `vkshaders/precompiled.txt` under the driver's
 pipeline-cache UUID + version (a driver update compiles again). Vulkan keeps the driver-cache data per shader pair in
 an append-only `vkshaders/p_<stamp>.pack` + `.idx` (`FNV_VK_PIPESTORE`, default 1) instead of one shared
-`pipelines.bin` held in memory; The lists name the game's shaders; `pal_ps_variants()` (pal_d3d9.cpp) adds each record again with the variants the
-session's settings bind (Interior Lighting Fast's 2-light twin, Specular Off's no-specular one, both together),
-`pal_lightcap_twin()` gives their bytecode, and listed variants these settings never bind are skipped
-(`pal_ps_variant_unused()`). Skyrim defaults: 6301 pipelines built (+378 derived); Fast + Specular Off: 8818. Cold
+`pipelines.bin` held in memory; Skyrim's lighting shaders follow the drawn set (pal_d3d9.cpp, the rules of `ps_bind_id()`): for the current
+Interior Lighting / Specular settings, `pal_ps_variants()` maps a record's lighting shader (the game's, or a variant
+recorded under other settings) to the shaders drawn in its place, `pal_ps_variant_unused()` marks those never drawn
+(their records are left out), `pal_lightcap_twin()` gives a variant's bytecode. A change in the Display menu emits
+`OP_SHADER_SETTINGS`; after the next Present the host (`host_linux_gfx.cpp`) reloads the renderer's lists and runs
+the screen again for what is new (`vk_settings_recompile` / `gles_settings_recompile`; the shader-file scan
+`shsrc_start` can run again). PC, Vulkan: defaults 6528 pipelines, Fast + Specular Off 6218; Off -> On mid-session:
+3394 more. `FNV_TEST_SPECULAR_FLIP=<s>` flips Specular once at s seconds (tests). Cold
 compile, Skyrim: RG35XX Pro 241 s (Vulkan), R36S clone 499 s (Vulkan) / 688 s (GLES).
 
 **Skyrim runtime fixes from the private tree (2026-12-31 sync):** IOManager try-insert (0x00af8870) writes the old

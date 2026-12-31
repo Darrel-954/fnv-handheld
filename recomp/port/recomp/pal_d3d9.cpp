@@ -2812,6 +2812,9 @@ void pal_d3d9_ui_begin()
     emit(OP_UI_BEGIN, {});
 #endif
 }
+// a setting that changes which shaders are drawn (Skyrim's Interior Lighting / Specular): the renderer compiles what the
+// new settings need at its next Present, under the "Compiling shaders" screen
+void pal_d3d9_shader_settings() { emit(OP_SHADER_SETTINGS, {}); }
 void pal_d3d9_occ_mark()
 {
 #ifndef __EMSCRIPTEN__   // the browser renderer has no occlusion map
@@ -2825,67 +2828,79 @@ void pal_d3dx_load_surface_from_memory(FnvCpu& s) { d3dx_load_surface_from_memor
 void pal_sha1(const uint8_t* p, uint32_t n, uint32_t out[5]) { sha1(p, n, out); }
 // The pixel-shader variants made here from the game's shaders (Skyrim): Interior Lighting Fast's capped-light twin,
 // Specular Off's no-specular one, and both together. gfx_shsrc's scan of the shader files never finds them, so the
-// renderers' warm-up asks here: pal_lightcap_twin() gives a variant's bytecode by its own SHA-1 key, and
-// pal_ps_variants() the variants this session can bind in place of a game shader (by the settings at start), so each
-// renderer adds the records of its list again with those (the lists name the game's shaders and do not go stale when
-// the way the variants are made changes).
+// renderers' warm-up asks here. ps_bind_id() above picks, per draw: outdoors the no-specular variant with Specular Off
+// (if the shader has one), else the shader; indoors with Fast the no-specular capped one with Specular Off (if any),
+// else the capped twin (if any), else as outdoors. From those rules, for the current settings: pal_ps_variants() maps
+// any lighting shader of a list record (the game's, or a variant recorded under other settings) to the shaders drawn
+// in its place, pal_ps_variant_unused() says a lighting shader is never drawn, pal_lightcap_twin() gives a variant's
+// bytecode. Rebuilt when the settings change (renderer thread only).
 #ifdef FNV_GAME_TES5
 namespace intlight { bool fast(); bool specular(); }   // tes5_hooks.cpp: port.ini lighting= / specular=
 namespace {
 struct PsVariants
 {
     std::unordered_map<std::string, const std::vector<uint32_t>*> by_key;   // variant SHA-1 -> its tokens
-    std::unordered_map<std::string, std::vector<std::string>> of;          // game shader SHA-1 -> the variants wanted
-    std::unordered_set<std::string> wanted;                                 // every variant in `of`
+    std::unordered_map<std::string, std::vector<std::string>> of;          // lighting shader -> the shaders drawn for it
+    std::unordered_set<std::string> unused;                                 // lighting shaders never drawn
+    int fast = -1, spec_off = -1;                                           // the settings it was built for
 };
-const PsVariants& ps_variants()
+std::mutex g_psv_mx;   // the table below: renderer and GLES link threads read it, a settings change rebuilds it
+const PsVariants& ps_variants()   // with g_psv_mx held
 {
     static PsVariants v;
-    static std::once_flag once;
-    std::call_once(once, [] {
-        auto* lc = lightcap_map();
-        if (!lc) return;
-        auto key = [](const std::vector<uint32_t>& t) {
-            uint32_t h[5];
-            sha1((const uint8_t*)t.data(), (uint32_t)t.size() * 4, h);
-            char k[48];
-            snprintf(k, sizeof k, "%08x%08x%08x%08x%08x", h[0], h[1], h[2], h[3], h[4]);
-            return std::string(k);
-        };
-        const bool fast = intlight::fast(), spec_off = !intlight::specular();
-        for (auto& kv : *lc)
-        {
-            const std::string k = key(kv.second);
-            v.by_key[k] = &kv.second;
-            if (fast) { v.of[kv.first].push_back(k); v.wanted.insert(k); }
-        }
-        for (auto& kv : g_lc_nospec)
-        {
-            if (!kv.second.ns.empty())
-            {
-                const std::string k = key(kv.second.ns);
-                v.by_key[k] = &kv.second.ns;
-                if (spec_off) { v.of[kv.first].push_back(k); v.wanted.insert(k); }
-            }
-            if (!kv.second.nscap.empty())
-            {
-                const std::string k = key(kv.second.nscap);
-                v.by_key[k] = &kv.second.nscap;
-                if (spec_off && fast) { v.of[kv.first].push_back(k); v.wanted.insert(k); }
-            }
-        }
-        char b[200];
-        snprintf(b, sizeof b, "[shader] variants for the warm-up lists: %zu known, %zu game shaders get %zu (Interior Lighting %s, Specular %s)\n",
-                 v.by_key.size(), v.of.size(), v.wanted.size(), fast ? "Fast" : "Full", spec_off ? "Off" : "On");
-        fnv_host_log(b);
-    });
+    const bool fast = intlight::fast(), spec_off = !intlight::specular();
+    if (v.fast == (int)fast && v.spec_off == (int)spec_off) return v;
+    v = PsVariants{};
+    v.fast = fast; v.spec_off = spec_off;
+    auto* lc = lightcap_map();
+    if (!lc) return v;
+    auto key = [](const std::vector<uint32_t>& t) {
+        uint32_t h[5];
+        sha1((const uint8_t*)t.data(), (uint32_t)t.size() * 4, h);
+        char k[48];
+        snprintf(k, sizeof k, "%08x%08x%08x%08x%08x", h[0], h[1], h[2], h[3], h[4]);
+        return std::string(k);
+    };
+    struct Roles { std::string alt, ns, nscap; };
+    std::unordered_map<std::string, Roles> game;   // every lighting shader of the game with its variants
+    for (auto& kv : *lc) { game[kv.first].alt = key(kv.second); v.by_key[game[kv.first].alt] = &kv.second; }
+    for (auto& kv : g_lc_nospec)
+    {
+        Roles& r = game[kv.first];
+        if (!kv.second.ns.empty()) { r.ns = key(kv.second.ns); v.by_key[r.ns] = &kv.second.ns; }
+        if (!kv.second.nscap.empty()) { r.nscap = key(kv.second.nscap); v.by_key[r.nscap] = &kv.second.nscap; }
+    }
+    std::unordered_set<std::string> known, drawn;
+    auto add = [&](const std::string& from, const std::string& to) {
+        auto& o = v.of[from];
+        if (to != from && std::find(o.begin(), o.end(), to) == o.end()) o.push_back(to);
+    };
+    for (auto& kv : game)
+    {
+        const std::string& g = kv.first; const Roles& r = kv.second;
+        const std::string out = spec_off && !r.ns.empty() ? r.ns : g;
+        const std::string in = fast && !r.alt.empty() ? (spec_off && !r.nscap.empty() ? r.nscap : r.alt) : out;
+        drawn.insert(out); drawn.insert(in);
+        known.insert(g);
+        add(g, out); add(g, in);
+        if (!r.alt.empty()) { known.insert(r.alt); add(r.alt, in); }
+        if (!r.ns.empty()) { known.insert(r.ns); add(r.ns, out); }
+        if (!r.nscap.empty()) { known.insert(r.nscap); add(r.nscap, in); }
+    }
+    for (const std::string& k : known) if (!drawn.count(k)) v.unused.insert(k);
+    for (auto it = v.of.begin(); it != v.of.end();) it = it->second.empty() ? v.of.erase(it) : std::next(it);
+    char b[200];
+    snprintf(b, sizeof b, "[shader] variants for the warm-up lists: %zu lighting shaders, %zu drawn, %zu never drawn (Interior Lighting %s, Specular %s)\n",
+             known.size(), drawn.size(), v.unused.size(), fast ? "Fast" : "Full", spec_off ? "Off" : "On");
+    fnv_host_log(b);
     return v;
 }
 }  // namespace
 #endif
-const std::vector<uint32_t>* pal_lightcap_twin(const std::string& key)
+const std::vector<uint32_t>* pal_lightcap_twin(const std::string& key)   // the tokens live as long as the process
 {
 #ifdef FNV_GAME_TES5
+    std::lock_guard<std::mutex> lk(g_psv_mx);
     const auto& v = ps_variants();
     auto it = v.by_key.find(key);
     return it != v.by_key.end() ? it->second : nullptr;
@@ -2894,25 +2909,27 @@ const std::vector<uint32_t>* pal_lightcap_twin(const std::string& key)
     return nullptr;
 #endif
 }
-// a variant this session's settings never bind (e.g. a no-specular record of a list made with Specular Off): skipped
+// a lighting shader the current settings never draw (a list record naming it is not built)
 bool pal_ps_variant_unused(const std::string& key)
 {
 #ifdef FNV_GAME_TES5
-    const auto& v = ps_variants();
-    return v.by_key.count(key) && !v.wanted.count(key);
+    std::lock_guard<std::mutex> lk(g_psv_mx);
+    return ps_variants().unused.count(key) != 0;
 #else
     (void)key;
     return false;
 #endif
 }
-const std::vector<std::string>* pal_ps_variants(const std::string& key)
+// the shaders the current settings draw in place of a list record's lighting shader (empty: itself, or not lighting)
+std::vector<std::string> pal_ps_variants(const std::string& key)
 {
 #ifdef FNV_GAME_TES5
+    std::lock_guard<std::mutex> lk(g_psv_mx);
     const auto& v = ps_variants();
     auto it = v.of.find(key);
-    return it != v.of.end() ? &it->second : nullptr;
+    if (it != v.of.end()) return it->second;
 #else
     (void)key;
-    return nullptr;
 #endif
+    return {};
 }

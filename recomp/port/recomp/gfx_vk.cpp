@@ -71,8 +71,8 @@ bool fnv_fxaa();   // fnv_hooks.cpp: Settings > Display "Anti-aliasing"
 
 bool g_vk_headless = false;   // set by host_linux_gfx.cpp (SDL offscreen driver): see drawable_size()
 const std::vector<uint32_t>* pal_lightcap_twin(const std::string& key);   // pal_d3d9.cpp: a pixel-shader variant's bytecode
-const std::vector<std::string>* pal_ps_variants(const std::string& key);  // pal_d3d9.cpp: the variants bound in place of a game shader
-bool pal_ps_variant_unused(const std::string& key);                      // pal_d3d9.cpp: a variant these settings never bind
+std::vector<std::string> pal_ps_variants(const std::string& key);        // pal_d3d9.cpp: the shaders drawn in place of a lighting shader
+bool pal_ps_variant_unused(const std::string& key);                      // pal_d3d9.cpp: a lighting shader these settings never draw
 namespace {
 void vlog(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
 void vlog(const char* fmt, ...)
@@ -3466,7 +3466,7 @@ struct Vk
                 if (prewarm)
                 {
                     WarmRec w;
-                    if (parse_record(line, w) && !pal_ps_variant_unused(w.ps)) { warm.push_back(std::move(w)); ++n; }
+                    if (parse_record(line, w)) { warm.push_back(std::move(w)); ++n; }
                 }
             }
             fclose(f);
@@ -3488,12 +3488,14 @@ struct Vk
                 a = b + 1;
             }
         }
-        // Skyrim's pixel-shader variants (pal_ps_variants): every record again with each variant this session binds in
-        // place of its pixel shader (Interior Lighting Fast's twin, Specular Off's no-specular one), unless a list has it
+        // Skyrim's lighting shaders (pal_ps_variants): every record again with each shader the current settings draw in
+        // place of its pixel shader (Interior Lighting Fast's twin, Specular Off's no-specular one, or the game's own for
+        // a variant recorded under other settings), unless a list has it; then the records of shaders never drawn go
+        size_t unused = 0;
         if (prewarm)
+        {
             for (size_t i = 0, n0 = warm.size(); i < n0; ++i)
-                if (const std::vector<std::string>* vars = pal_ps_variants(warm[i].ps))
-                    for (const std::string& v : *vars)
+                for (const std::string& v : pal_ps_variants(warm[i].ps))
                     {
                         std::string line = warm[i].line;
                         const size_t at = line.find(" " + warm[i].ps + " ");
@@ -3505,6 +3507,10 @@ struct Vk
                         warm.push_back(std::move(w));
                         ++derived;
                     }
+            const size_t n1 = warm.size();
+            warm.erase(std::remove_if(warm.begin(), warm.end(), [](const WarmRec& w) { return pal_ps_variant_unused(w.ps); }), warm.end());
+            unused = n1 - warm.size();
+        }
         warm_total = warm.size();
         const bool glwarm = prewarm && (!getenv("FNV_VK_GLWARM") || atoi(getenv("FNV_VK_GLWARM")));
         if (glwarm)
@@ -3541,7 +3547,7 @@ struct Vk
             shsrc_start(need);
         }
         if (pair_total) vlog("[vk] GLES program list: %llu more shader pairs to compile\n", (unsigned long long)pair_total);
-        vlog("[vk] pipeline list: %zu records (%d local, %d from FNV_VK_PIPELIST, %zu shader variants of them) to warm, mode %d\n", warm.size(), local, extra, derived, prewarm);
+        vlog("[vk] pipeline list: %zu records (%d local, %d from FNV_VK_PIPELIST, %zu shader variants added, %zu never drawn left out) to warm, mode %d\n", warm.size(), local, extra, derived, unused, prewarm);
     }
     void record_pipeline(const Shader* vsh, const Shader* psh, const PipeDesc& d)
     {
@@ -3676,6 +3682,15 @@ struct Vk
         ov_text = txt;
         present();
         begin_frame();
+    }
+    // renderer thread, after a Present: a shader-related setting changed (OP_SHADER_SETTINGS). The lists are read
+    // again (their variants follow the new settings), and what is not compiled yet gets the screen as at start
+    void settings_recompile(bool (*tick)())
+    {
+        warm.clear(); pair_warm.clear(); rec_seen.clear();
+        warm_cur = pair_cur = 0; warm_t1 = 0;
+        load_pipe_lists();
+        precompile(tick);
     }
     // renderer thread, right after vk_create; tick() pumps events and says whether to skip
     void precompile(bool (*tick)())
@@ -5270,3 +5285,4 @@ void vk_packet(Vk* v, uint32_t op, const uint32_t* w, uint32_t bytes)
 void vk_present(Vk* v) { v->present(); }
 void vk_overlay(Vk* v, const char* text) { v->ov_text = text ? text : ""; }
 void vk_precompile(Vk* v, bool (*tick)()) { v->precompile(tick); }
+void vk_settings_recompile(Vk* v, bool (*tick)()) { v->settings_recompile(tick); }

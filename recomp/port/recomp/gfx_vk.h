@@ -11,3 +11,4 @@ void vk_packet(Vk* v, uint32_t op, const uint32_t* payload, uint32_t bytes);
 void vk_present(Vk* v);                                      // scales the back buffer to the window and presents
 void vk_overlay(Vk* v, const char* text);                    // fps overlay text ("" none); stage 1 logs it only
 void vk_precompile(Vk* v, bool (*tick)());                   // the "Compiling shaders" screen before the first frame (FNV_PRECOMPILE)
+void vk_settings_recompile(Vk* v, bool (*tick)());   // after a Present: a shader setting changed (OP_SHADER_SETTINGS)
