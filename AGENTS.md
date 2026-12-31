@@ -98,7 +98,7 @@ builds -O2 with PGO from `profiles/tes5.proftext` (an RG35XX Pro GLES session an
 small levels (`Skyrim - Textures_s.bsa`, the rest streams from the ETC2 pack), patches the Journal menu
 (`scripts/tes5/patch_journal.py` -> `Data/Interface/quest_journal.swf`: the Display options) and copies
 `profiles/tes5.glprograms.txt` as `glprograms.txt` (GLES program warm-up list, 2838) and `profiles/tes5.vkpipelines.txt`
-as `vkpipelines.txt` (Vulkan pipeline warm-up list, 6026: shader hashes + pipeline state; the runtime skips records
+as `vkpipelines.txt` (Vulkan pipeline warm-up list, 6328: shader hashes + pipeline state; the runtime skips records
 whose shaders it cannot resolve) — the game's shader hashes from a cell tour, an every-item tour and play, no game
 data. Per-target renderer for Skyrim: `T_GFX_API_TES5` (else `T_GFX_API`). Skyrim lifts fold
 small displacements into guest loads/stores (`recomp/tools/recomp.py` ea_fold, `FNV_EA` in fnv_recomp.h; New Vegas's

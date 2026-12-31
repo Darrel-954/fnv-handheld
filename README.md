@@ -346,7 +346,7 @@ Skyrim folder). What differs from New Vegas:
   update, so new options arrive with an update). Two shader lists (the game's shader hashes and pipeline settings,
   found by a tour of every cell and of every item; no game data) go in next to the game: `glprograms.txt`
   (`profiles/tes5.glprograms.txt`, 2838 programs) for GLES and `vkpipelines.txt` (`profiles/tes5.vkpipelines.txt`,
-  6026 pipelines) for Vulkan. The game prepares those shaders in the background from the main menu on, instead of
+  6328 pipelines) for Vulkan. The game prepares those shaders in the background from the main menu on, instead of
   while you play. With GLES the first start spends about a minute on that in the main menu (an R36S did 1798 programs
   in 39 s) and keeps them in `shadercache/`; Vulkan keeps its pipelines in `vkshaders/`. Later starts skip it. It is
   not a hang.
