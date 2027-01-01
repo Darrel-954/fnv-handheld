@@ -93,6 +93,7 @@ extern "C" void fo3_dbg(uint32_t tag, uint32_t a, uint32_t b)
 #include <chrono>
 #include <vector>
 extern volatile uint32_t g_present_count;
+extern volatile uint32_t g_draw_stats[2];   // pal_d3d9.cpp: draw calls, primitives
 FnvCpu* fnv_host_guest_thread_cpu(uint32_t stack_size) __attribute__((weak));
 void f_00b22d20(FnvCpu& s);
 void f_00b22d20_orig(FnvCpu& s);
@@ -430,6 +431,7 @@ std::vector<float> tmp;
 const Cam* cam = nullptr;
 uint32_t proc = 0, last_main = ~0u, root = 0;
 uint32_t tested = 0, culled = 0, frames = 0, used = 0;
+pthread_t main_tid{};                         // the thread of the main culling pass (owns the map state; water occlusion)
 const bool log = getenv("FNV_OCC_LOG") != nullptr;
 inline float F(uint32_t a) { uint32_t v = M32(a); float f; memcpy(&f, &v, 4); return f; }
 bool load_map()
@@ -498,10 +500,16 @@ bool begin(uint32_t culler, uint32_t camera, uint32_t scene)
     uint32_t frame = g_present_count;
     if (proc || last_main == frame) return false;
     last_main = frame;
+    main_tid = pthread_self();
     Cam& c = cams[frame & 15];
     c.frame = frame;
     for (int i = 0; i < 16; ++i) c.m[i] = F(camera + 0x9c + 4 * i);
     c.n = F(camera + 0xdc + 16); c.f = F(camera + 0xdc + 20);
+    {   // the screen-space water reflection's copy (pal_occlusion.h g_pal_cam)
+        PalCamRec& r = g_pal_cam[frame & 15];
+        memcpy(r.m, c.m, sizeof r.m);
+        r.frame.store(frame, std::memory_order_release);
+    }
     static int zlog;
     if (log && zlog++ < 3)
     {
@@ -533,6 +541,335 @@ bool begin(uint32_t culler, uint32_t camera, uint32_t scene)
     return true;
 }
 }  // namespace occ
+// ---- water occlusion (ported from New Vegas, 2026-12-30) -------------------------------------------------------------
+// Fallout 3's TESWaterSystem::IsWaterNodeVisible is 0x007bd590 (found by its body: ref->Get3D via vtable +0x1d0, the
+// first-property type check, else the frustum test 0x00606d90(node, camera); ret 8; four water-system callers).
+// Clone Save 13 profile: the 256x256 water reflection pass was 610k of the frame's ~920k vertices.
+// New Vegas notes follow.
+// TESWaterSystem::IsWaterNodeVisible(apWaterRef, apCamera) (thiscall, ret 8): the water system's only visibility test
+// (reflection setup, LOD/placeable water updates, depth/stencil passes) is the view frustum, so water under the
+// terrain is "visible": WastelandNV's LOD water (Lake Mead's plane, under most of the map) made Goodsprings render
+// the 512x512 world and sky reflection maps every frame with no water on screen. With the occlusion map
+// (pal_occlusion.h) a visible answer is checked against the water's plane (z = the reference's height): every 4x4
+// block's farthest point is reconstructed in world space; when none lies below the water (sky blocks: the far
+// plane along the ray), terrain covers the water everywhere on screen and the answer becomes "not visible".
+// Conservative: the plane is treated as unbounded, the camera under the water or no recent map keeps the answer.
+// FNV_WATER_OCC=0 turns it off.
+extern float g_pal_fogparam[4];       // pal_d3d9.cpp: the vertex shaders' FogParam constant, as last set
+extern uint32_t g_pal_fog_frame;
+extern float g_pal_fogend_prev;
+namespace waterocc
+{
+uint32_t frame = ~0u, tests = 0, hidden = 0, logged = 0;
+float last_h = 0; bool last_vis = true;
+char why[200];                                // FNV_WATER_LOG: what made the last test "visible"
+bool plane_visible(float h)
+{
+    strcpy(why, "no map");
+    if (!occ::load_map()) return true;
+    const occ::Cam& k = occ::cams[occ::map_frame & 15];
+    if (k.frame != occ::map_frame || g_present_count - occ::map_frame > 8 || !(k.n > 0.f) || !(k.f > k.n)) return true;
+    const float* m = k.m;
+    // world point p with row0.p + m3 = X W, row1.p + m7 = Y W, row3.p + m15 = W: A p = rhs, A = rows 0, 1, 3 (xyz)
+    const float a00 = m[0], a01 = m[1], a02 = m[2], a10 = m[4], a11 = m[5], a12 = m[6], a20 = m[12], a21 = m[13], a22 = m[14];
+    const float c00 = a11 * a22 - a12 * a21, c01 = a02 * a21 - a01 * a22, c02 = a01 * a12 - a02 * a11;
+    const float c10 = a12 * a20 - a10 * a22, c11 = a00 * a22 - a02 * a20, c12 = a02 * a10 - a00 * a12;
+    const float c20 = a10 * a21 - a11 * a20, c21 = a01 * a20 - a00 * a21, c22 = a00 * a11 - a01 * a10;
+    const float det = a00 * c00 + a01 * c10 + a02 * c20;
+    if (!(fabsf(det) > 1e-20f)) return true;
+    const float id = 1.f / det;
+    // only the height (z) is needed: z = row 2 of the inverse . rhs
+    const float i20 = c20 * id, i21 = c21 * id, i22 = c22 * id;
+    const float camz = i20 * -m[3] + i21 * -m[7] + i22 * -m[15];
+    if (camz < h + 16.f) { snprintf(why, sizeof why, "camera %.0f under the water", camz); return true; }   // leave it to the game
+    // a coarse level of the max pyramid (farthest depth per block: conservative), about 40x30
+    uint32_t L = 0;
+    while (L + 1 < occ::nlv && occ::lw[L] > 40) ++L;
+    const uint32_t W0 = occ::lw[L], H0 = occ::lh[L];
+    const float* z = occ::lv[L].data();
+    for (uint32_t y = 0; y < H0; ++y)
+        for (uint32_t x = 0; x < W0; ++x)
+        {
+            const float zd = z[y * W0 + x];
+            const float Wd = zd >= 0.99999f ? k.f : k.n * k.f / (k.f - zd * (k.f - k.n));   // view depth
+            // the block's whole extent: its lower corners in NDC (y up) at its farthest depth, so a terrain block is
+            // never too optimistic. A block with sky (farthest = the far plane) mixes sky and the terrain's edge: the
+            // sky is in its upper part, so its top corners are tested (the lower ones, carried 354k units out along a
+            // slightly downward ray, would put every horizon "below" any water)
+            const bool sky = zd >= 0.99999f;
+            for (int c = 0; c < 2; ++c)
+            {
+                const float X = ((float)(x + c) / (float)W0) * 2.f - 1.f, Y = 1.f - ((float)(y + (sky ? 0 : 1)) / (float)H0) * 2.f;
+                const float pz = i20 * (X * Wd - m[3]) + i21 * (Y * Wd - m[7]) + i22 * (Wd - m[15]);
+                if (pz < h + 64.f)
+                {
+                    snprintf(why, sizeof why, "block %u,%u of %ux%u%s depth %.0f height %.0f, camera %.0f", x, y, W0, H0,
+                             sky ? " (sky)" : "", Wd, pz, camz);
+                    return true;
+                }
+            }
+        }
+    return false;
+}
+// Footprint test (2027-01-01, FNV_WATER_FOOT=1). Fallout 3's water is a quadtree of distant-water tiles (16k..131k
+// units square, all at z 10500, nodes at world 0,0,0 with the geometry offset inside) plus small placed water, so
+// the unbounded plane above says "visible" whenever sky shows under the horizon. Here, once per frame and height,
+// every block corner whose ray (camera -> the farthest drawn point; same corners as above) goes under the water
+// height gives the point where it crosses it; a water node is visible only if a crossing lies in its world-bound
+// square. FNV_WATER_DUMP=<n>: n frames after the first test with a map, the map level and the crossings to
+// /tmp/wocc_<frame>.pgm (255 sky, crossings 0) and the log.
+struct Cross { float x, y, dist; uint16_t bx, by; bool sky; };
+uint32_t cross_fogged = 0;                // crossings dropped by FNV_WATER_FOGCUT in the current list
+std::vector<Cross> cross; uint32_t cross_frame = ~0u; float cross_h = 0, cross_camz = 0; int cross_state = 0;   // 0 ok, 1 no map, 2 under
+struct Rect { float x0, x1, y0, y1; };
+// the water node's leaf meshes (children at +0xa0, count +0xa6, world bound pointer +0x20), 3 levels, at most 64: a
+// distant-water tile's bound covers its whole quadtree square, its meshes only the water in it
+void leaf_rects(uint32_t node, int depth, std::vector<Rect>& out)
+{
+    auto heap = [](uint32_t a) { return a >= 0x40000000u && a < 0xf7000000u; };      // plausible guest heap
+    auto obj = [&](uint32_t a) { if (!heap(a)) return false; const uint32_t vt = M32(a); return vt >= 0x00400000u && vt < 0x01520000u; };
+    if (!obj(node) || out.size() >= 64) return;
+    // only NiNodes have children at +0xa0: geometry leaves hold other data there (a first build read it and crashed)
+    const bool is_node = M32(M32(node) + 0xcu) == 0x00588dc0u;      // NiObject::IsNode slot 3: "return this" for nodes
+    uint32_t kids = depth < 3 && is_node ? M32(node + 0xa0u) : 0u;
+    if (!heap(kids)) kids = 0;
+    const uint32_t n = kids ? (uint32_t)M16(node + 0xa6u) : 0u;
+    bool any = false;
+    for (uint32_t i = 0; i < n && i < 256; ++i)
+    {
+        const uint32_t c = M32(kids + 4 * i);
+        if (!obj(c)) continue;
+        any = true;
+        leaf_rects(c, depth + 1, out);
+    }
+    if (any) return;
+    const uint32_t b = M32(node + 0x20u);
+    if (!heap(b)) return;
+    const float r = occ::F(b + 12);
+    if (!(r > 0.f && r < 1e6f)) return;
+    out.push_back({occ::F(b) - r, occ::F(b) + r, occ::F(b + 4) - r, occ::F(b + 4) + r});
+}
+bool foot_visible(float h, const std::vector<Rect>& rects)
+{
+    if (cross_frame != g_present_count || cross_h != h)
+    {
+        cross_frame = g_present_count; cross_h = h; cross.clear(); cross_fogged = 0; cross_state = 1;
+        if (!occ::load_map()) return true;
+        const occ::Cam& k = occ::cams[occ::map_frame & 15];
+        if (k.frame != occ::map_frame || g_present_count - occ::map_frame > 8 || !(k.n > 0.f) || !(k.f > k.n)) return true;
+        const float* m = k.m;
+        const float a00 = m[0], a01 = m[1], a02 = m[2], a10 = m[4], a11 = m[5], a12 = m[6], a20 = m[12], a21 = m[13], a22 = m[14];
+        const float c00 = a11 * a22 - a12 * a21, c01 = a02 * a21 - a01 * a22, c02 = a01 * a12 - a02 * a11;
+        const float c10 = a12 * a20 - a10 * a22, c11 = a00 * a22 - a02 * a20, c12 = a02 * a10 - a00 * a12;
+        const float c20 = a10 * a21 - a11 * a20, c21 = a01 * a20 - a00 * a21, c22 = a00 * a11 - a01 * a10;
+        const float det = a00 * c00 + a01 * c10 + a02 * c20;
+        if (!(fabsf(det) > 1e-20f)) return true;
+        const float id = 1.f / det;
+        const float i00 = c00 * id, i01 = c01 * id, i02 = c02 * id, i10 = c10 * id, i11 = c11 * id, i12 = c12 * id;
+        const float i20 = c20 * id, i21 = c21 * id, i22 = c22 * id;
+        const float camx = i00 * -m[3] + i01 * -m[7] + i02 * -m[15], camy = i10 * -m[3] + i11 * -m[7] + i12 * -m[15];
+        const float camz = i20 * -m[3] + i21 * -m[7] + i22 * -m[15];
+        cross_camz = camz;
+        if (camz < h + 16.f) { cross_state = 2; return true; }
+        cross_state = 0;
+        uint32_t L = 0;                                           // a finer level than above: up to ~80 blocks wide
+        while (L + 1 < occ::nlv && occ::lw[L] > 80) ++L;
+        const uint32_t W0 = occ::lw[L], H0 = occ::lh[L];
+        const float* z = occ::lv[L].data();
+        for (uint32_t y = 0; y < H0; ++y)
+            for (uint32_t x = 0; x < W0; ++x)
+            {
+                const float zd = z[y * W0 + x];
+                const bool sky = zd >= 0.99999f;
+                const float Wd = sky ? k.f : k.n * k.f / (k.f - zd * (k.f - k.n));
+                for (int c = 0; c < 2; ++c)
+                {
+                    const float X = ((float)(x + c) / (float)W0) * 2.f - 1.f, Y = 1.f - ((float)(y + (sky ? 0 : 1)) / (float)H0) * 2.f;
+                    const float rx = X * Wd - m[3], ry = Y * Wd - m[7], rz = Wd - m[15];
+                    const float pz = i20 * rx + i21 * ry + i22 * rz;
+                    if (!(pz < h + 64.f)) continue;
+                    const float px = i00 * rx + i01 * ry + i02 * rz, py = i10 * rx + i11 * ry + i12 * rz;
+                    const float tt = pz < h ? (camz - h) / (camz - pz) : 1.f;
+                    const float qx = camx + (px - camx) * tt, qy = camy + (py - camy) * tt, qz = camz + (pz - camz) * tt;
+                    const float dist = sqrtf((qx - camx) * (qx - camx) + (qy - camy) * (qy - camy) + (qz - camz) * (qz - camz));
+                    // FNV_WATER_FOGCUT=<fraction> (visual trade-off, default off): water seen only beyond that fraction
+                    // of the fog end (the largest FogParam.x of the last frame) counts as hidden: it is fogged to
+                    // nearly the fog colour, and its reflection with it
+                    static const float fogcut = getenv("FNV_WATER_FOGCUT") ? (float)atof(getenv("FNV_WATER_FOGCUT")) : 0.f;
+                    if (fogcut > 0.f && g_pal_fogend_prev > 0.f && dist > fogcut * g_pal_fogend_prev) { ++cross_fogged; continue; }
+                    cross.push_back({qx, qy, dist, (uint16_t)x, (uint16_t)y, sky});
+                }
+            }
+        static const uint32_t dump_at = getenv("FNV_WATER_DUMP") ? (uint32_t)atoi(getenv("FNV_WATER_DUMP")) : 0;
+        static bool dumped = false;
+        static uint32_t first = 0;                                // frames counted from the first test with a map
+        if (!first) first = g_present_count;
+        if (dump_at && !dumped && g_present_count >= first + dump_at)
+        {
+            dumped = true;
+            char fn[64]; snprintf(fn, sizeof fn, "/tmp/wocc_%u.pgm", g_present_count);
+            if (FILE* f = fopen(fn, "wb"))
+            {
+                std::vector<uint8_t> img(W0 * H0);
+                for (uint32_t i = 0; i < W0 * H0; ++i)
+                {
+                    const float zd = z[i];
+                    const float d = 5.f / (1.f - zd + 1e-7f);
+                    const int v = (int)(log2f(d < 1 ? 1 : d) * 14.f);
+                    img[i] = zd >= 0.99999f ? 255 : v > 250 ? 250 : (uint8_t)(v < 8 ? 8 : v);
+                }
+                for (const Cross& q : cross) img[q.by * W0 + q.bx] = 0;
+                fprintf(f, "P5 %u %u 255\n", W0, H0); fwrite(img.data(), 1, img.size(), f); fclose(f);
+                char b[260]; snprintf(b, sizeof b, "[water] dump %s: %ux%u, camera %.0f %.0f %.0f, %zu crossings, FogParam %g %g %g %g (frame %u, now %u)\n", fn, W0, H0, camx, camy, camz, cross.size(),
+                                      g_pal_fogparam[0], g_pal_fogparam[1], g_pal_fogparam[2], g_pal_fogparam[3], g_pal_fog_frame, (uint32_t)g_present_count);
+                fnv_host_log(b);
+                for (size_t i = 0; i < cross.size() && i < 24; ++i)
+                {
+                    snprintf(b, sizeof b, "[water]   crossing block %u,%u%s at %.0f %.0f\n", cross[i].bx, cross[i].by, cross[i].sky ? " (sky)" : "", cross[i].x, cross[i].y);
+                    fnv_host_log(b);
+                }
+            }
+        }
+    }
+    if (cross_state == 1) { strcpy(why, "no map"); return true; }
+    if (cross_state == 2) { snprintf(why, sizeof why, "camera %.0f under the water", cross_camz); return true; }
+    for (const Cross& q : cross)
+        for (const Rect& rc : rects)
+        if (q.x >= rc.x0 && q.x <= rc.x1 && q.y >= rc.y0 && q.y <= rc.y1)
+        {
+            snprintf(why, sizeof why, "crossing at %.0f %.0f dist %.0f, block %u,%u%s; %u fogged out, fog end %.0f", q.x, q.y, q.dist, q.bx, q.by, q.sky ? " (sky)" : "", cross_fogged, g_pal_fogend_prev);
+            return true;
+        }
+    snprintf(why, sizeof why, "%zu crossings (%u fogged out, fog end %.0f), none in its %zu mesh squares", cross.size(), cross_fogged, g_pal_fogend_prev, rects.size());
+    return false;
+}
+}  // namespace waterocc
+void f_007bd590_orig(FnvCpu& s);
+void f_007bd590(FnvCpu& s)
+{
+    static const bool on = !getenv("FNV_WATER_OCC") || atoi(getenv("FNV_WATER_OCC"));
+    const uint32_t ref = M32(s.esp + 4);
+    f_007bd590_orig(s);
+    if ((s.eax & 0xffu) && ref)   // the game calls this water visible: its height for the screen-space reflection
+    {
+        const uint32_t n3 = [&] { const uint32_t e0 = s.ecx, a0 = s.eax, d0 = s.edx; s.ecx = ref; uint32_t n = fnv_guest_call(s, M32(M32(ref) + 0x1d0u), nullptr, 0);
+                                  s.ecx = e0; s.eax = a0; s.edx = d0; return n; }();
+        const uint32_t b3 = n3 ? M32(n3 + 0x20u) : 0;
+        if (b3 && occ::F(b3 + 12) > 1.5f && occ::F(b3 + 12) < 1e6f) g_pal_water_h.store(occ::F(b3 + 8), std::memory_order_relaxed);
+    }
+    if (!on || !g_pal_occlusion || !(s.eax & 0xffu) || !ref) return;
+    if (!pthread_equal(pthread_self(), occ::main_tid)) return;     // the map state is the main pass thread's
+    static const bool foot = getenv("FNV_WATER_FOOT") && atoi(getenv("FNV_WATER_FOOT"));
+    static const bool log = getenv("FNV_WATER_LOG") != nullptr;
+    // TESObjectREFR position in Fallout 3 is +0x2c/+0x30/+0x34 (+0x38 = scale: the port read 1.0 as the water height
+    // until 2027-01-01; New Vegas's layout is 4 bytes further on). The water itself: distant-water quadtree tiles
+    // (16k..131k units square) at z 10500, nodes at world 0,0,0 with the geometry offset inside.
+    float h = occ::F(ref + 0x34);
+    // the water's node (ref->Get3D, vtable +0x1d0) for its world position (+0x8c) and world bound (pointer +0x20)
+    uint32_t node = 0, wb = 0;
+    {
+        const uint32_t ecx0 = s.ecx, eax0 = s.eax, edx0 = s.edx;
+        s.ecx = ref; node = fnv_guest_call(s, M32(M32(ref) + 0x1d0u), nullptr, 0);
+        s.ecx = ecx0; s.eax = eax0; s.edx = edx0;
+        if (node) wb = M32(node + 0x20u);
+    }
+    if (log && node)
+    {
+        static uint32_t seen[64]; static int nseen = 0;
+        bool known = false;
+        for (int i = 0; i < nseen; ++i) known |= seen[i] == ref;
+        if (!known && nseen < 64)
+        {
+            seen[nseen++] = ref;
+            char b3[400];
+            snprintf(b3, sizeof b3, "[water] ref %08x type %02x pos +30 %.0f %.0f %.0f (+24..3c: %.1f %.1f %.1f %.1f %.1f %.1f %.1f) node %08x world %.0f %.0f %.0f bound %s%.0f %.0f %.0f r %.0f\n",
+                     ref, (unsigned)(uint8_t)M8(ref + 4), occ::F(ref + 0x30), occ::F(ref + 0x34), occ::F(ref + 0x38), occ::F(ref + 0x24), occ::F(ref + 0x28),
+                     occ::F(ref + 0x2c), occ::F(ref + 0x30), occ::F(ref + 0x34), occ::F(ref + 0x38), occ::F(ref + 0x3c), node,
+                     occ::F(node + 0x8c), occ::F(node + 0x90), occ::F(node + 0x94), wb ? "" : "none ", wb ? occ::F(wb) : 0.f,
+                     wb ? occ::F(wb + 4) : 0.f, wb ? occ::F(wb + 8) : 0.f, wb ? occ::F(wb + 12) : 0.f);
+            fnv_host_log(b3);
+            std::vector<waterocc::Rect> lr; waterocc::leaf_rects(node, 0, lr);
+            std::string m = "[water]   meshes:";
+            for (size_t i = 0; i < lr.size() && i < 8; ++i)
+            { char q[80]; snprintf(q, sizeof q, " %.0f..%.0f,%.0f..%.0f", lr[i].x0, lr[i].x1, lr[i].y0, lr[i].y1); m += q; }
+            m += " (" + std::to_string(lr.size()) + ")\n";
+            fnv_host_log(m.c_str());
+        }
+    }
+    bool use_foot = false;
+    static std::vector<waterocc::Rect> rects;
+    const float wr = wb ? occ::F(wb + 12) : 0.f;
+    if (wr > 1.5f && wr < 1e6f)
+    {
+        h = occ::F(wb + 8);                                       // the water surface: the bound's centre z (flat tiles;
+                                                                  // the nodes sit at world 0,0,0 with the offset inside)
+        if (foot)
+        {
+            rects.clear();
+            waterocc::leaf_rects(node, 0, rects);
+            if (rects.empty()) rects.push_back({occ::F(wb) - wr, occ::F(wb) + wr, occ::F(wb + 4) - wr, occ::F(wb + 4) + wr});
+            use_foot = true;
+        }
+    }
+    const uint32_t fr = g_present_count;
+    bool vis;
+    if (!use_foot && fr == waterocc::frame && h == waterocc::last_h) vis = waterocc::last_vis;   // several calls a frame
+    else
+    {
+        vis = use_foot ? waterocc::foot_visible(h, rects) : waterocc::plane_visible(h);
+        waterocc::frame = fr; waterocc::last_h = h; waterocc::last_vis = vis;
+        ++waterocc::tests;
+        if (!vis) ++waterocc::hidden;
+        if (log && (waterocc::logged < 8 || waterocc::tests % 300 == 0))
+        {
+            ++waterocc::logged;
+            char b2[400];
+            snprintf(b2, sizeof b2, "[water] occlusion: ref %08x height %.0f -> %s%s%s; %u of %u tests hidden; FogParam %g %g %g %g\n", ref, h,
+                     vis ? "visible (" : "hidden (", waterocc::why, ")", waterocc::hidden, waterocc::tests,
+                     g_pal_fogparam[0], g_pal_fogparam[1], g_pal_fogparam[2], g_pal_fogparam[3]);
+            fnv_host_log(b2);
+        }
+    }
+    // FNV_WATER_FORCEHIDE=1 (test): every water test answers "not visible": the ceiling of this hook
+    static const bool force = getenv("FNV_WATER_FORCEHIDE") && atoi(getenv("FNV_WATER_FORCEHIDE"));
+    if (force) vis = false;
+    // FNV_WATER_QUERY=<pixels> (2027-01-01; default 64, 0 = off): the renderer's count of water surface pixels in the main view
+    // (pal_occlusion.h g_pal_water_*, Vulkan, precise counts; measured 2 frames late). The engine draws the water surface
+    // whatever this hook answers (only its reflection goes), so the count keeps coming: fewer than <pixels> in the
+    // latest measured frame (at most 6 frames old) -> the reflection is skipped (1: only when no water pixel shows).
+    // Cost: water coming into view shows the last reflection for ~2-3 frames.
+    static const uint32_t wquery = getenv("FNV_WATER_QUERY") ? (uint32_t)atoi(getenv("FNV_WATER_QUERY")) : 64u;   // clone Save 13: 2 px, +42%
+    if (wquery && vis)
+    {
+        const uint32_t wf = g_pal_water_frame.load(std::memory_order_acquire);
+        if (wf && fr - wf <= 6 && g_pal_water_samples.load(std::memory_order_relaxed) < wquery)
+        {
+            vis = false;
+            snprintf(waterocc::why, sizeof waterocc::why, "%u water pixels in frame %u (%u water draws)", g_pal_water_samples.load(), wf, g_pal_water_draws.load(std::memory_order_relaxed));
+        }
+    }
+    // per-frame tally for FNV_WATER_LOG: refs answered visible / tested in the previous frame, every 100 frames
+    static uint32_t tf = 0, tv = 0, tn = 0;
+    if (fr != tf)
+    {
+        if (log && tn && fr % 100 == 0)
+        {
+            char b4[200]; snprintf(b4, sizeof b4, "[water] frame %u: %u of %u water tests visible; water pixels %u in %u draws (frame %u)\n", tf, tv, tn,
+                                   g_pal_water_samples.load(), g_pal_water_draws.load(), g_pal_water_frame.load());
+            fnv_host_log(b4);
+        }
+        tf = fr; tv = 0; tn = 0;
+    }
+    ++tn; if (vis) ++tv;
+    if (log && fr % 500 == 0)                                     // every test of one frame in 500, with its reason
+    {
+        char b5[360];
+        snprintf(b5, sizeof b5, "[water]   frame %u test %u: ref %08x node %08x height %.0f bound r %.0f foot %d -> %s (%s)\n", fr, tn, ref, node, h, wr,
+                 (int)use_foot, vis ? "visible" : "hidden", waterocc::why);
+        fnv_host_log(b5);
+    }
+    if (!vis) s.eax &= ~0xffu;
+}
 namespace drawdist
 {
 const float small = getenv("FNV_SMALL_DIST") ? (float)atof(getenv("FNV_SMALL_DIST")) : 3500.f;
@@ -602,6 +939,270 @@ void f_00b22ee0(FnvCpu& s)
     }
     f_00b22ee0_orig(s);
 }
+// FNV_REFL_LOG: draws and primitives issued inside each water-system function (inclusive), per frame every 300 frames
+// (diagnosis 2026-12-30: which one sends the reflection pass's geometry)
+namespace waterprof
+{
+const uint32_t kAddr[] = {0x007bd600u, 0x007bd8b0u, 0x007bdb70u, 0x007bde70u, 0x007be2e0u, 0x007beac0u, 0x007bf400u, 0x007bf6b0u, 0x007c0a00u, 0x007c2120u, 0x007bc190u, 0x007c1480u, 0x007c3400u, 0x007c2b60u};
+constexpr int kN = sizeof(kAddr) / sizeof(kAddr[0]);
+uint64_t calls[kN], draws[kN], prims[kN];
+uint32_t last_frame = 0;
+void report()
+{
+    static const bool on = getenv("FNV_REFL_LOG") != nullptr;
+    if (!on) return;
+    const uint32_t fr = g_present_count;
+    if (!last_frame) { last_frame = fr; return; }
+    if (fr - last_frame < 300) return;
+    const double n = fr - last_frame;
+    std::string b = "[refl] water functions per frame (calls, draws, prims):";
+    char t[96];
+    for (int i = 0; i < kN; ++i)
+        if (calls[i]) { snprintf(t, sizeof t, " %06x %.2f/%.1f/%.0f;", kAddr[i] & 0xffffff, calls[i] / n, draws[i] / n, prims[i] / n); b += t; calls[i] = draws[i] = prims[i] = 0; }
+    b += "\n";
+    fnv_host_log(b.c_str());
+    last_frame = fr;
+}
+}  // namespace waterprof
+namespace waterprof { uint32_t in_refl = 0, cull_calls = 0; void log_node(); }
+#define WATERPROF(I, A) void f_##A##_orig(FnvCpu& s); void f_##A(FnvCpu& s) { \
+    if (0x##A##u == 0x007bde70u) { waterprof::log_node(); ++waterprof::in_refl; } \
+    struct Out { uint32_t a; ~Out() { if (a == 0x007bde70u) --waterprof::in_refl; } } out_{0x##A##u}; \
+    const bool main = pthread_equal(pthread_self(), occ::main_tid); \
+    const uint32_t d0 = g_draw_stats[0], p0 = g_draw_stats[1]; f_##A##_orig(s); \
+    if (main) { waterprof::calls[I]++; waterprof::draws[I] += g_draw_stats[0] - d0; waterprof::prims[I] += g_draw_stats[1] - p0; waterprof::report(); } }
+WATERPROF(0, 007bd600)
+WATERPROF(1, 007bd8b0)
+WATERPROF(2, 007bdb70)
+WATERPROF(3, 007bde70)
+WATERPROF(4, 007be2e0)
+WATERPROF(5, 007beac0)
+WATERPROF(6, 007bf400)
+WATERPROF(7, 007bf6b0)
+WATERPROF(8, 007c0a00)
+WATERPROF(9, 007c2120)
+WATERPROF(10, 007bc190)
+WATERPROF(11, 007c1480)
+WATERPROF(12, 007c3400)
+WATERPROF(13, 007c2b60)
+namespace waterprof
+{
+// the node 0x007bde70 reflects ([0x12263b4]): name, children (name, child count), a few times
+void log_node()
+{
+    static const bool on = getenv("FNV_REFL_LOG") != nullptr;
+    static int n = 0;
+    if (!on) return;
+    if (n == 0 && g_present_count < 1200) return;
+    if (n++ >= 3 && n % 600) return;
+    uint32_t node = M32(0x012263b4u);
+    auto nm = [](uint32_t o) { uint32_t p = o ? M32(o + 8) : 0; return p ? (const char*)(uintptr_t)p : "-"; };
+    char t[200];
+    snprintf(t, sizeof t, "[refl] 7bde70 frame %u: node %08x '%s' vt %08x parent %08x '%s'; cull calls in the last call %u\n", g_present_count,
+             node, nm(node), node ? M32(node) : 0, node ? M32(node + 0x18) : 0, nm(node ? M32(node + 0x18) : 0), cull_calls);
+    std::string b = t;
+    uint32_t kids = node ? M32(node + 0xa0) : 0, k = node ? M16(node + 0xa6) : 0;
+    for (uint32_t i = 0; kids && i < k && i < 24; ++i)
+    {
+        uint32_t c = M32(kids + 4 * i);
+        if (!c) { b += "[refl]   (null)\n"; continue; }
+        snprintf(t, sizeof t, "[refl]   %u: %08x vt %08x '%s' (%u children)\n", i, c, M32(c), nm(c), (uint32_t)M16(c + 0xa6));
+        b += t;
+    }
+    fnv_host_log(b.c_str());
+}
+}  // namespace waterprof
+// the water reflection's node list (0x01226370, filled by 0x007bf6b0 through this push, culled by 0x00bd3850):
+// FNV_REFL_LOG names each node added; FNV_REFL_SKIP=<bits> (test) leaves out the adds whose index (0-based, per
+// fill) has its bit set
+void f_007bb3b0_orig(FnvCpu& s);
+void f_007bb3b0(FnvCpu& s)
+{
+    if (s.ecx == 0x01226370u)
+    {
+        static const bool log = getenv("FNV_REFL_LOG") != nullptr;
+        static const uint32_t skip = getenv("FNV_REFL_SKIP") ? (uint32_t)strtoul(getenv("FNV_REFL_SKIP"), nullptr, 0) : 0;
+        static uint32_t frame = ~0u, idx = 0, logged = 0;
+        if (frame != g_present_count) { frame = g_present_count; idx = 0; }
+        const uint32_t node = M32(M32(s.esp + 4)), i = idx++;
+        if (log && (logged < 12 || (g_present_count % 600 == 0)))
+        {
+            ++logged;
+            uint32_t nm = node ? M32(node + 8) : 0;
+            char t[200];
+            snprintf(t, sizeof t, "[refl] list add %u frame %u: node %08x vt %08x '%s' (%u children)%s\n", i, g_present_count, node,
+                     node ? M32(node) : 0, nm ? (const char*)(uintptr_t)nm : "-", node ? (uint32_t)M16(node + 0xa6) : 0,
+                     (skip >> i) & 1 ? " SKIPPED" : "");
+            fnv_host_log(t);
+            if (logged <= 4 && node)
+            {
+                std::string c = "[refl]     children:";
+                uint32_t kids = M32(node + 0xa0), n = M16(node + 0xa6);
+                for (uint32_t j = 0; kids && j < n && j < 10; ++j)
+                {
+                    uint32_t k = M32(kids + 4 * j), kn = k ? M32(k + 8) : 0;
+                    char u[96];
+                    snprintf(u, sizeof u, " '%s' vt %08x (%u) at %.0f %.0f %.0f r %.0f;", kn ? (const char*)(uintptr_t)kn : "-", k ? M32(k) : 0,
+                             k ? (uint32_t)M16(k + 0xa6) : 0, k ? occ::F(k + 0x58) : 0.f, k ? occ::F(k + 0x5c) : 0.f, k ? occ::F(k + 0x60) : 0.f,
+                             k ? occ::F(k + 0x2c) : 0.f);
+                    c += u;
+                }
+                c += "\n";
+                fnv_host_log(c.c_str());
+            }
+        }
+        // FNV_REFL_TREE=<frame> (diagnosis, 2027-01-01): once, at that frame, WorldRoot's tree (3 levels, names, child
+        // counts, world bound) to find the loaded cells' land nodes (New Vegas reflects those instead of the LOD)
+        static const uint32_t tree_at = getenv("FNV_REFL_TREE") ? (uint32_t)atoi(getenv("FNV_REFL_TREE")) : 0;
+        static bool tree_done = false;
+        if (tree_at && !tree_done && g_present_count >= tree_at)
+        {
+            tree_done = true;
+            struct D
+            {
+                static void go(uint32_t n, int depth, std::string& out)
+                {
+                    if (!n || n < 0x400000u) return;
+                    const uint32_t nm = M32(n + 8);
+                    const bool isnode = M32(M32(n) + 0xc) == 0x00588dc0u;
+                    const uint32_t kids = isnode ? M32(n + 0xa0) : 0, cnt = isnode ? M16(n + 0xa6) : 0;
+                    char t[200];
+                    snprintf(t, sizeof t, "[refltree] %*s%08x vt %08x '%s' %u children, at %.0f %.0f %.0f r %.0f, flags %08x\n", depth * 2, "", n, M32(n),
+                             nm ? (const char*)(uintptr_t)nm : "-", cnt, occ::F(n + 0x58), occ::F(n + 0x5c), occ::F(n + 0x60), occ::F(n + 0x2c), M32(n + 0x30));
+                    fnv_host_log(t);
+                    if (depth >= 4 || (nm && (!strcmp((const char*)(uintptr_t)nm, "Master Particle Systems") || !strcmp((const char*)(uintptr_t)nm, "WaterLOD") || !strcmp((const char*)(uintptr_t)nm, "Sky"))))
+                        return;
+                    for (uint32_t j = 0; kids && j < cnt && j < 12; ++j) go(M32(kids + 4 * j), depth + 1, out);
+                    (void)0;
+                }
+            };
+            std::string out;
+            char g[200];
+            snprintf(g, sizeof g, "[refltree] land LOD [0x01221480] %08x, object LOD [0x01221474] %08x, trees [0x01221478] %08x\n", M32(0x01221480u),
+                     M32(0x01221474u), M32(0x01221478u));
+            fnv_host_log(g);
+            D::go(M32(0x0123c70cu), 0, out);
+        }
+        if (i < 32 && ((skip >> i) & 1)) { s.esp += 8; return; }   // ret 4
+        // FNV_REFL_MODE=nv (2027-01-01, user: "port New Vegas's reflection setup to FO3"): New Vegas's water types
+        // (BGSPlaceableWater flags; FalloutNV.esm's big water WaterP2048x2048 0x10070fc7) reflect the sky and the
+        // loaded cells' terrain, not the distant LOD (TESWaterSystem::MTSetupSelectiveReflectionTexture: LOD land /
+        // buildings / trees only with their flags, land = the grid cells' 4 land quads). Here: the sky stays, the
+        // terrain LOD entry becomes the loaded cells' land nodes (cell roots under 'ObjectLODRoot', 9 children each,
+        // child 2 = the 4 land quads), object LOD and LOD trees are left out.
+        static const bool nvmode = getenv("FNV_REFL_MODE") && !strcmp(getenv("FNV_REFL_MODE"), "nv");
+        if (nvmode && node && (node == M32(0x01221474u) || node == M32(0x01221478u))) { s.esp += 8; return; }
+        if (nvmode && node && node == M32(0x01221480u))
+        {
+            uint32_t cells = 0;
+            const uint32_t wr = M32(0x0123c70cu);
+            const uint32_t ssn = wr && M16(wr + 0xa6) >= 2 ? M32(M32(wr + 0xa0) + 4) : 0;
+            for (uint32_t j = 0; ssn && j < M16(ssn + 0xa6) && !cells; ++j)
+            {
+                const uint32_t c = M32(M32(ssn + 0xa0) + 4 * j), nm = c ? M32(c + 8) : 0;
+                if (nm && !strcmp((const char*)(uintptr_t)nm, "ObjectLODRoot")) cells = c;
+            }
+            const uint32_t esp0 = s.esp, slot = M32(esp0 + 4), keep = M32(slot);
+            static uint32_t pushed_log = 0;
+            uint32_t pushed = 0;
+            for (uint32_t j = 0; cells && j < M16(cells + 0xa6); ++j)
+            {
+                const uint32_t c = M32(M32(cells + 0xa0) + 4 * j);
+                if (!c || M32(M32(c) + 0xc) != 0x00588dc0u || M16(c + 0xa6) != 9) continue;
+                const uint32_t land = M32(M32(c + 0xa0) + 8);
+                if (!land || M32(M32(land) + 0xc) != 0x00588dc0u || !M16(land + 0xa6)) continue;
+                M32(slot) = land;                          // the push takes a reference to the node pointer
+                s.esp = esp0; s.ecx = 0x01226370u;         // thiscall: the list (the previous push clobbered ecx)
+                f_007bb3b0_orig(s);
+                ++pushed;
+            }
+            M32(slot) = keep;
+            s.esp = esp0 + 8;                              // ret 4 (the LOD root itself is not pushed)
+            if (pushed_log < 4 || g_present_count % 1200 == 0)
+            {
+                ++pushed_log;
+                char t[120]; snprintf(t, sizeof t, "[refl] nv mode: %u loaded land nodes instead of the terrain LOD (frame %u)\n", pushed, g_present_count);
+                fnv_host_log(t);
+            }
+            return;
+        }
+        // FNV_REFL_DROP=land,objects,trees (test): leave those LOD roots out of the reflection (the list's other
+        // entries: the sky). land = [0x01221480] (the terrain LOD quadtree), objects = [0x01221474] (object LOD blocks),
+        // trees = [0x01221478] ('LOD Trees')
+        static const char* drop = getenv("FNV_REFL_DROP");
+        if (drop && node && ((strstr(drop, "land") && node == M32(0x01221480u)) || (strstr(drop, "objects") && node == M32(0x01221474u)) ||
+                             (strstr(drop, "trees") && node == M32(0x01221478u))))
+        { s.esp += 8; return; }
+    }
+    f_007bb3b0_orig(s);
+}
+// FNV_REFL_LOG=1 (diagnosis, 2026-12-30): culling passes of cameras other than the main one (the water reflection is
+// one): camera, scene root, two levels of child names (with child counts), the first 12 such passes and every 600th
+namespace refl
+{
+uint32_t passes = 0;
+const char* nm(uint32_t o) { uint32_t n = o ? M32(o + 8) : 0; return n ? (const char*)(uintptr_t)n : "-"; }
+void log_pass(uint32_t culler, uint32_t camera, uint32_t scene)
+{
+    static const bool on = getenv("FNV_REFL_LOG") != nullptr;
+    if (!on || !(passes < 12 || passes % 600 == 0)) { ++passes; return; }
+    ++passes;
+    std::string b;
+    char t[200];
+    snprintf(t, sizeof t, "[refl] pass %u frame %u: culler %08x (vt %08x) camera %08x scene %08x '%s' (vt %08x)\n", passes, g_present_count,
+             culler, culler ? M32(culler) : 0, camera, scene, nm(scene), scene ? M32(scene) : 0);
+    b += t;
+    uint32_t kids = scene ? M32(scene + 0xa0) : 0, n = scene ? M16(scene + 0xa6) : 0;
+    for (uint32_t i = 0; kids && i < n && i < 24; ++i)
+    {
+        uint32_t c = M32(kids + 4 * i);
+        if (!c) continue;
+        uint32_t k2 = M32(c + 0xa0), n2 = M16(c + 0xa6);
+        snprintf(t, sizeof t, "[refl]   %u: %08x vt %08x '%s' (%u children)", i, c, M32(c), nm(c), n2);
+        b += t;
+        for (uint32_t j = 0; k2 && j < n2 && j < 12; ++j)
+        {
+            uint32_t c2 = M32(k2 + 4 * j);
+            if (!c2) continue;
+            snprintf(t, sizeof t, " | '%s' %u", nm(c2), (uint32_t)M16(c2 + 0xa6));
+            b += t;
+        }
+        b += "\n";
+    }
+    fnv_host_log(b.c_str());
+}
+// every main-camera pass of frames 1200..1203 (after the load): is the reflection a second pass with the main camera?
+void log_main(uint32_t culler, uint32_t camera, uint32_t scene, uint32_t set)
+{
+    static const bool on = getenv("FNV_REFL_LOG") != nullptr;
+    static uint32_t first = 0;
+    if (!on) return;
+    if (!first && g_present_count >= 1200) first = g_present_count;
+    if (!first || g_present_count > first + 3) return;
+    char t[300];
+    snprintf(t, sizeof t, "[refl] main-camera pass frame %u: culler %08x vt %08x scene %08x '%s' set %08x; camera at %.0f %.0f %.0f, "
+             "view row %.3f %.3f %.3f\n", g_present_count, culler, M32(culler), scene, nm(scene), set,
+             occ::F(camera + 0x8c), occ::F(camera + 0x90), occ::F(camera + 0x94),
+             occ::F(camera + 0x9c + 48), occ::F(camera + 0x9c + 52), occ::F(camera + 0x9c + 56));
+    fnv_host_log(t);
+    uint32_t kids = scene ? M32(scene + 0xa0) : 0, n = scene ? M16(scene + 0xa6) : 0;
+    std::string b;
+    for (uint32_t i = 0; kids && i < n && i < 24; ++i)
+    {
+        uint32_t c = M32(kids + 4 * i);
+        if (!c) continue;
+        uint32_t k2 = M32(c + 0xa0), n2 = M16(c + 0xa6);
+        snprintf(t, sizeof t, "[refl]   %u: '%s' (%u)", i, nm(c), n2); b += t;
+        for (uint32_t j = 0; k2 && j < n2 && j < 16; ++j)
+        {
+            uint32_t c2 = M32(k2 + 4 * j);
+            if (c2) { snprintf(t, sizeof t, " | '%s' %u", nm(c2), (uint32_t)M16(c2 + 0xa6)); b += t; }
+        }
+        b += "\n";
+    }
+    fnv_host_log(b.c_str());
+}
+}  // namespace refl
 // NiCullingProcess::Process(camera, scene, set) (thiscall, ret 0xC): the main camera's pass, once per frame, engages
 void f_00b22df0(FnvCpu& s)
 {
@@ -657,6 +1258,7 @@ void f_00b31700(FnvCpu& s)
 // OnVisible is not worker-safe back to the game thread from a worker's copy
 void f_00b22d20(FnvCpu& s)
 {
+    if (waterprof::in_refl) ++waterprof::cull_calls;
     if (parcul::culler)
     {
         uint32_t o = M32(s.esp + 4);
@@ -1441,6 +2043,7 @@ bool fnv_fps_counter()
 // (menus, HUD, text native) and the option sets the world's resolution only (g_pal_world_w/h -> OP_RESIZE).
 #include "pal.h"
 #include "pal_d3d9.h"
+bool pal_simple_water();   // pal_d3d9.cpp (Simple water: wateropt below)
 namespace resopt {
 std::atomic<int> g_read{0};
 PalRes g_res;                                  // the saved choice ({0,0}: not set)
@@ -1476,6 +2079,7 @@ void callback(FnvCpu& s)
 }
 const char* ini_value(const char* app, const char* key)
 {
+    if (!strcasecmp(app, "Water") && !strcasecmp(key, "bUseWaterShader") && pal_simple_water()) return "0";   // Simple water
     if (strcasecmp(app, "Display")) return nullptr;
     bool w = !strcasecmp(key, "iSize W"), h = !strcasecmp(key, "iSize H");
     if (!w && !h) return nullptr;
@@ -1557,6 +2161,50 @@ void callback(FnvCpu& s)
 }
 }  // namespace drawopt
 
+// "Water" Full / Simple / Fastest (port.ini water=full|simple|fastest, default simple; user, 2027-01-01: "make it a
+// Simple water setting and enable it by default", then "enable SSR by default with Simple water ... add a fastest preset
+// that turns it off"; FNV_SIMPLE_WATER=0/1 and FNV_WATER_SSR=0/1 override; applies at the next start).
+// Simple: the engine's water shader switch off (bUseWaterShader=0 through the INI layer: no reflection pass), the water
+// surface shaders rewritten to a smooth dark water that lets the riverbed show faintly (gfx_d3dbc.cpp d3dbc_water_look)
+// and the quarter-res screen-space reflection (gfx_vk.cpp FNV_WATER_SSR; Vulkan only). Fastest: the same without the
+// reflection. Clone, the user's water save by the Anchorage walkway: full 17.3 fps, simple ~28, fastest ~28.5.
+namespace wateropt {
+int g_level = -1;   // 0 full, 1 simple, 2 fastest
+int level()
+{
+    if (g_level < 0)
+    {
+        const char* d = fnv_host_docs();
+        if (!d || !*d) return 1;   // not yet known: simple (the default); cached once the docs are set
+        const char* v = portini::get("water");
+        g_level = v && !strcmp(v, "full") ? 0 : v && !strcmp(v, "fastest") ? 2 : 1;
+    }
+    return g_level;
+}
+bool on()
+{
+    if (const char* e = getenv("FNV_SIMPLE_WATER")) return atoi(e) != 0;
+    return level() != 0;
+}
+bool ssr()
+{
+    if (const char* e = getenv("FNV_WATER_SSR")) return atoi(e) != 0;
+    return level() == 1;
+}
+int g_menu = -1;   // the choice made in the menu this session (applies at the next start)
+void callback(FnvCpu& s)
+{
+    settings::choice<3>(s, g_menu >= 0 ? g_menu : level(), [](int i) {
+        static const char* const names[3] = {"full", "simple", "fastest"};
+        g_menu = i;
+        portini::set("water", names[i]); settings::note("water (applies at the next start)", names[i]);
+    });
+}
+}  // namespace wateropt
+extern bool (*g_pal_simple_water_fn)();   // pal_d3d9.cpp
+extern bool (*g_pal_water_ssr_fn)();
+static const bool g_simple_water_hooked = [] { g_pal_simple_water_fn = wateropt::on; g_pal_water_ssr_fn = wateropt::ssr; return true; }();
+
 void imgspace_callback(FnvCpu& s);   // below
 // appends a Display option with 2-5 values
 static void add_display_option_n(FnvCpu& s, const char* label, uint32_t callback, const char* const* v, int nv)
@@ -1607,7 +2255,8 @@ void f_009677f0(FnvCpu& s)   // StartMenu::CreateMenuElements (cdecl): the port'
                           cb_res = fnv_host_register("FO3ResolutionOption", resopt::callback),
                           cb_aa = fnv_host_register("FO3AntiAliasingOption", aaopt::callback),
                           cb_is = fnv_host_register("FO3ImageSpaceOption", imgspace_callback),
-                          cb_api = fnv_host_register("FO3RendererOption", fpsopt::renderer_callback);
+                          cb_api = fnv_host_register("FO3RendererOption", fpsopt::renderer_callback),
+                          cb_wt = fnv_host_register("FO3WaterOption", wateropt::callback);
     add_display_option(s, "Interior Lighting", cb_lt, "Full", "Fast");
     add_display_option(s, "Draw Distance", cb_dd, "Full", "Far", "Medium", "Near", "Very Near");
     fpsopt::g_list.build_fps(fpsopt::cap());
@@ -1616,6 +2265,7 @@ void f_009677f0(FnvCpu& s)   // StartMenu::CreateMenuElements (cdecl): the port'
     add_display_option(s, "FPS Counter", cb_fc, "Off", "On");
     add_choice_option(s, "Resolution", cb_res, resopt::g_list);
     add_display_option(s, "Anti-aliasing", cb_aa, "Off", "FXAA");
+    add_display_option(s, "Water", cb_wt, "Full", "Simple", "Fastest");   // used at the next start
     if (pal_renderer_offered()) add_display_option(s, "Renderer", cb_api, "OpenGL ES", "Vulkan");   // used at the next start
 }
 

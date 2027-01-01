@@ -1,4 +1,5 @@
 // PAL Direct3D 9 (pal_d3d9.h): the device, its resources and the command ring.
+#include "pal_occlusion.h"
 #include "pal_d3d9.h"
 #include "pal_fs.h"
 #include <strings.h>
@@ -233,7 +234,9 @@ struct Shader { uint32_t id, stage, tokens, bytes; uint32_t obj; Device* dev; co
                 uint32_t ns = 0, nscap = 0;
                 const std::vector<uint32_t>* ns_tok = nullptr; const std::vector<uint32_t>* nscap_tok = nullptr;
                 uint8_t lc_n = 0, lc_s = 0;
-                uint32_t lvar = ~0u; };   // Skyrim lighting variant | file << 20 (FNV_PS_VARLOG)   // its game variant's point lights / shadowed lights (FNV_LC_SELECT)
+                uint32_t twin_flags = 0;   // FNV_PS_TRIV: 0x200 for the twins too (diagnosis)
+                uint32_t lvar = ~0u;
+                int fog_reg = -1; };   // Fallout 3: the vertex shader's FogParam register (CTAB), -1 none   // Skyrim lighting variant | file << 20 (FNV_PS_VARLOG)   // its game variant's point lights / shadowed lights (FNV_LC_SELECT)
 // Shader quality Low (FNV_PS_FLAT=1 / port.ini shaders=low; default off): the lit-object pixel shaders below sample s1
 // only as a tangent-space normal map (rgb * 2 - 1, normalised, dotted with the light vectors; alpha never read: checked
 // over all SLS2*.pso of shaderpackage017 with the translator). With OP_CREATE_SHADER stage bit 0x400 the renderer
@@ -1790,12 +1793,13 @@ inline void dec_restore_ib(Device*) {}
 void sha1(const uint8_t* p, uint32_t n, uint32_t out[5]);
 // the renderer id a pixel shader binds as: the game's, its capped twin (Interior Lighting Fast in an interior), or with
 // Specular Off its no-specular twin (capped too when Fast applies; created here on first use: emit is in command order)
-static uint32_t create_twin(const std::vector<uint32_t>& t)
+bool ps_trivial(const std::string* name);
+static uint32_t create_twin(const std::vector<uint32_t>& t, uint32_t flags = 0)
 {
     const uint32_t id = g_next_id.fetch_add(1), an = (uint32_t)t.size();
     uint32_t ah[5];
     sha1((const uint8_t*)t.data(), an * 4, ah);
-    emit(OP_CREATE_SHADER, {id, 1u, ah[0], ah[1], ah[2], ah[3], ah[4], an * 4}, t.data(), an * 4);
+    emit(OP_CREATE_SHADER, {id, 1u | flags, ah[0], ah[1], ah[2], ah[3], ah[4], an * 4}, t.data(), an * 4);
     return id;
 }
 static uint32_t ps_bind_id(Shader* sh, bool create)
@@ -1804,8 +1808,8 @@ static uint32_t ps_bind_id(Shader* sh, bool create)
 #ifdef FNV_GAME_TES5
     if (g_pal_spec_off)
     {
-        if (cap && sh->nscap_tok) { if (!sh->nscap && create) sh->nscap = create_twin(*sh->nscap_tok); if (sh->nscap) return sh->nscap; }
-        else if (!cap && sh->ns_tok) { if (!sh->ns && create) sh->ns = create_twin(*sh->ns_tok); if (sh->ns) return sh->ns; }
+        if (cap && sh->nscap_tok) { if (!sh->nscap && create) sh->nscap = create_twin(*sh->nscap_tok, sh->twin_flags); if (sh->nscap) return sh->nscap; }
+        else if (!cap && sh->ns_tok) { if (!sh->ns && create) sh->ns = create_twin(*sh->ns_tok, sh->twin_flags); if (sh->ns) return sh->ns; }
     }
 #endif
     return cap ? sh->alt : sh->id;
@@ -2322,6 +2326,89 @@ static const std::unordered_map<std::string, std::vector<uint32_t>>* lightcap_ma
     return &m;
 }
 #endif
+#ifdef FNV_GAME_FO3
+// FogParam (2027-01-01, the water occlusion's fog cut): the vertex shaders' constant tables (CTAB comment) name the
+// fog register; its value is copied when such a shader is bound or the register is set. Read by fo3_hooks.cpp.
+}  // namespace (the globals below are read by fo3_hooks.cpp)
+float g_pal_fogparam[4] = {0, 0, 0, 0};
+uint32_t g_pal_fog_frame = 0;
+float g_pal_fogend_prev = 0;           // the largest FogParam.x (fog end) set during the last complete frame
+namespace {
+static int ctab_reg(const uint8_t* src, uint32_t n, const char* want)
+{
+    const uint32_t* w = (const uint32_t*)src;
+    for (uint32_t i = 1; i < n;)
+    {
+        const uint32_t tok = w[i];
+        if ((tok & 0xffffu) != 0xfffeu) break;                  // comments come before the instructions
+        const uint32_t len = tok >> 16;
+        if (len >= 8 && i + 1 + len <= n && w[i + 1] == 0x42415443u)   // 'CTAB'
+        {
+            const uint8_t* base = (const uint8_t*)&w[i + 2];
+            const uint32_t bytes = (len - 1) * 4;
+            uint32_t cnt, info; memcpy(&cnt, base + 12, 4); memcpy(&info, base + 16, 4);
+            for (uint32_t c = 0; c < cnt && info + c * 20 + 20 <= bytes; ++c)
+            {
+                const uint8_t* e = base + info + c * 20;
+                uint32_t nm; uint16_t set, reg; memcpy(&nm, e, 4); memcpy(&set, e + 4, 2); memcpy(&reg, e + 6, 2);
+                if (set == 2 && nm < bytes && !strncmp((const char*)base + nm, want, bytes - nm) ) return reg;   // 2: float4
+            }
+        }
+        i += 1 + len;
+    }
+    return -1;
+}
+static void ctab_log(const uint8_t* src, uint32_t n, uint32_t id, uint32_t stage)   // FNV_FOG_LOG: a shader's constants
+{
+    const uint32_t* w = (const uint32_t*)src;
+    std::string out = "[fog] " + std::string(stage ? "ps " : "vs ") + std::to_string(id) + ":";
+    for (uint32_t i = 1; i < n;)
+    {
+        const uint32_t tok = w[i];
+        if ((tok & 0xffffu) != 0xfffeu) break;
+        const uint32_t len = tok >> 16;
+        if (len >= 8 && i + 1 + len <= n && w[i + 1] == 0x42415443u)
+        {
+            const uint8_t* base = (const uint8_t*)&w[i + 2];
+            const uint32_t bytes = (len - 1) * 4;
+            uint32_t cnt, info; memcpy(&cnt, base + 12, 4); memcpy(&info, base + 16, 4);
+            for (uint32_t c = 0; c < cnt && info + c * 20 + 20 <= bytes; ++c)
+            {
+                const uint8_t* e = base + info + c * 20;
+                uint32_t nm; uint16_t set, reg; memcpy(&nm, e, 4); memcpy(&set, e + 4, 2); memcpy(&reg, e + 6, 2);
+                if (nm < bytes) out += " " + std::string((const char*)base + nm, strnlen((const char*)base + nm, bytes - nm)) + (set == 2 ? "@c" : set == 3 ? "@s" : "@") + std::to_string(reg);
+            }
+        }
+        i += 1 + len;
+    }
+    out += "\n";
+    fnv_host_log(out.c_str());
+}
+static inline void fog_grab(Device* d, int reg)
+{
+    memcpy(g_pal_fogparam, d->vsf + reg * 4, 16);
+    static const bool flog = getenv("FNV_FOG_LOG") != nullptr;   // each distinct (vertex shader, FogParam) once
+    if (flog && d->vs)
+    {
+        static std::vector<std::pair<uint32_t, float>> seen;
+        const uint32_t id = ((Shader*)com_host(d->vs))->id;
+        bool known = false;
+        for (auto& q : seen) known |= q.first == id && q.second == g_pal_fogparam[0];
+        if (!known && seen.size() < 400)
+        {
+            seen.push_back({id, g_pal_fogparam[0]});
+            char b[160];
+            snprintf(b, sizeof b, "[fog] vs %u FogParam %.0f %.0f %.3f %.3f (frame %u)\n", id, g_pal_fogparam[0], g_pal_fogparam[1], g_pal_fogparam[2],
+                     g_pal_fogparam[3], g_present_count);
+            fnv_host_log(b);
+        }
+    }
+    static uint32_t cur_frame = 0; static float cur_max = 0;
+    if (g_present_count != cur_frame) { g_pal_fogend_prev = cur_max; cur_max = 0; cur_frame = g_present_count; }
+    if (g_pal_fogparam[0] > cur_max) cur_max = g_pal_fogparam[0];
+    g_pal_fog_frame = g_present_count;
+}
+#endif
 uint32_t new_shader(Device* d, uint32_t stage, uint32_t tokens)
 {
     static ComClass* cv = com_class("IDirect3DVertexShader9", {{"Release", sh_Release}, {"GetDevice", any_GetDevice}, {"GetFunction", sh_GetFunction}});
@@ -2331,6 +2418,7 @@ uint32_t new_shader(Device* d, uint32_t stage, uint32_t tokens)
     const uint8_t* src = (const uint8_t*)gbuf(tokens);
     uint32_t alt = 0;
     uint8_t lc_ns = 0;
+    uint32_t twin_flags = 0;
     const uint8_t* src0 = src; const uint32_t n0 = n;   // the game's tokens (before a replacement)
 #ifdef FNV_GAME_TES5
     if (stage == 1)
@@ -2344,6 +2432,16 @@ uint32_t new_shader(Device* d, uint32_t stage, uint32_t tokens)
             if (it != lc->end())
             {
                 lc_ns = g_lc_ns[key];
+                if (g_ps_stats)   // FNV_PS_TRIV on lighting names (L<variant>.<sha1>, as named below): the twins too
+                {
+                    auto vi = g_lc_var.find(key);
+                    if (vi != g_lc_var.end())
+                    {
+                        char nm[32]; snprintf(nm, sizeof nm, "L%05x.%08x", vi->second & 0xfffffu, h0[0]);
+                        const std::string ns(nm);
+                        if (ps_trivial(&ns)) twin_flags = 0x200u;
+                    }
+                }
                 if (getenv("FNV_PS_LIGHTCAP")) { src = (const uint8_t*)it->second.data(); n = (uint32_t)it->second.size(); }
                 else
                 {   // the twin: created next to the game's shader, bound by set_shader while g_pal_lightcap_on
@@ -2351,17 +2449,22 @@ uint32_t new_shader(Device* d, uint32_t stage, uint32_t tokens)
                     const uint32_t an = (uint32_t)it->second.size();
                     uint32_t ah[5];
                     sha1((const uint8_t*)it->second.data(), an * 4, ah);
-                    emit(OP_CREATE_SHADER, {alt, 1u, ah[0], ah[1], ah[2], ah[3], ah[4], an * 4}, it->second.data(), an * 4);
+                    emit(OP_CREATE_SHADER, {alt, 1u | twin_flags, ah[0], ah[1], ah[2], ah[3], ah[4], an * 4}, it->second.data(), an * 4);
                 }
             }
         }
 #endif
     Shader* sh = new Shader{g_next_id.fetch_add(1), stage, 0, n * 4, 0, d};
     sh->alt = alt;
+    sh->twin_flags = twin_flags;
     sh->lc_n = lc_ns & 15; sh->lc_s = lc_ns >> 4;
 #ifdef FNV_GAME_TES5
     if (stage == 1 && lightcap_map()) { uint32_t hh[5]; sha1(src0, n0 * 4, hh); char k2[48]; snprintf(k2, sizeof k2, "%08x%08x%08x%08x%08x", hh[0], hh[1], hh[2], hh[3], hh[4]); auto vi = g_lc_var.find(k2); if (vi != g_lc_var.end()) sh->lvar = vi->second;
         auto ni = g_lc_nospec.find(k2); if (ni != g_lc_nospec.end()) { if (!ni->second.ns.empty()) sh->ns_tok = &ni->second.ns; if (!ni->second.nscap.empty()) sh->nscap_tok = &ni->second.nscap; } }
+#endif
+#ifdef FNV_GAME_FO3
+    if (stage == 0) sh->fog_reg = ctab_reg(src0, n0, "FogParam");
+    { static const bool flog = getenv("FNV_FOG_LOG") != nullptr; if (flog) ctab_log(src0, n0, sh->id, stage); }
 #endif
     sh->tokens = low_u32(low_alloc(n * 4));
     memcpy((void*)(uintptr_t)sh->tokens, src, n * 4);
@@ -2371,7 +2474,12 @@ uint32_t new_shader(Device* d, uint32_t stage, uint32_t tokens)
     sh->name = shader_name(h);
     if (!sh->name && g_ps_stats && stage == 1)   // FNV_PS_STATS: unnamed pixel shaders (Skyrim) by their SHA-1 prefix
     {
-        char hx[16];
+        char hx[32];
+#ifdef FNV_GAME_TES5
+        // lighting shaders "L<variant hex>.<sha1>" (FNV_PS_TRIV=L: all of them; L<variant prefix>: a technique group)
+        if (sh->lvar != ~0u) snprintf(hx, sizeof hx, "L%05x.%08x", sh->lvar & 0xfffffu, h[0]);
+        else
+#endif
         snprintf(hx, sizeof hx, "%08x", h[0]);
         sh->name = new std::string(hx);
     }
@@ -2395,7 +2503,11 @@ void set_shader(FnvCpu& s, uint32_t stage)
     Device* d = D(s);
     (stage ? d->ps : d->vs) = A(1);
     uint32_t id = 0;
-    if (A(1)) { Shader* sh = (Shader*)com_host(A(1)); id = stage ? ps_bind_id(sh, true) : sh->id; }
+    if (A(1)) { Shader* sh = (Shader*)com_host(A(1)); id = stage ? ps_bind_id(sh, true) : sh->id;
+#ifdef FNV_GAME_FO3
+        if (!stage && sh->fog_reg >= 0) fog_grab(d, sh->fog_reg);
+#endif
+    }
     emit(OP_SET_SHADER, {stage, id});
     if (g_ps_stats && stage && A(1))
     {
@@ -2428,6 +2540,13 @@ void const_f(FnvCpu& s, uint32_t stage, bool set)
         }
         memcpy(arr + start * 4, src, count * 16);
         memset(sent + start, 1, count);
+#ifdef FNV_GAME_FO3
+        if (!stage && d->vs)
+        {
+            const int fr = ((Shader*)com_host(d->vs))->fog_reg;
+            if (fr >= (int)start && fr < (int)(start + count)) fog_grab(d, fr);
+        }
+#endif
         emit(OP_SHADER_CONST, {stage, start, count}, src, count * 16);
     }
     else memcpy(gbuf(A(2)), arr + start * 4, count * 16);
@@ -2735,6 +2854,20 @@ void pal_d3d_fill_level(uint32_t texture, uint32_t face, uint32_t level, const u
 std::atomic<bool> g_pal_buf_readback{false};
 std::atomic<uint32_t> g_pal_tex_pool{1};   // Texture Size -> streaming budget (pal_d3d9.h)
 std::atomic<uint32_t> g_pal_readback_done{0};
+// Simple water (gfx_d3dbc.cpp d3dbc_water_look): the game answers it (Fallout 3: fo3_hooks.cpp, port.ini water=); other games
+// leave the hook unset: off
+bool (*g_pal_simple_water_fn)() = nullptr;
+bool pal_simple_water() { return g_pal_simple_water_fn && g_pal_simple_water_fn(); }
+bool (*g_pal_water_ssr_fn)() = nullptr;        // the screen-space water reflection (gfx_vk.cpp): the game's choice
+bool pal_water_ssr()
+{
+    if (g_pal_water_ssr_fn) return g_pal_water_ssr_fn();
+    const char* e = getenv("FNV_WATER_SSR");
+    return e && atoi(e) != 0;
+}
+PalCamRec g_pal_cam[16];                  // pal_occlusion.h
+std::atomic<float> g_pal_water_h{0.f};
+std::atomic<uint32_t> g_pal_water_frame{0}, g_pal_water_samples{0}, g_pal_water_draws{0};   // pal_occlusion.h
 std::atomic<uint32_t> g_pal_query_result[64];
 std::atomic<uint32_t> g_pal_query_seq[64];
 

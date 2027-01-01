@@ -1877,7 +1877,7 @@ bool subtree_collision(uint32_t node, int depth = 0)   // true: collision that i
     for (uint32_t i = 0; i < n; ++i) if (subtree_collision(M32(arr + 4 * i), depth + 1)) return true;
     return false;
 }
-bool offscreen_or_far(uint32_t node)
+bool offscreen_or_far(uint32_t node, bool use_far = true)
 {
     const uint32_t b = node + 0x88u;
     const float r = LF32(b + 12), p[3] = {LF32(b), LF32(b + 4), LF32(b + 8)};
@@ -1893,7 +1893,7 @@ bool offscreen_or_far(uint32_t node)
     const float wl = sqrtf(W[0] * W[0] + W[1] * W[1] + W[2] * W[2]);
     const float depth = W[0] * p[0] + W[1] * p[1] + W[2] * p[2] + W[3];
     if (depth < -r * wl || plane(1.f, X) || plane(-1.f, X) || plane(1.f, Y) || plane(-1.f, Y)) return true;
-    return wl > 0.f && depth / wl - r > far_units;          // distance along the view axis beyond FNV_ANIM_FAR
+    return use_far && wl > 0.f && depth / wl - r > far_units;   // distance along the view axis beyond FNV_ANIM_FAR
 }
 std::atomic<uint32_t> calls{0}, skipped{0}, kept_coll{0};
 uint32_t last_report;
@@ -2061,6 +2061,126 @@ void f_006aec80(FnvCpu& s)   // per-actor 3D update if marked (thiscall, returns
         snprintf(b, sizeof b, "[anim] actor throttle: %.1f actor 3D updates a frame, %.1f skipped (%.1f of them occluded)\n",
                  actthr::calls.exchange(0) / 600.0, actthr::skipped.exchange(0) / 600.0, actthr::skipped_occ.exchange(0) / 600.0);
         fnv_host_log(b);
+    }
+}
+// ---- pose-sampling throttle (2026-12-31; FNV_POSE_THROTTLE=<Hz>, default 10, 0 = off; FNV_POSE_FADE default 0.5) -------
+// Default since 2027-01-01: clone Save 33 Whiterun 14.54 / 14.77 -> 15.50 / 15.80 fps (+6.8%); distant NPCs animate at
+// 10 Hz in exchange (docs/skyrim.md).
+// AI job 23 (0x006f41f0 -> 0x00ba7820) drains the bone-update queue [0x01b9f01c]: each item is an animation graph
+// manager (graphs: small array, flags +0x20, data +0x24, count +0x28; lock +0x4c), and 0x00ba7380 calls 0x00bb1b70
+// (thiscall(graph), (bool*), ret 4) per graph: with graph +0x13e set the full Havok Behavior generate (0x00bb14f0 -> the
+// spline decoders), else the cheap 0x00bb1430 that the engine's own update gate (0x00baff60, fAnimInterp*) picks on the
+// frames it skips. 16% of the clone's AI-worker time in Whiterun (2026-12-31). With the throttle a graph whose root
+// (+0x120) was off screen in the last frame (animthr::offscreen_or_far without the distance) or is past the actor fade
+// distance (beyond_fade below),
+// and is more than FNV_POSE_NEAR units (default 1000) from the player, gets the full generate at most <Hz> times a
+// second: on the other calls +0x13e is cleared for the call and put back, so the engine takes its own cheap path. Not
+// while a cart is loaded (actthr::cart_loaded). FNV_POSE_LOG=1: counts every 600 frames.
+namespace posethr
+{
+const float iv = [] { const char* e = getenv("FNV_POSE_THROTTLE"); float hz = e ? (float)atof(e) : 10.f; return hz > 0.f ? 1.f / hz : 0.f; }();
+const float near2 = [] { const char* e = getenv("FNV_POSE_NEAR"); float d = e ? (float)atof(e) : 1000.f; return d * d; }();
+const int log = getenv("FNV_POSE_LOG") ? atoi(getenv("FNV_POSE_LOG")) : 1;   // 1: counts every 600 frames, 2: + fade tests, 0: none
+// A cut frame (FNV_POSE_HOLD=1, default): undo the gate's pose-buffer swap and return like 0x00bb1b70's own early-out
+// (no graph / no behaviour): the current buffer stays the last generated pose (an early-out alone still T-posed). FNV_POSE_HOLD=0: the cheap path 0x00bb1430 (pose buffer to bones), which on these
+// frames writes the bind pose: NPCs flicker to a T-pose (user report on the clone, 2027-01-01).
+const bool hold = !getenv("FNV_POSE_HOLD") || atoi(getenv("FNV_POSE_HOLD"));
+std::atomic<uint32_t> calls{0}, full{0}, skipped{0}, faded{0};
+std::atomic<uint32_t> last_report{0};
+// On screen, a graph is throttled only once its root is past the actor fade distance (FNV_POSE_FADE x it, default 0.5):
+// the engine's own test 0x00c6b680 (thiscall(fade node), (camera, distance factor), ret 8; al = 1 while within the
+// node's fade distance +0xbc x [0x012cf4f8], the distance scaled by the camera's LOD scale and divided by
+// fLODFadeOutMultActors for actor nodes), as the actor code at 0x006a8eb2 calls it (main camera from 0x00691b30,
+// factor 0.8 = 1.25 x the fade distance). Roots that are not a BSFadeNode are never throttled on screen.
+const float fade_factor = [] { const char* e = getenv("FNV_POSE_FADE"); float m = e ? (float)atof(e) : 0.5f; return m > 0.f ? 1.f / m : 1.f; }();
+bool beyond_fade(FnvCpu& s, uint32_t root)
+{
+    // BSFadeNode vtable (0x0114d988, as the per-object colour mode below); pathlog::cls_safe reads host addresses and
+    // finds nothing on builds whose guest memory is not at host address 0.
+    static std::atomic<int> said{0};
+    if (log >= 2 && said.fetch_add(1) < 3) { char b[96]; snprintf(b, sizeof b, "[anim] pose throttle: graph root %08x vtable %08x\n", root, M32(root)); fnv_host_log(b); }
+    if (M32(root) != 0x0114d988u) return false;
+    const uint32_t ecx = s.ecx;
+    const uint32_t cam = fnv_guest_call(s, 0x00691b30u, nullptr, 0);
+    bool beyond = false;
+    if (cam)
+    {
+        uint32_t fb; memcpy(&fb, &fade_factor, 4);
+        const uint32_t a[2] = {cam, fb};
+        s.ecx = root;
+        const uint32_t r = fnv_guest_call(s, 0x00c6b680u, a, 2);
+        beyond = (r & 0xffu) == 0;
+        static std::atomic<int> said2{0};
+        if (log >= 2 && (said2.fetch_add(1) & 2047) == 0)
+        {
+            const float dx = LF32(root + 0x78) - LF32(cam + 0x78), dy = LF32(root + 0x7c) - LF32(cam + 0x7c), dz = LF32(root + 0x80) - LF32(cam + 0x80);
+            char b[200]; snprintf(b, sizeof b, "[anim] pose throttle: fade test root %08x -> %u (fade +bc %.1f, type %u, cam dist %.0f, cam lod %.2f)\n", root, r & 0xffu,
+                                  LF32(root + 0xbc), (unsigned)(M8(root + 0xe3) & 0xf), sqrtf(dx * dx + dy * dy + dz * dz), LF32(cam + 0x11c)); fnv_host_log(b);
+        }
+    }
+    s.ecx = ecx;
+    return beyond;
+}
+}
+void f_00bb1b70_orig(FnvCpu& s);
+void f_00bb1b70(FnvCpu& s)
+{
+    if (posethr::iv <= 0.f) { f_00bb1b70_orig(s); return; }
+    const uint32_t g = s.ecx;
+    posethr::calls.fetch_add(1, std::memory_order_relaxed);
+    const uint32_t root = M32(g + 0x120);
+    bool cut = false;
+    if (M8(g + 0x13e) && root > 0x10000u && !actthr::cart_loaded())
+    {
+        posethr::full.fetch_add(1, std::memory_order_relaxed);
+        const uint32_t pl = M32(0x01b2e8e4u);
+        const float dx = LF32(root + 0x78) - LF32(pl + 0x34), dy = LF32(root + 0x7c) - LF32(pl + 0x38), dz = LF32(root + 0x80) - LF32(pl + 0x3c);
+        bool cand = false;
+        if (pl && dx * dx + dy * dy + dz * dz > posethr::near2)
+        {
+            if (animthr::offscreen_or_far(root, false)) cand = true;
+            else if (posethr::beyond_fade(s, root)) { cand = true; posethr::faded.fetch_add(1, std::memory_order_relaxed); }
+        }
+        if (cand)
+        {
+            if (animthr::Slot* e = animthr::slot_of(g))
+            {
+                const float now = (float)fnv_host_elapsed();
+                if (now - e->t.load(std::memory_order_relaxed) < posethr::iv) cut = true;
+                else e->t.store(now, std::memory_order_relaxed);
+            }
+        }
+    }
+    if (cut && posethr::hold)
+    {
+        // The gate 0x00baff60 swapped the two pose buffers (+0x124 current, +0x128 previous) for this frame's full
+        // generate; swap them back so the current one is still the last generated pose (without it later readers get
+        // the stale or never-filled buffer: T-poses), then return like the function's own early-out.
+        posethr::skipped.fetch_add(1, std::memory_order_relaxed);
+        const uint32_t cur = M32(g + 0x124);
+        M32(g + 0x124) = M32(g + 0x128);
+        M32(g + 0x128) = cur;
+        s.esp += 8;   // ret 4
+    }
+    else if (cut)
+    {
+        posethr::skipped.fetch_add(1, std::memory_order_relaxed);
+        const uint8_t o = (uint8_t)M8(g + 0x13e);
+        M8(g + 0x13e) = 0;
+        f_00bb1b70_orig(s);
+        M8(g + 0x13e) = o;
+    }
+    else f_00bb1b70_orig(s);
+    if (posethr::log)
+    {
+        uint32_t last = posethr::last_report.load(std::memory_order_relaxed);
+        if (g_present_count - last >= 600 && posethr::last_report.compare_exchange_strong(last, g_present_count))
+        {
+            char b[160];
+            snprintf(b, sizeof b, "[anim] pose throttle: %.1f graph pose calls a frame, %.1f full generates due, %.1f cut to the cheap path; %.1f on screen past the fade\n",
+                     posethr::calls.exchange(0) / 600.0, posethr::full.exchange(0) / 600.0, posethr::skipped.exchange(0) / 600.0, posethr::faded.exchange(0) / 600.0);
+            fnv_host_log(b);
+        }
     }
 }
 namespace animthr { extern thread_local int in_cell; }

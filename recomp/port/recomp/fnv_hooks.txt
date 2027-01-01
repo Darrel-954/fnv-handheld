@@ -68,6 +68,7 @@
 004b6160   # NiPlane::Distance: FNV_FASTMATH native
 004b6100   # NiBound::WhichSide: FNV_FASTMATH native
 0049da80   # NiPlane::WhichSide(point): FNV_FASTMATH native
+00a7f3f0   # NiBound::Merge: FNV_FASTMATH + FNV_FASTMATH_MERGE=1 native (opt-in, no gain measured)
 00a67090   # NiGeometryData::MarkAsChanged: FNV_PACK_MT changed models, FNV_PACK_DIAG timeline
 00e8c0d0   # NiDX9VertexBufferManager::CopyAndRelease: FNV_PACK_MT workers unlock without the manager's critical section
 00e8bfa0   # NiDX9VertexBufferManager::AllocateBufferSpace: FNV_PACK_MT check (must not run on a worker)
@@ -113,3 +114,5 @@
 00652040   # BSFaceGenManager::LoadEGTData: FNV_FACE_STATS timing (EGT basis load/touch)
 0064ceb0   # BSFaceGenImage::GetCompressedImage: FNV_FACE_STATS timing (tint texture compression)
 006427c0   # Sun::Sun_GetSunOcclusionPercent: FNV_SUN_DIAG logs the pick occlusion percent (sun glare through walls)
+004939d0   # Animation::UpdateMovementNoWorldUpdate: records the actor for FNV_POSE_THROTTLE
+004f0040   # UpdateControls: FNV_POSE_THROTTLE holds far/off-screen NPC poses (pose sampling only; off by default)

@@ -862,6 +862,107 @@ std::string d3dbc_link_vs(const D3dShaderInfo& vs, const D3dShaderInfo& ps)
     return s;
 }
 
+// FNV_WATER_SIMPLE (2027-01-01, user: "just use a simple opaque water shader"): the water surface pixel shader's
+// reflection map reads (sampler s0, ReflectionMap in the CTAB) become its FogColor constant (c10): the surface keeps
+// its colours, waves, sun glint and fog and "reflects" a flat sky; the reflection pass itself is skipped (fo3_hooks.cpp)
+bool d3dbc_sampler_replace(D3dShaderInfo& ps, int sampler, const std::string& rep);
+bool d3dbc_water_flat(D3dShaderInfo& ps, int sampler, int creg)
+{
+    return d3dbc_sampler_replace(ps, sampler, "pc[" + std::to_string(creg) + "]");
+}
+// every read of sampler s<n> in a pixel shader becomes the expression rep (FNV_WATER_FLATNORMAL: the water's NoiseMap
+// s2 -> a flat normal, vec4(0.5, 0.5, 1.0, 1.0))
+bool d3dbc_sampler_replace(D3dShaderInfo& ps, int sampler, const std::string& rep)
+{
+    if (ps.stage != 1) return false;
+    const std::string key = "texture(s" + std::to_string(sampler) + ",";
+    bool any = false;
+    for (size_t a = ps.glsl.find(key); a != std::string::npos; a = ps.glsl.find(key, a + rep.size()))
+    {
+        size_t b = a + 8; int depth = 1;          // just past "texture("
+        while (b < ps.glsl.size() && depth) { if (ps.glsl[b] == '(') ++depth; else if (ps.glsl[b] == ')') --depth; ++b; }
+        if (depth) break;
+        ps.glsl.replace(a, b - a, rep);
+        any = true;
+    }
+    return any;
+}
+// Simple water (port.ini water=simple, Fallout 3's default since 2027-01-01; pal_simple_water()) and the FNV_WATER_*
+// switches it bundles. Called on water surface pixel shaders after d3dbc_force_opaque. Each FNV_WATER_* variable set in
+// the environment wins over the Simple water value; unset and Simple water off: nothing changes.
+//   FNV_WATER_FLATNORMAL=1      NoiseMap (s2, wave normals) -> a flat normal                 (simple: off, user: ripples "perfect")
+//   FNV_WATER_SKY=r,g,b         ReflectionMap (s0) -> that colour                            (simple: 0.45,0.60,0.75)
+//   FNV_WATER_DEEP=x[,y]        DepthMap (s4) -> (x, y, y, 1): .x scales the reflection term, .y shallow vs deep
+//                               (with refractions off s4 holds a leftover image of the riverbed) (simple: 0.5,1.0)
+//   FNV_WATER_ALPHA=a           the output alpha instead of 1.0                              (simple: 0.8)
+//   FNV_WATER_BRIGHT=k          the output colour scaled by k                                 (simple: 1)
+//   FNV_WATER_BLUE=1 (+ _MIX, _SHALLOW_DEEP, _BLUE_SHALLOW/_DEEP/_REFL): the water type's colours pushed to blues
+bool d3dbc_sampler_replace(D3dShaderInfo& ps, int sampler, const std::string& rep);
+bool pal_simple_water();   // pal_d3d9.cpp
+void d3dbc_water_look(D3dShaderInfo& ps, bool ssr)
+{
+    if (ps.stage != 1) return;
+    const bool simple = pal_simple_water();
+    auto env = [](const char* n) { return getenv(n); };
+    auto val = [&](const char* n, const char* def) -> const char* { const char* e = env(n); return e ? e : simple ? def : nullptr; };
+    std::string& g = ps.glsl;
+    if (const char* e = val("FNV_WATER_FLATNORMAL", "0")) if (atoi(e)) d3dbc_sampler_replace(ps, 2, "vec4(0.5, 0.5, 1.0, 1.0)");
+    if (const char* e = val("FNV_WATER_SKY", "0.45,0.60,0.75"))
+    {
+        float r, gg, b;
+        if (sscanf(e, "%f,%f,%f", &r, &gg, &b) == 3)
+        {
+            char t[400];
+            if (ssr)   // FNV_WATER_SSR (gfx_vk.cpp): the screen-space reflection at this pixel (1/4 size), the sky colour where empty
+                snprintf(t, sizeof t, "vec4(mix(vec3(%.3f, %.3f, %.3f), texture(s0, gl_FragCoord.xy / (vec2(textureSize(s0, 0)) * 4.0)).rgb, "
+                                      "texture(s0, gl_FragCoord.xy / (vec2(textureSize(s0, 0)) * 4.0)).a), 1.0)", r, gg, b);
+            else snprintf(t, sizeof t, "vec4(%.3f, %.3f, %.3f, 1.0)", r, gg, b);
+            d3dbc_sampler_replace(ps, 0, t);
+        }
+    }
+    if (const char* e = val("FNV_WATER_DEEP", "0.5,1.0"))
+    {
+        float x = 0, y = 0;
+        int n = sscanf(e, "%f,%f", &x, &y);
+        if (n == 1) y = x;
+        if (n >= 1 && (x > 0.f || y > 0.f)) { char t[64]; snprintf(t, sizeof t, "vec4(%.3f, %.3f, %.3f, 1.0)", x, y, y); d3dbc_sampler_replace(ps, 4, t); }
+    }
+    if (env("FNV_WATER_BLUE") && atoi(env("FNV_WATER_BLUE")))
+    {
+        auto col = [&](const char* n, const char* def) {
+            const char* e = env(n); float r, gg, b;
+            if (!e || sscanf(e, "%f,%f,%f", &r, &gg, &b) != 3) sscanf(def, "%f,%f,%f", &r, &gg, &b);
+            char t[96]; snprintf(t, sizeof t, "vec4(%.3f, %.3f, %.3f, 1.0)", r, gg, b); return std::string(t);
+        };
+        const std::string rep[3] = {col("FNV_WATER_BLUE_SHALLOW", "0.22,0.38,0.50"), col("FNV_WATER_BLUE_DEEP", "0.10,0.22,0.36"),
+                                    col("FNV_WATER_BLUE_REFL", "0.50,0.64,0.78")};
+        const float m = env("FNV_WATER_BLUE_MIX") ? (float)atof(env("FNV_WATER_BLUE_MIX")) : 1.f;
+        const float sd = env("FNV_WATER_SHALLOW_DEEP") ? (float)atof(env("FNV_WATER_SHALLOW_DEEP")) : 0.f;
+        char ms[32], sds[32]; snprintf(ms, sizeof ms, "%.3f", m); snprintf(sds, sizeof sds, "%.3f", sd);
+        std::string ex[3];
+        for (int k = 0; k < 3; ++k) ex[k] = "mix(pc[" + std::to_string(2 + k) + "], " + rep[k] + ", " + ms + ")";
+        ex[0] = "mix(" + ex[0] + ", " + ex[1] + ", " + sds + ")";
+        for (int k = 0; k < 3; ++k)                        // placeholders first: the expressions contain pc[2..4] themselves
+        {
+            const std::string key = "pc[" + std::to_string(2 + k) + "]", ph = "@WATERC" + std::to_string(k) + "@";
+            for (size_t a = g.find(key); a != std::string::npos; a = g.find(key, a + ph.size())) g.replace(a, key.size(), ph);
+        }
+        for (int k = 0; k < 3; ++k)
+        {
+            const std::string ph = "@WATERC" + std::to_string(k) + "@";
+            for (size_t a = g.find(ph); a != std::string::npos; a = g.find(ph, a + ex[k].size())) g.replace(a, ph.size(), "(" + ex[k] + ")");
+        }
+    }
+    const char* eb = val("FNV_WATER_BRIGHT", nullptr);
+    const char* ea = val("FNV_WATER_ALPHA", "0.8");
+    if (eb || ea)
+    {
+        const std::string key = "    oC0.a = 1.0;\n";   // d3dbc_force_opaque's line
+        const size_t at = g.find(key);
+        char t[96]; snprintf(t, sizeof t, "    oC0.rgb *= %.3f;\n    oC0.a = %.3f;\n", eb ? (float)atof(eb) : 1.f, ea ? (float)atof(ea) : 1.f);
+        if (at != std::string::npos) g.replace(at, key.size(), t);
+    }
+}
 void d3dbc_force_opaque(D3dShaderInfo& ps)
 {
     const std::string at = "    float at = oC0.a;\n";

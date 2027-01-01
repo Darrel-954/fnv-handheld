@@ -25,3 +25,16 @@ struct PalHiZ
 };
 extern PalHiZ g_pal_hiz;             // fnv_hooks.cpp
 extern bool g_pal_occlusion;         // FNV_OCCLUSION (fnv_hooks.cpp)
+
+// Water pixels in the main view (gfx_vk.cpp, 2027-01-01; Fallout 3's reflection gate, fo3_hooks.cpp FNV_WATER_QUERY):
+// occlusion queries around the water surface draws (OP_CREATE_SHADER flag 0x100) into the main view's colour target,
+// summed per frame and published when the frame's fence is waited on (2 frames late). g_pal_water_frame = the frame
+// (renderer serial, ~g_present_count) measured, 0 = never (the GLES backend, or no main view seen yet).
+extern std::atomic<uint32_t> g_pal_water_frame, g_pal_water_samples, g_pal_water_draws;   // pal_d3d9.cpp
+
+// Fallout 3 screen-space water reflection (gfx_vk.cpp, FNV_WATER_SSR; 2027-01-01): the main camera's world-to-clip matrix
+// per frame (fo3_hooks.cpp occ::begin; clip = M * (x, y, z, 1), rows m[0..3] .. m[12..15], D3D depth 0..1) in a ring by
+// frame number (= the renderer's serial), and the water height last seen visible (the IsWaterNodeVisible hook)
+struct PalCamRec { std::atomic<uint32_t> frame{0}; float m[16]; };
+extern PalCamRec g_pal_cam[16];                  // pal_d3d9.cpp
+extern std::atomic<float> g_pal_water_h;         // pal_d3d9.cpp; 0 = none seen

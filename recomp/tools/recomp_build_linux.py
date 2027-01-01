@@ -236,7 +236,9 @@ def main():
     ap.add_argument('--only-port', action='store_true', help='compile the runtime/PAL/host only (no shards, no link)')
     a = ap.parse_args()
     t0 = time.time()
-    hdr = hashlib.sha1(b''.join(h.read_bytes() for h in HEADERS) + ' '.join(CFLAGS).encode()).hexdigest()
+    # the PGO profile's contents too, not only its path: a new profile under the same name must recompile everything
+    prof = b''.join(Path(f[len('-fprofile-use='):]).read_bytes() for f in CFLAGS if f.startswith('-fprofile-use=') and Path(f[len('-fprofile-use='):]).is_file())
+    hdr = hashlib.sha1(b''.join(h.read_bytes() for h in HEADERS) + ' '.join(CFLAGS).encode() + hashlib.sha1(prof).digest()).hexdigest()
     srcs = [ROOT / 'port/recomp' / p for p in PORT] + EXTRA_SRCS
     if not a.only_port:
         srcs += sorted(OUT.glob('recomp_*.cpp'))

@@ -851,7 +851,14 @@ const char kLowPreset[] =
     "fSpecularLODStartFade:Display=200;fLightLODStartFade:Display=200;fShadowLODStartFade:Display=100;"
     "fGrassStartFadeDistance:Grass=3000;iMaxDecalsPerFrame:Display=2;bDoDepthOfField:Imagespace=0;"
     "iRadialBlurLevel:Imagespace=0;iMaxAnisotropy:Display=1;bTransparencyMultisampling:Display=0;"
-    "iWaterMultisamples:Display=1;bUseWaterReflectionBlur:Water=0;iWaterBlurAmount:Water=0;b30GrassVS:Grass=0";
+    "iWaterMultisamples:Display=1;bUseWaterReflectionBlur:Water=0;iWaterBlurAmount:Water=0;b30GrassVS:Grass=0"
+#ifndef FNV_GAME_FO3
+    // New Vegas (2027-01-01): the actor scene-graph update on the tasklet threads (stock 0): it moves the ~15%
+    // skeleton update off the main thread, +8.2% on the R36S clone at the Strip save (docs/levers.md); the Havok
+    // island filter (f_00cb55d0, FNV_HAVOK_STRIP) covers the cell-change crash it once exposed
+    ";bTaskletActorSceneGraphUpdates:General=1"
+#endif
+    ;
 #endif
 
 void fnv_linux_frontend_start()

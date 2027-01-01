@@ -47,6 +47,9 @@ bool d3dbc_translate(const uint32_t* tokens, size_t count, D3dShaderInfo& out);
 std::string d3dbc_link_vs(const D3dShaderInfo& vs, const D3dShaderInfo& ps);
 // Pixel shader: output alpha 1 (before the alpha test), for drawing the water surface opaque.
 void d3dbc_force_opaque(D3dShaderInfo& ps);
+bool d3dbc_water_flat(D3dShaderInfo& ps, int sampler, int creg);
+bool d3dbc_sampler_replace(D3dShaderInfo& ps, int sampler, const std::string& rep);
+void d3dbc_water_look(D3dShaderInfo& ps, bool ssr);   // Simple water + FNV_WATER_* (gfx_d3dbc.cpp)   // FNV_WATER_SIMPLE (gfx_d3dbc.cpp)
 
 // Blended-fragment drop (FNV_BLEND_DROP=1; after NVForever's "blended fragments that draw nothing"): a blended draw
 // that writes no depth and no stencil leaves the frame exactly as it was where its source term is exactly 0, so the

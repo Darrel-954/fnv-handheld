@@ -51,3 +51,4 @@
 00e06af0   # spline DecodeSplineFrames: forwarder only (lifted; a native version faulted on the H700)
 00d0db50   # Havok frame time setup (delta, complex): physics covers the whole frame below 20 fps (FNV_HAVOK_STEPS)
 00581690   # cart tether creation (cart, horse): no animation throttling while a cart is loaded; telemetry (FNV_CART_LOG)
+00bb1b70   # pose generate per animation graph (job 23): FNV_POSE_THROTTLE=<Hz> prototype (off by default)

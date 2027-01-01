@@ -32,6 +32,8 @@
 #include "pal_d3d9.h"
 bool fnv_fxaa();   // fnv_hooks.cpp: Settings > Display "Anti-aliasing"
 #include "pal_occlusion.h"
+bool pal_simple_water();   // pal_d3d9.cpp
+bool pal_water_ssr();      // pal_d3d9.cpp
 #ifdef FNV_ETCPAK
 #include "ProcessRGB.hpp"
 #endif
@@ -96,7 +98,7 @@ void vlog(const char* fmt, ...)
     X(vkCreateCommandPool) X(vkAllocateCommandBuffers) X(vkBeginCommandBuffer) X(vkEndCommandBuffer)                 \
     X(vkResetCommandBuffer) X(vkCreateFence) X(vkWaitForFences) X(vkResetFences) X(vkGetFenceStatus)                 \
     X(vkCreateSemaphore) X(vkQueueSubmit) X(vkCmdPipelineBarrier) X(vkCmdClearColorImage)                           \
-    X(vkCmdClearDepthStencilImage) X(vkCmdBlitImage) X(vkCmdCopyBufferToImage) X(vkCmdCopyImageToBuffer) X(vkDestroyImage) X(vkFreeMemory)    \
+    X(vkCmdClearDepthStencilImage) X(vkCmdBlitImage) X(vkCmdFillBuffer) X(vkCmdCopyBufferToImage) X(vkCmdCopyImageToBuffer) X(vkDestroyImage) X(vkFreeMemory)    \
     X(vkMapMemory) X(vkDeviceWaitIdle) X(vkDestroySwapchainKHR) X(vkCreateBuffer) X(vkDestroyBuffer)                \
     X(vkGetBufferMemoryRequirements) X(vkBindBufferMemory) X(vkCreateImageView) X(vkDestroyImageView)                \
     X(vkCreateSampler) X(vkCreateShaderModule) X(vkDestroyShaderModule) X(vkCreateRenderPass) X(vkCreateFramebuffer) X(vkDestroyFramebuffer)    \
@@ -275,7 +277,15 @@ struct Block
 // finish drawing from a range before it can be reused is the binding constraint, not size diversity), hits are
 // +103/20000, and the ~25% internal waste (+21.5 MB live) makes blocks open sooner (+8 MB committed). Net
 // negative; kept gated off.
-static int g_vk_alloc = getenv("FNV_VK_ALLOC") ? atoi(getenv("FNV_VK_ALLOC")) : 384;   // bit7|bit8: validated 2026-12-18, eliminates the menu-churn ratchet
+// bit10 matured holes keep their age: release() merges a freed range only with neighbouring holes that are still young,
+// so a long-free hole is not re-stamped young by a small free next to it (per-frame 256 KB transients freed every
+// frame kept every block's big hole permanently young: H700 Save 47, 2027-01-01, 96 bytes matured vs 40 MB young
+// with the GPU one frame behind, so each burst opened fresh 4 MB blocks: 35 MB live in 51 blocks). Adjacent matured
+// holes are merged just before a block would open, and the hole scan retried.
+// bit7|bit8: validated 2026-12-18, eliminates the menu-churn ratchet. bit10 (2027-01-01, H700 route A/Bs, same binary,
+// fps unchanged): Skyrim Save 47 41 -> 10 blocks (164 -> 40 MB committed, swap 251 -> 75 MB); NV Strip 59/64 -> 25/25
+// blocks (216/236 -> 80 MB, swap 179/152 -> 0 MB); FO3 Capital Wasteland 27/27 -> 18/18 (102 -> 66 MB).
+static int g_vk_alloc = getenv("FNV_VK_ALLOC") ? atoi(getenv("FNV_VK_ALLOC")) : 384 | 1024;
 static const bool g_vk_attr = getenv("FNV_VK_ATTR") != nullptr;
 static const int kPrivSlots = 3;   // bit7: slots per renaming buffer: the active one + up to kPrivSlots-1 private standbys
 static const int kReservePerSize = 256;                 // bit8: dead ranges kept per buffer size, oldest evicted first (was 64; clone has 46 distinct sizes)
@@ -347,6 +357,7 @@ struct Shader
     bool ok = false;
     VkShaderModule fs = VK_NULL_HANDLE;     // pixel shaders: the module (one per shader; vertex modules are per pair)
     bool fs_tried = false;
+    bool water = false;                     // a water surface pixel shader (OP_CREATE_SHADER flag 0x100)
 };
 struct Program { VkShaderModule vs = VK_NULL_HANDLE, fs = VK_NULL_HANDLE; bool ok = false; };
 
@@ -443,11 +454,13 @@ struct Vk
     struct ResSizeStat { uint64_t push = 0, hit = 0, evict = 0; VkDeviceSize bytes_push = 0, bytes_hit = 0; };
     std::map<uint32_t, ResSizeStat> res_stats;   // bit8: per-size churn, for the attr histogram
     std::map<uint32_t, std::pair<uint64_t, VkDeviceSize>> alloc_hist;   // diagnostics: shared buffer alloc size -> (count, bytes)
-    uint64_t nb_ded = 0, nb_bump = 0; VkDeviceSize ded_bytes = 0;       // pool-1 block opens: dedicated (>1MB) vs bump exhaustion
+    uint64_t nb_ded = 0, nb_bump = 0; VkDeviceSize ded_bytes = 0;
+    uint64_t nb_merge = 0, nb_merge_hit = 0;                            // bit10: matured holes merged; allocations served after a merge       // pool-1 block opens: dedicated (>1MB) vs bump exhaustion
     uint64_t ca_create = 0, ca_rename = 0; VkDeviceSize ca_create_b = 0, ca_rename_b = 0;   // shared allocs by caller
     // block-state diagnostics: at the moment a pool-1 block opens, what did the existing blocks look like?
     uint64_t bs_room = 0, bs_matured = 0, bs_young = 0, bs_holes = 0;   // sums across shared blocks at each open
-    uint64_t bs_open_n = 0;                                             // how many opens we sampled (first 8)
+    uint64_t bs_open_n = 0;                                             // how many opens we logged (FNV_VK_ATTR: first 400)
+    const char* alloc_site = "other";                                   // FNV_VK_ATTR: which path is asking (create / rename)
     std::map<uint32_t, std::vector<std::pair<Range, uint64_t>>> buf_reserve;   // bit8: dead buffer ranges by size, oldest first; second = last-draw serial snapshot
     VkDeviceSize reserve_bytes = 0;
     std::map<uint32_t, std::vector<std::pair<Range, uint32_t>>> buf_pool;   // bit6: dead buffer ranges by size
@@ -728,6 +741,28 @@ struct Vk
     bool qprecise = false;                // occlusionQueryPrecise: exact sample counts (the game reads the count, see
                                           // gfx_gles.cpp query_count_init), else any non-zero value may mean "passed"
     float qscale[64] = {};                // game-size / GL-size area of the target the query ended on
+    // water pixels in the main view (pal_occlusion.h g_pal_water_*): a query per water surface draw into the colour
+    // target the occlusion map was last taken with (occ_main_rt), per frame slot; reset at the frame's start
+    static const uint32_t kWaterQueries = 32;
+    VkQueryPool wq[kFrames] = {};
+    uint32_t wqn[kFrames] = {};
+    uint64_t wq_serial[kFrames] = {};
+    uint32_t occ_main_rt = 0;
+    void wcollect(uint32_t i)                                  // frame slot i finished on the GPU
+    {
+        if (!wq[i] || !wq_serial[i] || !occ_main_rt || !qprecise) return;   // imprecise counts (1 per passing draw): unpublished
+        uint64_t sum = 0;
+        if (wqn[i])
+        {
+            uint64_t res[kWaterQueries];
+            if (vkGetQueryPoolResults(dev, wq[i], 0, wqn[i], sizeof res, res, 8, VK_QUERY_RESULT_64_BIT) != VK_SUCCESS) return;
+            for (uint32_t k = 0; k < wqn[i]; ++k) sum += res[k];
+        }
+        g_pal_water_samples.store((uint32_t)std::min<uint64_t>(sum, 0xffffffffu), std::memory_order_relaxed);
+        g_pal_water_draws.store(wqn[i], std::memory_order_relaxed);
+        g_pal_water_frame.store((uint32_t)wq_serial[i], std::memory_order_release);
+        wq_serial[i] = 0;
+    }
     void query_begin(uint32_t id)
     {
         if (!qpool || id >= 64 || qopen[id] || qdefer[id]) return;
@@ -986,6 +1021,71 @@ struct Vk
         pl.blocks.back().gen = ++g_block_gen;
         return (int)pl.blocks.size() - 1;
     }
+    // bit10: merge runs of adjacent matured holes in the shared blocks (their age stays matured); true if any merged
+    bool merge_matured(Pool& pl, uint32_t type)
+    {
+        bool any = false;
+        for (auto& b : pl.blocks)
+        {
+            if (!b.mem || b.dedicated || b.dying || b.type != type || b.holes.size() < 2) continue;
+            for (auto h = b.holes.begin(); h != b.holes.end();)
+            {
+                auto n = std::next(h);
+                if (n == b.holes.end()) break;
+                if (h->first + h->second.first == n->first && h->second.second < frames_done && n->second.second < frames_done)
+                {
+                    h->second.first += n->second.first;
+                    h->second.second = std::max(h->second.second, n->second.second);
+                    b.holes.erase(n);
+                    any = true;
+                    ++nb_merge;
+                    continue;          // the grown hole may touch the next one too
+                }
+                h = n;
+            }
+            // a hole that reaches the bump top gives the space back to the bump pointer
+            if (!b.holes.empty())
+            {
+                auto last = std::prev(b.holes.end());
+                if (last->first + last->second.first == b.top && last->second.second < frames_done) { b.top = last->first; b.holes.erase(last); any = true; }
+            }
+        }
+        return any;
+    }
+    bool alloc_fit(int p, VkDeviceSize size, VkDeviceSize align, uint32_t type, Range& r)
+    {
+        // the second pass of alloc() after merge_matured: holes and bump space only (the caller opens a block on false)
+        Pool& pl = pools[p];
+        for (size_t i = 0; i < pl.blocks.size(); ++i)
+        {
+            Block& b = pl.blocks[i];
+            if (!b.mem || b.dedicated || b.dying || b.type != type) continue;
+            for (auto h = b.holes.begin(); h != b.holes.end(); ++h)
+            {
+                VkDeviceSize ho = h->first, hs = h->second.first;
+                uint64_t hf = h->second.second;
+                VkDeviceSize o = (ho + align - 1) & ~(align - 1);
+                if (hf >= frames_done || o + size > ho + hs) continue;
+                b.holes.erase(h);
+                if (o > ho) b.holes[ho] = {o - ho, hf};
+                if (o + size < ho + hs) b.holes[o + size] = {ho + hs - (o + size), hf};
+                b.live += size; pl.live += size;
+                r.block = (int)i; r.off = o; r.size = size;
+                ++nb_merge_hit;
+                return true;
+            }
+            VkDeviceSize o = (b.top + align - 1) & ~(align - 1);
+            if (o + size <= b.size)
+            {
+                if (o > b.top) b.holes[b.top] = {o - b.top, 0};
+                b.top = o + size; b.live += size; pl.live += size;
+                r.block = (int)i; r.off = o; r.size = size;
+                ++nb_merge_hit;
+                return true;
+            }
+        }
+        return false;
+    }
     Range alloc(int p, VkDeviceSize size, VkDeviceSize align, uint32_t type_bits)
     {
         Pool& pl = pools[p];
@@ -997,7 +1097,9 @@ struct Vk
         if (type == ~0u) type = mem_type(type_bits, 0);
         if (size > pl.block_size / 4)                               // big: a block of its own
         {
-            if (p == 1) { ++nb_ded; ded_bytes += size; }
+            if (p == 1) { ++nb_ded; ded_bytes += size;
+                if (g_vk_attr && bs_open_n < 400) { ++bs_open_n; vlog("[vk] block-open #%llu: dedicated %llu bytes (%s), serial %llu, done %llu\n",
+                    (unsigned long long)bs_open_n, (unsigned long long)size, alloc_site, (unsigned long long)serial, (unsigned long long)frames_done); } }
             r.block = new_block(p, size, type, true);
             if (r.block < 0) return r;
             pl.blocks[r.block].top = size; pl.blocks[r.block].live = size;
@@ -1065,25 +1167,28 @@ struct Vk
                 return r;
             }
         }
+        if ((g_vk_alloc & 1024) && merge_matured(pl, type) && alloc_fit(p, size, align, type, r))   // bit10: retry once merged
+            return r;
         if (p == 1)
         {
             ++nb_bump;
-            if (g_vk_attr && bs_open_n < 8)   // sample the first 8 opens: what did existing blocks look like?
+            if (g_vk_attr && bs_open_n < 400)   // log the opens: what did the existing blocks look like?
             {
                 ++bs_open_n;
-                VkDeviceSize room = 0, mat = 0, yng = 0; uint64_t hn = 0;
+                VkDeviceSize room = 0, mat = 0, yng = 0, big = 0; uint64_t hn = 0;
                 for (auto& b : pl.blocks)
                 {
                     if (!b.mem || b.dedicated || b.dying || b.type != type) continue;
                     VkDeviceSize r = (b.top + 15) & ~(VkDeviceSize)15;
                     if (r < b.size) room += b.size - r;
-                    for (auto& h : b.holes) { ++hn; if (h.second.second < frames_done) mat += h.second.first; else yng += h.second.first; }
+                    for (auto& h : b.holes) { ++hn; if (h.second.second < frames_done) { mat += h.second.first; big = std::max(big, h.second.first); } else yng += h.second.first; }
                 }
                 bs_room += room; bs_matured += mat; bs_young += yng; bs_holes += hn;
-                vlog("[vk] block-open #%llu: size %llu, room %llu, matured holes %llu (%llu bytes), young %llu (%llu bytes), %llu holes in %zu blocks\n",
-                     (unsigned long long)bs_open_n, (unsigned long long)size, (unsigned long long)room,
-                     (unsigned long long)(mat ? 1 : 0), (unsigned long long)mat, (unsigned long long)(yng ? 1 : 0),
-                     (unsigned long long)yng, (unsigned long long)hn, pl.blocks.size());
+                vlog("[vk] block-open #%llu: size %llu (%s), room %llu, matured %llu bytes (largest %llu), young %llu bytes, %llu holes in %zu blocks; "
+                     "live %.1f MB, reserve %.1f MB; serial %llu, done %llu\n",
+                     (unsigned long long)bs_open_n, (unsigned long long)size, alloc_site, (unsigned long long)room,
+                     (unsigned long long)mat, (unsigned long long)big, (unsigned long long)yng, (unsigned long long)hn, pl.blocks.size(),
+                     pl.live / 1048576.0, reserve_bytes / 1048576.0, (unsigned long long)serial, (unsigned long long)frames_done);
             }
         }
         int bi = new_block(p, pl.block_size, type, false);
@@ -1106,13 +1211,16 @@ struct Vk
         uint64_t f = serial;
         if ((g_vk_alloc & 8) && last_draw != ~0ull) f = std::min(serial, last_draw);
         b.live -= sz;
+        const bool keep_age = (g_vk_alloc & 1024) != 0;   // bit10: never merge into (and re-stamp) a matured hole
         auto next = b.holes.lower_bound(off);
-        if (next != b.holes.end() && next->first == off + sz) { sz += next->second.first; f = std::max(f, next->second.second); b.holes.erase(next); }
+        if (next != b.holes.end() && next->first == off + sz && !(keep_age && next->second.second < frames_done))
+        { sz += next->second.first; f = std::max(f, next->second.second); b.holes.erase(next); }
         auto prev = b.holes.lower_bound(off);
         if (prev != b.holes.begin())
         {
             --prev;
-            if (prev->first + prev->second.first == off) { off = prev->first; sz += prev->second.first; f = std::max(f, prev->second.second); b.holes.erase(prev); }
+            if (prev->first + prev->second.first == off && !(keep_age && prev->second.second < frames_done))
+            { off = prev->first; sz += prev->second.first; f = std::max(f, prev->second.second); b.holes.erase(prev); }
         }
         b.holes[off] = {sz, f};
         // an empty shared block is never needed again: queue it for reap so committed memory comes back
@@ -1238,6 +1346,7 @@ struct Vk
             vkWaitForFences(dev, 1, &f.fence, VK_TRUE, UINT64_MAX);   // frame serial - kFrames
             f.submitted = false;
             tcollect(serial % kFrames);
+            wcollect(serial % kFrames);
             frames_done = std::max(frames_done, serial - kFrames + 1);
         }
         for (int i = 1; i < kFrames; ++i)                   // a later frame may be done too
@@ -1257,6 +1366,12 @@ struct Vk
         VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
         vkBeginCommandBuffer(f.main, &bi);
         f.upload_open = false;
+        if (wq[serial % kFrames])
+        {
+            vkCmdResetQueryPool(f.main, wq[serial % kFrames], 0, kWaterQueries);
+            wqn[serial % kFrames] = 0;
+            wq_serial[serial % kFrames] = serial;
+        }
         if (vkt && tq[serial % kFrames])
         {
             vkCmdResetQueryPool(f.main, tq[serial % kFrames], 0, kTimeQueries);
@@ -1788,7 +1903,7 @@ struct Vk
                     if (claim_hole(pf->second[i].first, pf->second[i].second)) { b->r = pf->second[i].first; pf->second.erase(pf->second.begin() + i); ++pa_pool_hit; break; }
             if (b->r.block < 0) ++pa_pool_miss;
         }
-        if (b->r.block < 0) { ++ca_create; ca_create_b += b->size; b->r = alloc_buf(b->size); }
+        if (b->r.block < 0) { ++ca_create; ca_create_b += b->size; alloc_site = "create"; b->r = alloc_buf(b->size); alloc_site = "other"; }
         if (b->r.block >= 0) ++pa_create;
         bufs[b->id] = std::move(b);
     }
@@ -1818,7 +1933,7 @@ struct Vk
                     if (claim_hole(b.ring[i].first, b.ring[i].second)) { nr = b.ring[i].first; b.ring.erase(b.ring.begin() + i); ++pa_ring_hit; }
             if (ring_on && nr.block < 0) ++pa_ring_miss;
             if (nr.block < 0) nr = recycle(b);
-            if (nr.block < 0) { ++ca_rename; ca_rename_b += b.size; nr = alloc_buf(b.size); }
+            if (nr.block < 0) { ++ca_rename; ca_rename_b += b.size; alloc_site = "rename"; nr = alloc_buf(b.size); alloc_site = "other"; }
             if (nr.block >= 0)
             {
                 Range old = b.r;
@@ -1906,15 +2021,17 @@ struct Vk
         uint32_t id = w[0], stage = w[1] & 0xff, n = w[7];
         const bool water = (w[1] & 0x100) != 0;          // a water surface pixel shader (pal_d3d9_shader_package)
         const bool flat = (w[1] & 0x400) != 0;           // shader quality Low: the s1 normal map becomes the flat normal
+        const bool triv = (w[1] & 0x200) != 0;           // FNV_PS_TRIV (diagnosis): a constant-colour pixel shader
         char sha[48];
         snprintf(sha, sizeof sha, "%08x%08x%08x%08x%08x", w[2], w[3], w[4], w[5], w[6]);
+        if (triv) strcat(sha, "t");
         if (flat) strcat(sha, "f");
         shaders.erase(id);
         auto found = by_sha.find(sha);
         // (one the warm-up made from the game files, id 0, lacks the water rewrite: a water shader is made again)
         if (found != by_sha.end() && !(water && found->second->id == 0)) { shaders[id] = found->second; return; }
         if (n + 32 > bytes) n = bytes > 32 ? bytes - 32 : 0;
-        shaders[id] = make_shader(id, stage, water, flat, sha, w + 8, n / 4);
+        shaders[id] = make_shader(id, stage, water, flat, sha, w + 8, n / 4, triv);
     }
     // a shader of the warm-up list the game has not created yet, from its shader files (gfx_shsrc.h); kept in by_sha
     // like the game's, which then finds it there
@@ -1928,20 +2045,33 @@ struct Vk
         ++src_used;
         return make_shader(0, stage, false, false, sha.c_str(), c->data(), (uint32_t)c->size()).get();
     }
-    std::shared_ptr<Shader> make_shader(uint32_t id, uint32_t stage, bool water, bool flat, const char* sha, const uint32_t* code, uint32_t nwords)
+    std::shared_ptr<Shader> make_shader(uint32_t id, uint32_t stage, bool water, bool flat, const char* sha, const uint32_t* code, uint32_t nwords, bool triv = false)
     {
         auto s = std::make_shared<Shader>();
-        s->id = id; s->stage = stage; s->sha = sha;
+        s->id = id; s->stage = stage; s->sha = sha; s->water = water;
         s->ok = d3dbc_translate(code, nwords, s->info);
         // FNV_WATER_OPAQUE (default on): the water surface hides what is under it (with refractions off, the low
         // preset's, the see-through water showed distant LOD and streaks beneath it). =0: the game's transparency.
         static const bool opaque = !getenv("FNV_WATER_OPAQUE") || atoi(getenv("FNV_WATER_OPAQUE"));
         if (s->ok && water && opaque) d3dbc_force_opaque(s->info);
+        // Simple water / FNV_WATER_* (gfx_d3dbc.cpp d3dbc_water_look)
+        if (s->ok && water && opaque) d3dbc_water_look(s->info, ssr_enabled());
+        // FNV_WATER_DUMP_GLSL=1: each water surface pixel shader's GLSL (after the rewrites) to cache_dir/water_<id>.glsl
+        static const bool wdump = getenv("FNV_WATER_DUMP_GLSL") != nullptr;
+        if (s->ok && water && wdump)
+            if (FILE* f = fopen((cache_dir + "/water_" + std::to_string(id) + ".glsl").c_str(), "wb")) { fputs(s->info.glsl.c_str(), f); fclose(f); }
         // water PS take the eye distance of interpolated positions; fp16 overflows past ~256 units and draws a hard
         // disc around the player (the wants_highp() pattern misses this shader's form). Keep them highp.
         if (s->ok && flat)                               // as gfx_gles.cpp: one fetch and a normalize less per pixel
             for (size_t k; (k = s->info.glsl.find("texture(s1, (t0).xy)")) != std::string::npos;)
                 s->info.glsl.replace(k, 20, "vec4(0.5, 0.5, 1.0, 1.0)");
+        // FNV_PS_TRIV (as gfx_gles.cpp): the declarations stay (vk_glsl and the bindings see the same shader), the last
+        // main() becomes a constant colour, so the pixel work is gone: what this shader family costs the GPU
+        if (s->ok && triv && stage == 1 && s->info.glsl.find("out vec4 frag_0;") != std::string::npos)
+        {
+            const size_t k = s->info.glsl.rfind("void main() {");
+            if (k != std::string::npos) s->info.glsl = s->info.glsl.substr(0, k) + "void main() {\n    frag_0 = vec4(0.5);\n}\n";
+        }
         if (!s->ok) vlog("[vk] shader %s (%s) not translated: %s\n", sha, stage ? "ps" : "vs", s->info.error.c_str());
         by_sha[sha] = s;
         return s;
@@ -2121,8 +2251,370 @@ struct Vk
         }
         return true;
     }
+    // FNV_SSR_PROBE=<div> (2027-01-01, user: "how expensive a quarter res / half res screen space reflection would be"):
+    // the cost of SSR without the effect. At the first water surface draw into the main view each frame: the render pass
+    // ends (colour + depth stored and made readable, as SSR needs), a compute pass over the whole screen at 1/div
+    // resolution marches 24 depth reads and one colour read per pixel into a buffer nothing reads, then the pass
+    // resumes for the water. Whole screen, every step: an upper bound (real SSR only on water pixels, early exit on hits).
+    int ssr_div = getenv("FNV_SSR_PROBE") ? atoi(getenv("FNV_SSR_PROBE")) : 0;
+    int ssr_state = 0;
+    uint64_t ssr_done = ~0ull;
+    VkDescriptorSetLayout ssr_layout = VK_NULL_HANDLE;
+    VkPipelineLayout ssr_playout = VK_NULL_HANDLE;
+    VkPipeline ssr_pipe = VK_NULL_HANDLE;
+    VkDescriptorPool ssr_pool = VK_NULL_HANDLE;
+    VkSampler ssr_smp = VK_NULL_HANDLE;
+    Range ssr_out;
+    VkDescriptorSet ssr_sets[kFrames] = {};
+    bool ssr_init()
+    {
+        static const char* src =
+            "#version 310 es\n"
+            "layout(local_size_x = 8, local_size_y = 8) in;\n"
+            "layout(set = 0, binding = 0) uniform highp sampler2D d;\n"
+            "layout(set = 0, binding = 1) uniform highp sampler2D c;\n"
+            "layout(std430, set = 0, binding = 2) writeonly buffer Out { highp vec4 o[]; };\n"
+            "layout(push_constant) uniform P { highp ivec2 size; };\n"
+            "void main() {\n"
+            "  ivec2 p = ivec2(gl_GlobalInvocationID.xy);\n"
+            "  if (p.x >= size.x || p.y >= size.y) return;\n"
+            "  highp vec2 uv = (vec2(p) + 0.5) / vec2(size);\n"
+            "  highp float z0 = textureLod(d, uv, 0.0).r;\n"
+            "  highp vec2 q = uv, dir = vec2(0.002, -2.0 / float(size.y));\n"
+            "  highp float hit = 0.0;\n"
+            "  for (int i = 0; i < 24; ++i) {\n"
+            "    q += dir * (1.0 + float(i) * 0.15);\n"
+            "    highp float z = textureLod(d, q, 0.0).r;\n"
+            "    hit = max(hit, step(z, z0 - 0.0005) * float(i + 1));\n"
+            "  }\n"
+            "  o[p.y * size.x + p.x] = textureLod(c, q, 0.0) * hit;\n"
+            "}\n";
+        VkShaderModule m = module(2, src);
+        if (!m) return false;
+        VkDescriptorSetLayoutBinding b[3] = {{0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+                                             {1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+                                             {2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr}};
+        VkDescriptorSetLayoutCreateInfo li{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 3, b};
+        if (!ok(vkCreateDescriptorSetLayout(dev, &li, nullptr, &ssr_layout), "ssr set layout")) return false;
+        VkPushConstantRange pc{VK_SHADER_STAGE_COMPUTE_BIT, 0, 8};
+        VkPipelineLayoutCreateInfo pl{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 1, &ssr_layout, 1, &pc};
+        if (!ok(vkCreatePipelineLayout(dev, &pl, nullptr, &ssr_playout), "ssr pipeline layout")) return false;
+        VkComputePipelineCreateInfo ci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+        ci.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, m, "main", nullptr};
+        ci.layout = ssr_playout;
+        if (!ok(vkCreateComputePipelines(dev, pcache, 1, &ci, nullptr, &ssr_pipe), "ssr pipeline")) return false;
+        VkDescriptorPoolSize ps[2] = {{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2 * 4 * kFrames}, {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 4 * kFrames}};
+        VkDescriptorPoolCreateInfo pci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0, 4 * kFrames, 2, ps};
+        if (!ok(vkCreateDescriptorPool(dev, &pci, nullptr, &ssr_pool), "ssr pool")) return false;
+        VkSamplerCreateInfo si{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+        si.magFilter = si.minFilter = VK_FILTER_NEAREST;
+        si.addressModeU = si.addressModeV = si.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        vkCreateSampler(dev, &si, nullptr, &ssr_smp);
+        VkDeviceSize align = std::max<VkDeviceSize>(256, props.limits.minStorageBufferOffsetAlignment);
+        ssr_out = alloc(1, 480 * 360 * 16, align, 0);
+        for (int i = 0; i < kFrames; ++i)
+        {
+            VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, ssr_pool, 1, &ssr_layout};
+            if (vkAllocateDescriptorSets(dev, &ai, &ssr_sets[i]) != VK_SUCCESS) return false;
+        }
+        return ssr_out.block >= 0;
+    }
+    void ssr_probe()
+    {
+        if (ssr_done == serial || ssr_div < 1 || ssr_state < 0) return;
+        ssr_done = serial;
+        Tex* dt = find_tex(ds);
+        Tex* ct = find_tex(rt[0].id);
+        if (!dt || !ct || !dt->f.depth || ct->f.depth) return;
+        if (!ssr_state) { ssr_state = ssr_init() ? 1 : -1; vlog("[vk] ssr probe: 1/%d resolution, %s\n", ssr_div, ssr_state > 0 ? "on" : "unavailable"); }
+        if (ssr_state < 0) return;
+        const uint32_t W = std::min<uint32_t>((ct->gw + ssr_div - 1) / ssr_div, 480), H = std::min<uint32_t>((ct->gh + ssr_div - 1) / ssr_div, 360);
+        VkCommandBuffer cb = touch(dt);                    // ends the render pass
+        touch(ct);
+        barrier(cb, dt, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+        barrier(cb, ct, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+        VkDescriptorSet set = ssr_sets[serial % kFrames];   // this slot's previous frame is done (its fence was waited on)
+        VkDescriptorImageInfo di{ssr_smp, dt->view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}, cii{ssr_smp, ct->view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+        VkDescriptorBufferInfo bi{vkbuf(ssr_out), ssr_out.off, (VkDeviceSize)480 * 360 * 16};
+        VkWriteDescriptorSet wr[3] = {
+            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set, 0, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &di, nullptr, nullptr},
+            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set, 1, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &cii, nullptr, nullptr},
+            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set, 2, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &bi, nullptr}};
+        vkUpdateDescriptorSets(dev, 3, wr, 0, nullptr);
+        vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, ssr_pipe);
+        vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, ssr_playout, 0, 1, &set, 0, nullptr);
+        int32_t size[2] = {(int32_t)W, (int32_t)H};
+        vkCmdPushConstants(cb, ssr_playout, VK_SHADER_STAGE_COMPUTE_BIT, 0, 8, size);
+        vkCmdDispatch(cb, (W + 7) / 8, (H + 7) / 8, 1);
+        tstamp(cb, "ssr probe (compute)");
+        static int logged = 0;
+        if (logged++ < 3) vlog("[vk] ssr probe frame %llu: %ux%u from %ux%u colour %u depth %u\n", (unsigned long long)serial, W, H, ct->gw, ct->gh, rt[0].id, ds);
+    }
+    // Water = Simple (Fallout 3 default; FNV_WATER_SSR=0/1 overrides; 2027-01-01, user: "build the quarter-res SSR"): screen-space planar reflection
+    // for Fallout 3's flat water at 1/4 resolution. At the first water surface draw into the main view each frame the
+    // render pass ends (colour + depth readable) and two compute passes run over a W/4 x H/4 grid: scatter (every scene
+    // point above the water height, rebuilt from depth with the frame's camera (pal_occlusion.h g_pal_cam), is mirrored
+    // about the water plane and projected; the nearest reflected point wins each cell: atomicMin of depth16 | source cell)
+    // and resolve (each cell takes its winner's colour, a small hole fill, alpha 0 where nothing reflects). The result is
+    // copied into a texture (id kSsrTex) bound in place of the reflection map (s0) for the water draws; the water shader
+    // reads it at the pixel's screen position and falls back to the Simple water sky colour where alpha is 0
+    // (gfx_d3dbc.cpp d3dbc_water_look).
+    static const uint32_t kSsrTex = 0x7ffffff1u;
+    int ssr_cached = -1;
+    bool ssr_enabled()                                 // the game's choice (Fallout 3: Water = Simple), asked once the game runs
+    {
+        if (ssr_cached < 0) ssr_cached = pal_water_ssr() && pal_simple_water() ? 1 : 0;
+        return ssr_cached != 0;
+    }
+    int ssr2_state = 0;
+    bool ssr2_retry = false;
+    uint64_t ssr2_done = ~0ull;
+    uint32_t ssr2_w = 0, ssr2_h = 0;
+    VkDescriptorSetLayout ssr2_layout = VK_NULL_HANDLE;
+    VkPipelineLayout ssr2_playout = VK_NULL_HANDLE;
+    VkPipeline ssr2_scatter = VK_NULL_HANDLE, ssr2_resolve = VK_NULL_HANDLE;
+    VkDescriptorPool ssr2_pool = VK_NULL_HANDLE;
+    VkSampler ssr2_smp = VK_NULL_HANDLE;
+    Range ssr2_hash, ssr2_out;
+    VkDescriptorSet ssr2_sets[kFrames] = {};
+    struct SsrPush { float t[16]; float a[4]; float b[4]; float h; int32_t w, hh, pad; };   // 112 bytes
+    bool ssr2_init(uint32_t W, uint32_t H)
+    {
+        static const char* common =
+            "#version 310 es\n"
+            "layout(local_size_x = 8, local_size_y = 8) in;\n"
+            "layout(set = 0, binding = 0) uniform highp sampler2D d;\n"
+            "layout(set = 0, binding = 1) uniform highp sampler2D c;\n"
+            "layout(std430, set = 0, binding = 2) buffer Hash { highp uint hs[]; };\n"
+            "layout(std430, set = 0, binding = 3) buffer Out { highp uint o[]; };\n"
+            "layout(push_constant) uniform P { highp mat4 t; highp vec4 a; highp vec4 b; highp float h; highp int w; highp int hh; highp int pad; };\n";
+        std::string sc = std::string(common) +
+            "void main() {\n"
+            "  ivec2 p = ivec2(gl_GlobalInvocationID.xy);\n"
+            "  if (p.x >= 2 * w || p.y >= 2 * hh) return;\n"               // sources: a half-resolution grid (4 per cell)
+            "  highp vec2 uv = (vec2(p) + 0.5) / vec2(2 * w, 2 * hh);\n"
+            "  highp float z = textureLod(d, uv, 0.0).r;\n"
+            "  if (z >= 0.99999) return;\n"                                   // sky: the fallback colour covers it
+            "  highp vec4 n = vec4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, z, 1.0);\n"
+            "  highp float wz = dot(a, n), ww = dot(b, n);\n"
+            "  if (ww == 0.0 || wz / ww <= h + 2.0) return;\n"                // at or under the water: nothing to mirror
+            "  highp vec4 r = n * t;\n"                                      // row-major t: clip = t * n
+            "  if (r.w <= 0.0) return;\n"
+            "  highp vec3 q = r.xyz / r.w;\n"
+            "  ivec2 o2 = ivec2(floor(vec2(q.x * 0.5 + 0.5, 0.5 - q.y * 0.5) * vec2(w, hh)));\n"
+            "  if (o2.x < 0 || o2.y < 0 || o2.x >= w || o2.y >= hh || q.z < 0.0 || q.z > 1.0) return;\n"
+            "  uint key = (uint(q.z * 65535.0) << 16) | (uint(p.y) << 8) | uint(p.x);\n"
+            "  atomicMin(hs[o2.y * w + o2.x], key);\n"
+            "}\n";
+        std::string rs = std::string(common) +
+            "void main() {\n"
+            "  ivec2 p = ivec2(gl_GlobalInvocationID.xy);\n"
+            "  if (p.x >= w || p.y >= hh) return;\n"
+            "  uint k = hs[p.y * w + p.x];\n"
+            "  for (int dy = 1; dy <= 2 && k == 0xffffffffu; ++dy) {\n"       // holes: up to 2 cells above, then below
+            "    if (p.y - dy >= 0) k = hs[(p.y - dy) * w + p.x];\n"
+            "    if (k == 0xffffffffu && p.y + dy < hh) k = hs[(p.y + dy) * w + p.x];\n"
+            "  }\n"
+            "  if (k == 0xffffffffu) { o[p.y * w + p.x] = 0u; return; }\n"
+            "  highp vec2 s = (vec2(float(k & 255u), float((k >> 8) & 255u)) + 0.5) / vec2(2 * w, 2 * hh);\n"
+            "  highp vec3 col = textureLod(c, s, 0.0).rgb;\n"
+            "  highp float edge = clamp(min(min(s.x, 1.0 - s.x), min(s.y, 1.0 - s.y)) * 40.0, 0.0, 1.0);\n"   // fade at the screen border (last 2.5%; 8% was "too much", user)
+            "  o[p.y * w + p.x] = packUnorm4x8(vec4(col, edge));\n"
+            "}\n";
+        VkShaderModule m1 = module(2, sc), m2 = module(2, rs);
+        if (!m1 || !m2) { ssr2_retry = true; return false; }   // compiling in the background: try again next frame
+        VkDescriptorSetLayoutBinding b[4] = {{0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+                                             {1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+                                             {2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+                                             {3, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr}};
+        VkDescriptorSetLayoutCreateInfo li{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 4, b};
+        if (!ok(vkCreateDescriptorSetLayout(dev, &li, nullptr, &ssr2_layout), "ssr set layout")) return false;
+        VkPushConstantRange pc{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(SsrPush)};
+        VkPipelineLayoutCreateInfo pl{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 1, &ssr2_layout, 1, &pc};
+        if (!ok(vkCreatePipelineLayout(dev, &pl, nullptr, &ssr2_playout), "ssr pipeline layout")) return false;
+        for (int k = 0; k < 2; ++k)
+        {
+            VkComputePipelineCreateInfo ci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+            ci.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, k ? m2 : m1, "main", nullptr};
+            ci.layout = ssr2_playout;
+            if (!ok(vkCreateComputePipelines(dev, pcache, 1, &ci, nullptr, k ? &ssr2_resolve : &ssr2_scatter), "ssr pipeline")) return false;
+        }
+        VkDescriptorPoolSize ps[2] = {{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2 * kFrames}, {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2 * kFrames}};
+        VkDescriptorPoolCreateInfo pci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0, kFrames, 2, ps};
+        if (!ok(vkCreateDescriptorPool(dev, &pci, nullptr, &ssr2_pool), "ssr pool")) return false;
+        VkSamplerCreateInfo si{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+        si.magFilter = si.minFilter = VK_FILTER_LINEAR;
+        si.addressModeU = si.addressModeV = si.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        vkCreateSampler(dev, &si, nullptr, &ssr2_smp);
+        VkDeviceSize align = std::max<VkDeviceSize>(256, props.limits.minStorageBufferOffsetAlignment);
+        ssr2_hash = alloc(1, (VkDeviceSize)W * H * 4, align, 0);
+        ssr2_out = alloc(1, (VkDeviceSize)W * H * 4, align, 0);
+        if (ssr2_hash.block < 0 || ssr2_out.block < 0) return false;
+        for (int i = 0; i < kFrames; ++i)
+        {
+            VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, ssr2_pool, 1, &ssr2_layout};
+            if (vkAllocateDescriptorSets(dev, &ai, &ssr2_sets[i]) != VK_SUCCESS) return false;
+        }
+        ssr2_w = W; ssr2_h = H;
+        return ssr2_tex(W, H);
+    }
+    // the texture the water samples: A8B8G8R8 (R8G8B8A8 bytes), W x H, one level, made at the first water frame and
+    // cleared to 0 (alpha 0 = the sky colour), so the water never reads the unrendered reflection map while the compute
+    // shaders are still compiling (the flicker in the first seconds)
+    bool ssr2_tex(uint32_t W, uint32_t H)
+    {
+        if (Tex* t = find_tex(kSsrTex)) if (t->gw == W && t->gh == H) return true;
+        const uint32_t cw[8] = {kSsrTex, 0, 32, W, H, 1, 1, 0};
+        create_texture(cw);
+        Tex* t = find_tex(kSsrTex);
+        if (!t) return false;
+        VkCommandBuffer cb = touch(t);
+        barrier(cb, t, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+        VkClearColorValue c{};
+        VkImageSubresourceRange r{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        vkCmdClearColorImage(cb, t->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &c, 1, &r);
+        barrier(cb, t, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+        return true;
+    }
+    static bool inv4(const float* m, float* o)        // general 4x4 inverse (row-major)
+    {
+        float inv[16];
+        inv[0] = m[5] * m[10] * m[15] - m[5] * m[11] * m[14] - m[9] * m[6] * m[15] + m[9] * m[7] * m[14] + m[13] * m[6] * m[11] - m[13] * m[7] * m[10];
+        inv[4] = -m[4] * m[10] * m[15] + m[4] * m[11] * m[14] + m[8] * m[6] * m[15] - m[8] * m[7] * m[14] - m[12] * m[6] * m[11] + m[12] * m[7] * m[10];
+        inv[8] = m[4] * m[9] * m[15] - m[4] * m[11] * m[13] - m[8] * m[5] * m[15] + m[8] * m[7] * m[13] + m[12] * m[5] * m[11] - m[12] * m[7] * m[9];
+        inv[12] = -m[4] * m[9] * m[14] + m[4] * m[10] * m[13] + m[8] * m[5] * m[14] - m[8] * m[6] * m[13] - m[12] * m[5] * m[10] + m[12] * m[6] * m[9];
+        inv[1] = -m[1] * m[10] * m[15] + m[1] * m[11] * m[14] + m[9] * m[2] * m[15] - m[9] * m[3] * m[14] - m[13] * m[2] * m[11] + m[13] * m[3] * m[10];
+        inv[5] = m[0] * m[10] * m[15] - m[0] * m[11] * m[14] - m[8] * m[2] * m[15] + m[8] * m[3] * m[14] + m[12] * m[2] * m[11] - m[12] * m[3] * m[10];
+        inv[9] = -m[0] * m[9] * m[15] + m[0] * m[11] * m[13] + m[8] * m[1] * m[15] - m[8] * m[3] * m[13] - m[12] * m[1] * m[11] + m[12] * m[3] * m[9];
+        inv[13] = m[0] * m[9] * m[14] - m[0] * m[10] * m[13] - m[8] * m[1] * m[14] + m[8] * m[2] * m[13] + m[12] * m[1] * m[10] - m[12] * m[2] * m[9];
+        inv[2] = m[1] * m[6] * m[15] - m[1] * m[7] * m[14] - m[5] * m[2] * m[15] + m[5] * m[3] * m[14] + m[13] * m[2] * m[7] - m[13] * m[3] * m[6];
+        inv[6] = -m[0] * m[6] * m[15] + m[0] * m[7] * m[14] + m[4] * m[2] * m[15] - m[4] * m[3] * m[14] - m[12] * m[2] * m[7] + m[12] * m[3] * m[6];
+        inv[10] = m[0] * m[5] * m[15] - m[0] * m[7] * m[13] - m[4] * m[1] * m[15] + m[4] * m[3] * m[13] + m[12] * m[1] * m[7] - m[12] * m[3] * m[5];
+        inv[14] = -m[0] * m[5] * m[14] + m[0] * m[6] * m[13] + m[4] * m[1] * m[14] - m[4] * m[2] * m[13] - m[12] * m[1] * m[6] + m[12] * m[2] * m[5];
+        inv[3] = -m[1] * m[6] * m[11] + m[1] * m[7] * m[10] + m[5] * m[2] * m[11] - m[5] * m[3] * m[10] - m[9] * m[2] * m[7] + m[9] * m[3] * m[6];
+        inv[7] = m[0] * m[6] * m[11] - m[0] * m[7] * m[10] - m[4] * m[2] * m[11] + m[4] * m[3] * m[10] + m[8] * m[2] * m[7] - m[8] * m[3] * m[6];
+        inv[11] = -m[0] * m[5] * m[11] + m[0] * m[7] * m[9] + m[4] * m[1] * m[11] - m[4] * m[3] * m[9] - m[8] * m[1] * m[7] + m[8] * m[3] * m[5];
+        inv[15] = m[0] * m[5] * m[10] - m[0] * m[6] * m[9] - m[4] * m[1] * m[10] + m[4] * m[2] * m[9] + m[8] * m[1] * m[6] - m[8] * m[2] * m[5];
+        float det = m[0] * inv[0] + m[1] * inv[4] + m[2] * inv[8] + m[3] * inv[12];
+        if (!(fabsf(det) > 1e-30f)) return false;
+        for (int i = 0; i < 16; ++i) o[i] = inv[i] / det;
+        return true;
+    }
+    void ssr2_run()
+    {
+        if (ssr2_done == serial || ssr2_state < 0) return;
+        ssr2_done = serial;
+        Tex* dt = find_tex(ds);
+        Tex* ct = find_tex(rt[0].id);
+        if (!dt || !ct || !dt->f.depth || ct->f.depth) return;
+        const uint32_t W = std::min<uint32_t>((ct->gw + 3) / 4, 127), H = std::min<uint32_t>((ct->gh + 3) / 4, 127);   // sources 2W x 2H: 8 bits each in the key
+        if (!ssr2_state)
+        {
+            ssr2_retry = false;
+            const bool okk = ssr2_init(W, H);
+            if (!okk && ssr2_retry) { ssr2_tex(W, H); return; }   // shaders not ready yet: the cleared texture (sky)
+            ssr2_state = okk ? 1 : -1;
+            vlog("[vk] water ssr: %ux%u, %s\n", W, H, okk ? "on" : "unavailable");
+        }
+        if (ssr2_state < 0 || W != ssr2_w || H != ssr2_h) { ssr2_tex(W, H); return; }
+        // the frame's camera and the water height
+        SsrPush pcv{};
+        const PalCamRec* cam = nullptr;
+        for (int i = 0; i < 16; ++i)
+        {
+            const uint32_t f = g_pal_cam[i].frame.load(std::memory_order_acquire);
+            if (f && f <= (uint32_t)serial && (uint32_t)serial - f <= 3 && (!cam || f > cam->frame.load(std::memory_order_relaxed))) cam = &g_pal_cam[i];
+        }
+        const float h = g_pal_water_h.load(std::memory_order_relaxed);
+        float M[16], I[16];
+        bool have = false;
+        if (cam && h != 0.f)
+        {
+            memcpy(M, cam->m, sizeof M);
+            if (inv4(M, I))
+            {
+                // T = M * R * I, R = mirror about z = h (z' = -z + 2h w)
+                float RI[16];
+                for (int c = 0; c < 4; ++c)
+                {
+                    RI[0 * 4 + c] = I[0 * 4 + c];
+                    RI[1 * 4 + c] = I[1 * 4 + c];
+                    RI[2 * 4 + c] = -I[2 * 4 + c] + 2.f * h * I[3 * 4 + c];
+                    RI[3 * 4 + c] = I[3 * 4 + c];
+                }
+                for (int r = 0; r < 4; ++r)
+                    for (int c = 0; c < 4; ++c)
+                    {
+                        float v = 0;
+                        for (int k = 0; k < 4; ++k) v += M[r * 4 + k] * RI[k * 4 + c];
+                        pcv.t[r * 4 + c] = v;
+                    }
+                for (int k = 0; k < 4; ++k) { pcv.a[k] = I[2 * 4 + k]; pcv.b[k] = I[3 * 4 + k]; }
+                have = true;
+            }
+        }
+        pcv.h = h; pcv.w = (int32_t)W; pcv.hh = have ? (int32_t)H : 0;   // no camera: scatter writes nothing (all sky)
+        VkCommandBuffer cb = touch(dt);                    // ends the render pass
+        touch(ct);
+        barrier(cb, dt, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+        barrier(cb, ct, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+        VkDescriptorSet set = ssr2_sets[serial % kFrames];
+        VkDescriptorImageInfo di{ssr2_smp, dt->view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}, cii{ssr2_smp, ct->view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+        VkDescriptorBufferInfo hb{vkbuf(ssr2_hash), ssr2_hash.off, (VkDeviceSize)W * H * 4}, ob{vkbuf(ssr2_out), ssr2_out.off, (VkDeviceSize)W * H * 4};
+        VkWriteDescriptorSet wr[4] = {
+            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set, 0, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &di, nullptr, nullptr},
+            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set, 1, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &cii, nullptr, nullptr},
+            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set, 2, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &hb, nullptr},
+            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set, 3, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &ob, nullptr}};
+        vkUpdateDescriptorSets(dev, 4, wr, 0, nullptr);
+        // clear the hash (the previous frame's copy out of ssr2_out is ordered before by the transfer barrier below)
+        VkBufferMemoryBarrier b0{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER, nullptr, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+                                 VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, vkbuf(ssr2_hash), ssr2_hash.off, (VkDeviceSize)W * H * 4};
+        vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 1, &b0, 0, nullptr);
+        vkCmdFillBuffer(cb, vkbuf(ssr2_hash), ssr2_hash.off, (VkDeviceSize)W * H * 4, 0xffffffffu);
+        VkBufferMemoryBarrier b1{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER, nullptr, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+                                 VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, vkbuf(ssr2_hash), ssr2_hash.off, (VkDeviceSize)W * H * 4};
+        vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 1, &b1, 0, nullptr);
+        vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, ssr2_playout, 0, 1, &set, 0, nullptr);
+        vkCmdPushConstants(cb, ssr2_playout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pcv, &pcv);
+        vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, ssr2_scatter);
+        vkCmdDispatch(cb, (2 * W + 7) / 8, (2 * H + 7) / 8, 1);
+        VkBufferMemoryBarrier b2 = b1;
+        b2.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT; b2.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 1, &b2, 0, nullptr);
+        pcv.hh = (int32_t)H;
+        vkCmdPushConstants(cb, ssr2_playout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pcv, &pcv);
+        vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, ssr2_resolve);
+        vkCmdDispatch(cb, (W + 7) / 8, (H + 7) / 8, 1);
+        VkBufferMemoryBarrier b3{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER, nullptr, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+                                 VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, vkbuf(ssr2_out), ssr2_out.off, (VkDeviceSize)W * H * 4};
+        vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 1, &b3, 0, nullptr);
+        Tex* st = find_tex(kSsrTex);
+        touch(st);
+        barrier(cb, st, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+        VkBufferImageCopy bc{};
+        bc.bufferOffset = ssr2_out.off;
+        bc.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        bc.imageExtent = {W, H, 1};
+        vkCmdCopyBufferToImage(cb, vkbuf(ssr2_out), st->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bc);
+        barrier(cb, st, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+        tstamp(cb, "water ssr (compute)");
+        static int logged = 0;
+        if (logged++ < 3)
+            vlog("[vk] water ssr frame %llu: %ux%u, camera frame %u, water height %.0f%s\n", (unsigned long long)serial, W, H,
+                 cam ? cam->frame.load() : 0u, h, have ? "" : " (no camera/height: sky only)");
+    }
+    // FNV_OCC_TRACE=<n> (2027-01-01, FO3 water: is the distant LOD terrain in the occlusion map?): every n-th frame, each
+    // draw (depth target, depth test/write, viewport depth range, shaders, vertices), clear and the map capture to the log
+    bool occ_tracing()
+    {
+        static const int n = getenv("FNV_OCC_TRACE") ? atoi(getenv("FNV_OCC_TRACE")) : 0;
+        return n > 0 && serial > 300 && serial % (uint64_t)n == 0;
+    }
     void occ_on_clear(const uint32_t* w)
     {
+        if (occ_tracing()) vlog("[occtrace] %llu clear flags %x z %.3f ds %u rt %u vp %d,%d %dx%d (ds draws %u)\n", (unsigned long long)serial, w[0], fl(w[2]), ds,
+                                rt[0].id, viewport[0], viewport[1], viewport[2], viewport[3], ds_draws.count(ds) ? ds_draws[ds] : 0u);
         if ((w[0] & 2) && !(w[0] & 1)) occ_capture();      // depth-only: the first-person pass starts over the scene
         if (w[0] & 2) ds_draws.erase(ds);
     }
@@ -2142,6 +2634,8 @@ struct Vk
         for (OccSlot& o : occ) if (!o.pending) { slot = &o; break; }
         if (!slot) return;
         occ_done = serial;
+        occ_main_rt = rt[0].id;
+        if (occ_tracing()) vlog("[occtrace] %llu capture ds %u (%u draws)%s\n", (unsigned long long)serial, ds, n->second, main_known ? " marked" : "");
         VkCommandBuffer cb = touch(d);
         barrier(cb, d, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
         VkDescriptorImageInfo ii{occ_smp, d->view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
@@ -2683,6 +3177,15 @@ struct Vk
         if (!pr) { ++skip_prog; return; }
         const Shader* vsh = shaders[vs].get();
         const Shader* psh = shaders[ps].get();
+        if (ssr_div && psh->water && occ_main_rt && rt[0].id == occ_main_rt && ssr_done != serial) ssr_probe();   // FNV_SSR_PROBE
+        // FNV_WATER_SSR: the reflection texture for this frame's water, bound in place of the reflection map (s0)
+        uint32_t ssr_saved = ~0u;
+        if (psh->water && occ_main_rt && rt[0].id == occ_main_rt && ssr_enabled())
+        {
+            if (ssr2_done != serial) ssr2_run();
+            if (find_tex(kSsrTex)) { ssr_saved = stage_tex[0]; stage_tex[0] = kSsrTex; }
+        }
+        struct SsrRestore { uint32_t* slot; uint32_t v; ~SsrRestore() { if (v != ~0u) *slot = v; } } ssr_restore{&stage_tex[0], ssr_saved};
         if (!target_pass()) { ++skip_other; return; }
         const std::vector<Elem>* el = elements();
         if (!el) { ++skip_other; return; }
@@ -3002,6 +3505,16 @@ struct Vk
         // the draw
         for (uint32_t i = 0; i < nb; ++i) vkCmdBindVertexBuffers(cb, vb[i].binding, 1, &vbuf[i], &voff[i]);
         if (nodraw) { ++drawn; ++tdraws_pass; return; }
+        // a water surface in the main view: count its samples (pal_occlusion.h g_pal_water_*). Not while a game query is
+        // open (the blob faults on overlapping queries)
+        uint32_t wslot = serial % kFrames, wqi = ~0u;
+        if (psh->water && occ_main_rt && rt[0].id == occ_main_rt && wq[wslot] && wq_serial[wslot] == serial && wqn[wslot] < kWaterQueries)
+        {
+            bool busy = false;
+            for (int i = 0; i < 64; ++i) busy |= qopen[i];
+            if (!busy) { wqi = wqn[wslot]++; vkCmdBeginQuery(cb, wq[wslot], wqi, qprecise ? VK_QUERY_CONTROL_PRECISE_BIT : 0); }   // imprecise: Mali gives 1 per passing draw
+        }
+        struct WqEnd { VkCommandBuffer cb; VkQueryPool p; uint32_t i; ~WqEnd() { if (i != ~0u) vkCmdEndQuery(cb, p, i); } } wq_end{cb, wq[wslot], wqi};
         if (up && indexed)
         {
             vkCmdBindIndexBuffer(cb, up_ib, up_io, up_idx32 ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16);
@@ -3026,6 +3539,9 @@ struct Vk
             if (nv > tbig) { tbig = nv; tbig_vs = vs; tbig_ps = ps; }
         }
         if (g_pal_occlusion && ds) ++ds_draws[ds];
+        if (occ_tracing())
+            vlog("[occtrace] %llu draw %u ds %u rt %u z %u/%u f%u vp %.2f..%.2f vs %u %.8s ps %u %.8s n %u\n", (unsigned long long)serial, (unsigned)drawn, ds, rt[0].id,
+                 rs[RS_ZENABLE], rs[RS_ZWRITEENABLE], rs[RS_ZFUNC], zmin, zmax, vs, vsh->sha.c_str(), ps, psh->sha.c_str(), count);
     }
 
     // Everything a graphics pipeline is made from, by value: the draw path fills it from the D3D state, a pipeline list
@@ -4760,6 +5276,7 @@ void Vk::present()
                 hs += " " + std::to_string(top[i].second) + ":" + std::to_string(st.push) + "/" + std::to_string(st.hit) + "/" + std::to_string(st.evict) + "(" + std::to_string((unsigned)(st.bytes_push >> 20)) + "M)";
             }
             vlog("[vk] res sizes (push/hit/evict MB):%s\n", hs.c_str());
+            vlog("[vk] blocks: merged holes %llu, allocs after a merge %llu\n", (unsigned long long)nb_merge, (unsigned long long)nb_merge_hit);
             vlog("[vk] blocks: ded %llu (%.1f MB), bump-open %llu; shared allocs create %llu (%.1f MB) / rename %llu (%.1f MB)\n",
                  (unsigned long long)nb_ded, (double)(ded_bytes / 1048576.0), (unsigned long long)nb_bump,
                  (unsigned long long)ca_create, (double)(ca_create_b / 1048576.0),
@@ -5036,6 +5553,9 @@ Vk* vk_create(SDL_Window* win, int window_w, int window_h)
     {
         VkQueryPoolCreateInfo qp{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, nullptr, 0, VK_QUERY_TYPE_OCCLUSION, 64};
         if (!ok(vkCreateQueryPool(v->dev, &qp, nullptr, &v->qpool), "vkCreateQueryPool (occlusion)")) return nullptr;
+        VkQueryPoolCreateInfo wqp{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, nullptr, 0, VK_QUERY_TYPE_OCCLUSION, Vk::kWaterQueries};
+        for (int i = 0; i < kFrames; ++i)
+            if (vkCreateQueryPool(v->dev, &wqp, nullptr, &v->wq[i]) != VK_SUCCESS) { v->wq[i] = VK_NULL_HANDLE; vlog("[vk] water queries unavailable\n"); }
     }
     if (v->vkt)
     {

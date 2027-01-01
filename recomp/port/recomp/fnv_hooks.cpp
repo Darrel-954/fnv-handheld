@@ -1571,6 +1571,100 @@ void f_00b4ea20(FnvCpu& s)   // BSFadeNode::UpdateSelectedDownwardPass (thiscall
     f_00b4ea20_orig(s);
 }
 
+// ---- NPC pose throttle (FNV_POSE_THROTTLE=<Hz>, 0 = off; the Skyrim pose throttle's idea) ----------------------------
+// Actor::UpdateAnimationMovement -> UpdateMovementNoWorldUpdate (0x004939d0, thiscall(Animation*), arg Actor*, ret 4)
+// -> UpdateControls (0x004f0040, thiscall(root NiObjectNET*), arg float time, ret 4; called at 0x00493b57) runs the
+// actor's controllers: the NiControllerManager blends its sequences into the bone local transforms (and the root
+// motion). The time is the animation's own absolute clock (Animation+0xd0, advanced by the frame delta), so when a
+// frame is skipped the next update samples the pose at the right time and the sequence's accumulated root motion covers
+// the whole interval. Only this pose sampling is skipped: the skeleton / scene-graph update, collision, ragdoll and hit
+// bodies still run every frame on the held local pose (the earlier NPC throttles skipped UpdateQueuedScenegraph and
+// crashed: docs/levers.md). Throttled: not the player, not in combat (Actor+0x104), alive (life state +0x108 == 0),
+// and wholly off-screen or farther than FNV_POSE_FAR units (default 2500) from the camera; at most FNV_POSE_THROTTLE
+// updates a second (default 0 = off). FNV_POSE_LOG=1: counters every 2048 sampled calls.
+namespace posethr
+{
+float interval()
+{
+    static const float v = [] { float hz = getenv("FNV_POSE_THROTTLE") ? (float)atof(getenv("FNV_POSE_THROTTLE")) : 0.f;
+                                return hz > 0.f ? 1.f / hz : 0.f; }();
+    return v;
+}
+float far_units() { static const float v = getenv("FNV_POSE_FAR") ? (float)atof(getenv("FNV_POSE_FAR")) : 2500.f; return v; }
+thread_local uint32_t cur_actor = 0;
+struct Slot { std::atomic<uint32_t> node; std::atomic<float> t; };
+Slot table[1 << 12];
+float* last_of(uint32_t node)
+{
+    uint32_t h = (node * 2654435761u) >> 20;
+    for (int i = 0; i < 16; ++i)
+    {
+        Slot& e = table[(h + i) & ((1 << 12) - 1)];
+        uint32_t k = e.node.load(std::memory_order_relaxed);
+        if (k == node) return reinterpret_cast<float*>(&e.t);
+        if (!k) { uint32_t z = 0; if (e.node.compare_exchange_strong(z, node) || z == node) { if (!z) e.t.store(-1e9f); return reinterpret_cast<float*>(&e.t); } }
+    }
+    return nullptr;   // full: never throttle
+}
+std::atomic<uint32_t> calls, eligible, skipped, offscr;
+}
+
+void f_004939d0_orig(FnvCpu& s);
+void f_004939d0(FnvCpu& s)   // Animation::UpdateMovementNoWorldUpdate (thiscall, arg Actor*, ret 4): the actor for FNV_POSE_THROTTLE
+{
+    const uint32_t prev = posethr::cur_actor;
+    posethr::cur_actor = M32(s.esp + 4);
+    f_004939d0_orig(s);
+    posethr::cur_actor = prev;
+}
+
+void f_004f0040_orig(FnvCpu& s);
+void f_004f0040(FnvCpu& s)   // UpdateControls (thiscall(root), arg float absolute time, ret 4): FNV_POSE_THROTTLE
+{
+    const float iv = posethr::interval();
+    const uint32_t actor = posethr::cur_actor, node = s.ecx;
+    if (iv > 0.f && actor && node && M32(s.esp) == 0x00493b5cu)
+    {
+        const uint32_t n = posethr::calls.fetch_add(1, std::memory_order_relaxed);
+        if (actor != M32(0x011dea3cu) && !M8(actor + 0x104u) && M32(actor + 0x108u) == 0)
+        {
+            if (float* lastp = posethr::last_of(node))
+            {
+                posethr::eligible.fetch_add(1, std::memory_order_relaxed);
+                const float now = occ::F(s.esp + 4), last = *lastp;
+                if (now >= last && now - last < iv)
+                {
+                    bool cut = levstat::exact_offscreen(node);
+                    if (cut) posethr::offscr.fetch_add(1, std::memory_order_relaxed);
+                    const uint32_t cam = partcull::cam;   // main camera world position +0x8c; the root's world translate +0x8c
+                    if (!cut && cam)
+                    {
+                        const float dx = occ::F(node + 0x8cu) - occ::F(cam + 0x8cu), dy = occ::F(node + 0x90u) - occ::F(cam + 0x90u),
+                                    dz = occ::F(node + 0x94u) - occ::F(cam + 0x94u);
+                        cut = dx * dx + dy * dy + dz * dz > posethr::far_units() * posethr::far_units();
+                    }
+                    if (cut)
+                    {
+                        posethr::skipped.fetch_add(1, std::memory_order_relaxed);
+                        s.esp += 8;   // ret 4: the bones keep the pose of the last sampled frame
+                        return;
+                    }
+                }
+                *lastp = now;
+            }
+        }
+        static const bool lg = getenv("FNV_POSE_LOG") && atoi(getenv("FNV_POSE_LOG"));
+        if (lg && (n & 2047) == 2047)
+        {
+            char m[200];
+            snprintf(m, sizeof m, "[anim] pose throttle: %u calls, %u eligible, %u skipped (%u off-screen)\n", n + 1,
+                     posethr::eligible.load(), posethr::skipped.load(), posethr::offscr.load());
+            fnv_host_log(m);
+        }
+    }
+    f_004f0040_orig(s);
+}
+
 void pal_d3d9_occ_mark();   // pal_d3d9.cpp
 // BSShaderAccumulator::SortAlphaPasses (fastcall, accumulator in ecx, camera at +0x8): called by
 // FinishAccumulating_Standard_PreResolveDepth after the opaque groups, blended decals and fixed groups, right before
@@ -5691,6 +5785,51 @@ void f_0049da80(FnvCpu& s)
     const uint32_t side = d < K ? 2u : d > K ? 1u : 0u;
     if (due()) { f_0049da80_orig(s); float w = (float)s.eax, g = (float)side; report("NiPlane::WhichSide", &w, &g, 1); return; }
     s.eax = side; s.esp += 8;
+}
+// NiBound::Merge(const NiBound&) (thiscall; ret 4), 0x00a7f3f0: grow this sphere (center +0, radius +0xc) to enclose
+// the other. ~1.5% of the clone's Strip main thread (skeleton/scene bound merges). Follows the x87 code exactly:
+// delta/radius difference rounded to float at each fstp, squared length summed in double, sqrt via _CIsqrt (double)
+// rounded to float, epsilon at 0x011ab3c0, 0.5 at 0x01011588 (double); NaN paths take the same branches.
+void f_00a7f3f0_orig(FnvCpu& s);
+void f_00a7f3f0(FnvCpu& s)
+{
+    using namespace fastmath;
+    static const bool merge_on = [] { const char* e = getenv("FNV_FASTMATH_MERGE"); return e && atoi(e) != 0; }();   // opt-in (FNV_FASTMATH_MERGE=1): exact, but no fps gain on the clone Strip save (2027-01-01)
+    if (!on || !merge_on) return f_00a7f3f0_orig(s);
+    const uint32_t a = s.ecx, b = M32(s.esp + 4);
+    float c[4]; memcpy(c, (const void*)(uintptr_t)a, 16);                 // result, starts as this
+    float bb[4]; memcpy(bb, (const void*)(uintptr_t)b, 16);
+    const float d[3] = {(float)((double)c[0] - bb[0]), (float)((double)c[1] - bb[1]), (float)((double)c[2] - bb[2])};
+    const float dsq = (float)(((double)d[0] * d[0] + (double)d[1] * d[1]) + (double)d[2] * d[2]);
+    const float rd = (float)((double)bb[3] - c[3]);
+    const float rd2 = (float)((double)rd * rd);
+    bool grow;
+    if (rd >= 0.0f)
+    {
+        if (rd2 >= dsq) { memcpy(c, bb, 16); grow = false; }              // the other contains this
+        else grow = true;
+    }
+    else grow = rd2 < dsq;                                                 // false: this contains the other
+    if (grow)
+    {
+        const float dist = (float)sqrt((double)dsq);
+        if (LF(0x011ab3c0u) < dist)
+        {
+            const float t = (float)(((double)dist - rd) / ((double)dist + dist));
+            for (int k = 0; k < 3; ++k) c[k] = (float)((double)bb[k] + (double)(float)((double)d[k] * t));
+        }
+        double half; memcpy(&half, (const void*)(uintptr_t)0x01011588u, 8);
+        c[3] = (float)((((double)dist + bb[3]) + c[3]) * half);          // c[3] is still this radius here
+    }
+    if (due())
+    {
+        f_00a7f3f0_orig(s);
+        float w[4]; memcpy(w, (const void*)(uintptr_t)a, 16);
+        report("NiBound::Merge", w, c, 4);
+        return;
+    }
+    memcpy((void*)(uintptr_t)a, c, 16);
+    s.esp += 8;
 }
 
 // Interior heap decommit: RebuildFreeLists only trims the trailing free tail, so interior free blocks stay
