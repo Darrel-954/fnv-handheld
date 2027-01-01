@@ -6,7 +6,8 @@
 #   2. New Vegas and Skyrim: remove the Steam DRM wrapper from a copy of FalloutNV.exe / TESV.exe (Steamless, under
 #      Wine; natively on Windows/WSL). Fallout 3 (Steam GOTY) has no wrapper: its exe is copied.
 #   3. recompiles the exe to C++ and builds the aarch64 binary for that device and distribution
-#   4. makes the ETC2 texture pack and the shrunk texture/sound archives
+#   4. makes the ETC2 texture pack and the shrunk texture/sound archives; Fallout 3 and Skyrim: a mesh archive with
+#      the static meshes simplified (meshoptimizer, about 1/4 of the triangles)
 #   5. writes output/: "Fallout New Vegas.sh" and fnv/ (or "Fallout 3.sh" and fo3/, "Skyrim.sh" and skyrim/), which you copy to the ports
 #      folder on the SD card yourself (or --deploy copies them over ssh)
 #
@@ -18,7 +19,8 @@
 #   --list               list the supported devices and distributions, then exit
 #   --deploy USER@HOST   copy the result to the device over ssh (into the first of the profile's ports folders that
 #                        exists; --deploy-path DIR overrides it) instead of by hand
-# env:   FNV_JOBS (compile jobs; default: cores, limited to one per ~1.5 GB of RAM), FNV_SKIP_DATA=1 (binary only), FNV_NO_PGO=1 (ignore profiles/<game>.proftext)
+# env:   FNV_JOBS (compile jobs; default: cores, limited to one per ~1.5 GB of RAM), FNV_SKIP_DATA=1 (binary only), FNV_NO_PGO=1 (ignore profiles/<game>.proftext),
+#        FNV_NO_DECIMATE=1 (Fallout 3 / Skyrim: keep the original mesh archive)
 # The game data is the same for every device: building for another device or distribution later only rebuilds the
 # binary and rewrites the launcher in the same output folder. All three games can share one output folder.
 # Nothing from the game ever leaves your machine (except to your own device with --deploy); everything generated stays
@@ -82,6 +84,7 @@ if [ $GID = fnv ]; then
              "OldWorldBlues - Main.bsa" "LonesomeRoad - Main.bsa" "GunRunnersArsenal - Main.bsa" "CaravanPack - Main.bsa"
              "ClassicPack - Main.bsa" "MercenaryPack - Main.bsa" "TribalPack - Main.bsa")
   G_STREAMED="Fallout - Textures.bsa,Fallout - Textures2.bsa"; G_SOUND="Fallout - Sound.bsa"; G_INI=Fallout_default.ini
+  G_MESHES=   # no decimated meshes: no gain on the R36S clone (main-thread bound; docs/levers.md)
 elif [ $GID = tes5 ]; then
   # Skyrim: the 2011 edition (TESV.exe 1.9.32.0.8, the final patch) with Dawnguard, Hearthfire and Dragonborn
   G_NAME="The Elder Scrolls V: Skyrim"; G_FOLDER_NAME="Skyrim"; G_EXE=TESV.exe; G_ESM=Skyrim.esm
@@ -96,6 +99,7 @@ elif [ $GID = tes5 ]; then
   G_TEXBSAS=("Skyrim - Textures.bsa" "Skyrim - Interface.bsa" "Skyrim - Misc.bsa" "Update.bsa" "Dawnguard.bsa"
              "HearthFires.bsa" "Dragonborn.bsa")
   G_STREAMED="Skyrim - Textures.bsa,Dawnguard.bsa,HearthFires.bsa,Dragonborn.bsa"; G_SOUND=; G_INI=Skyrim_default.ini
+  G_MESHES="Skyrim - Meshes.bsa"   # decimated: H700 +11.9% (Save 47, Vulkan)
 else
   G_NAME="Fallout 3"; G_FOLDER_NAME="Fallout 3"; G_EXE=Fallout3.exe; G_ESM=Fallout3.esm
   G_STEAM_DIRS=("Fallout 3 goty" "Fallout 3")
@@ -106,6 +110,7 @@ else
   G_TEXBSAS=("Fallout - Textures.bsa" "Anchorage - Main.bsa" "ThePitt - Main.bsa" "BrokenSteel - Main.bsa"
              "PointLookout - Main.bsa" "Zeta - Main.bsa")
   G_STREAMED="Fallout - Textures.bsa"; G_SOUND=; G_INI=Fallout_default.ini   # the sound archive is copied unchanged (as tested)
+  G_MESHES="Fallout - Meshes.bsa"   # decimated: R36S clone +3.3..4.7%
 fi
 [ $LIST = 1 ] || echo "game: $G_NAME"
 
@@ -221,12 +226,15 @@ DECOMP_URL=https://github.com/momusdigital/fnv_decomp
 DECOMP_REV=2b07cb3
 ETCPAK_URL=https://github.com/wolfpld/etcpak
 ETCPAK_REV=3d716e1550023dc5ff8b602636af8b76584e0b66
+MESHOPT_URL=https://github.com/zeux/meshoptimizer   # MIT; the mesh decimator (and the renderer's opt-in FNV_DECIMATE)
+MESHOPT_REV=67a14bf4845963b35b67f857234ab3baf62260d9
 CAPSTONE=capstone==5.0.9
 VKHEADERS_URL=https://github.com/KhronosGroup/Vulkan-Headers
 VKHEADERS_REV=v1.3.276
 
 STEP_N=0
-step() { STEP_N=$((STEP_N + 1)); printf '\n==> [%d/6] %s\n' "$STEP_N" "$*"; }
+STEP_TOTAL=6; [ -n "$G_MESHES" ] && [ "${FNV_NO_DECIMATE:-0}" != 1 ] && STEP_TOTAL=7   # + the simplified mesh archive
+step() { STEP_N=$((STEP_N + 1)); printf '\n==> [%d/%d] %s\n' "$STEP_N" "$STEP_TOTAL" "$*"; }
 # run_heartbeat <label> <cmd...>: run a command that may print nothing for minutes, reporting elapsed time
 # every 30 s so a first build does not look hung. Fails if the command fails.
 run_heartbeat() { local label=$1; shift; "$@" & local pid=$! t=0; while kill -0 $pid 2>/dev/null; do sleep 15; kill -0 $pid 2>/dev/null || break; t=$((t + 15)); [ $((t % 30)) -eq 0 ] && printf '    ... still working on %s (%ds)\n' "$label" "$t"; done; wait $pid; }
@@ -269,6 +277,8 @@ if [ ! -d fnv_decomp/.git ]; then echo "cloning fnv_decomp"; git clone "$DECOMP_
 git -C fnv_decomp checkout -q "$DECOMP_REV"
 if [ ! -d dl/etcpak/.git ]; then echo "cloning etcpak"; git clone "$ETCPAK_URL" dl/etcpak; fi
 git -C dl/etcpak checkout -q "$ETCPAK_REV"
+if [ ! -d dl/meshoptimizer/.git ]; then echo "cloning meshoptimizer"; git clone -q "$MESHOPT_URL" dl/meshoptimizer; fi
+git -C dl/meshoptimizer checkout -q "$MESHOPT_REV"
 if [ ! -f dl/steamless/Steamless.CLI.exe ]; then
   curl -fL --progress-bar -o dl/steamless.zip "$STEAMLESS_URL"
   rm -rf dl/steamless && mkdir -p dl/steamless && unzip -q dl/steamless.zip -d dl/steamless
@@ -498,6 +508,28 @@ if [ ! -f "$W/mobile_s/${G_STREAMED##*,}" ]; then
   rm -rf "$W/mobile_s" && mv "$W/mobile_s.part" "$W/mobile_s"
 fi
 
+# Fallout 3 / Skyrim: the mesh archive with its static meshes simplified (recomp/tools/nifdec: every unskinned
+# NiTriShape to ~1/4 of its triangles within 1% of the mesh size, open edges kept; skinned, morphed and particle meshes
+# unchanged). Installed under the original name. Made once (work/.../meshes_d/); FNV_NO_DECIMATE=1 keeps the original.
+MESHES_D=
+if [ -n "$G_MESHES" ] && [ "${FNV_NO_DECIMATE:-0}" != 1 ] && [ -f "$GAME/Data/$G_MESHES" ]; then
+  MESHES_D="$W/meshes_d/$G_MESHES"
+  if [ ! -f "$MESHES_D" ] || [ ! -f "$W/meshes_d/.v2" ]; then
+    step "simplified mesh archive (1-10 min)"
+    mkdir -p "$W/meshes_d" work/meshopt
+    [ -f work/meshopt/libmeshopt.so ] || clang++ -O2 -shared -fPIC -o work/meshopt/libmeshopt.so dl/meshoptimizer/src/*.cpp
+    rm -f "$W/meshes_d/.v1" "$W/meshes_d/.v2"
+    KS=0; [ $GID = tes5 ] && KS=1   # Skyrim: its few old-format strip meshes stay as they are (as tested)
+    if FNV_MESHOPT_LIB="$R/work/meshopt/libmeshopt.so" FNV_JOBS=$JOBS FNV_NIFDEC_KEEP_STRIPS=$KS \
+         python3 -I recomp/tools/nifdec/nifdec_bsa.py "$GAME/Data/$G_MESHES" "$MESHES_D"; then
+      : > "$W/meshes_d/.v2"
+    else
+      echo "warning: the simplified mesh archive was not made; the original is used" >&2
+      rm -f "$MESHES_D"; MESHES_D=
+    fi
+  fi
+fi
+
 # ---- 5. the ports folder --------------------------------------------------------------------------------------------
 step "assembling $OUT"
 F="$OUT/$G_DIR"
@@ -528,6 +560,7 @@ for f in "$GAME"/Data/*; do
     copy "$W/mobile_s/$n" "$F/Data/Skyrim - Textures_s.bsa"              # named in the archive list by play.sh
     rm -f "$F/Data/$n"
   elif [ -f "$W/mobile_s/$n" ]; then copy "$W/mobile_s/$n" "$F/Data/$n"       # streamed texture archives (same names)
+  elif [ -n "$MESHES_D" ] && [ "$n" = "$G_MESHES" ]; then copy "$MESHES_D" "$F/Data/$n"   # simplified meshes (same name)
   elif [ -n "$G_SOUND" ] && [ "$n" = "$G_SOUND" ]; then copy "$W/mobile/$n" "$F/Data/$n"
   else
     case "$n" in
