@@ -24,7 +24,7 @@ the SD card. Everything it generates stays on your machine.
 | Tested devices | Anbernic RG35XX Pro (Allwinner H700, Mali-G31, 1 GB RAM) on ROCKNIX with its 64-bit userland; R36S-style clones (Rockchip RK3326, Mali-G31 MP2, 1 GB RAM) on ArkOS/dArkOS, ZyperOS and andr36oid's dArkOS session (see **R36S clones**) |
 | Graphics driver (RG35XX Pro) | Mali blob (full speed, needs a custom ROCKNIX build, see "Graphics driver" below) or Mesa Panfrost (stock ROCKNIX, same binary, roughly half the frame rate) |
 | Frame rate, New Vegas | RG35XX Pro (Mali blob): about 25 fps outdoors (Goodsprings), ~24 in busy interiors (Prospector Saloon), ~15 on the Strip, world at 480x360. ZyperOS on an R36S (GLES): ~15-16 fps in the open world (reported in issue #2) |
-| Frame rate, Fallout 3 | RG35XX Pro: about 21-23 fps (Megaton, the Capital Wasteland); R36S clone (Vulkan): about 19 fps outdoors |
+| Frame rate, Fallout 3 | RG35XX Pro: about 21-23 fps (Megaton, the Capital Wasteland); R36S clone (Vulkan): about 28 fps at a river with the default Water setting (Simple; 17 with Full) |
 | Frame rate, Skyrim | RG35XX Pro: about 17-30 fps; R36S clone (Vulkan): 18-21 fps; world at 320x240 |
 | Content | Base game and all DLC of each (New Vegas: Dead Money, Honest Hearts, Old World Blues, Lonesome Road, Gun Runners' Arsenal, Courier's Stash; Fallout 3: Operation: Anchorage, The Pitt, Broken Steel, Point Lookout, Mothership Zeta; Skyrim: Dawnguard, Hearthfire, Dragonborn), sound, voices, music, radio, controller with rumble |
 | Missing | Video playback (Bink videos are skipped). Mods are untested (plugins only, no script extenders). |
@@ -132,7 +132,8 @@ The steps:
 
 Options: a second argument sets another output folder; `--deploy USER@HOST` copies the result to the device over ssh
 instead of by hand (into the profile's ports folder; it never overwrites the game folder's `docs/`, your settings and
-saves); `FNV_JOBS=4 ./build.sh` limits the compile jobs; `FNV_SKIP_DATA=1` builds only the binary.
+saves); `FNV_JOBS=4 ./build.sh` limits the compile jobs; `FNV_SKIP_DATA=1` builds only the binary;
+`FNV_NO_DECIMATE=1` keeps Fallout 3's and Skyrim's original mesh archive (see their sections).
 
 New Vegas and Skyrim are built with profile-guided optimisation from `profiles/a64gfx.proftext` and
 `profiles/tes5.proftext`: how often each function and branch ran while playing on an RG35XX Pro (New Vegas: the Strip,
@@ -219,6 +220,7 @@ driver. If you stay on Panfrost, lower **Draw Distance** (Near) and **Resolution
   | Anti-aliasing | ✓ | ✓ | | FXAA (default) or Off. |
   | Renderer | ✓ | ✓ | ✓ | OpenGL ES or Vulkan, next start. The default comes from the device profile (see **How it works**); `FNV_GFX_API=gles\|vulkan` before starting overrides both. |
   | Extra Worker Thread | | | ✓ | Runs the interface job on a helper thread. It measured no gain on either device and is off by default. |
+  | Water | | ✓ | | Full, Simple (default) or Fastest. Full is the game's own water with its reflection pass (the scene drawn a second time). Simple skips that pass: flat-coloured water with its ripples, plus (Vulkan only) a quarter-resolution reflection of what is on screen; R36S clone at a river save: Full 17.3 fps, Simple 27-28, Fastest 28-29. Fastest is Simple without the on-screen reflection (with GLES, Simple and Fastest look the same). |
   | Specular | | | ✓ | On (default) or Off. Off drops the specular highlights of lit surfaces: +18% in a torch-lit Helgen Keep tunnel on the RG35XX Pro, at the cost of the faint glints on wet stone. |
 
   **Texture Size** (the Fallout games' own option) sets the streamed-texture pool: Small 32 MB (default), Medium 64 MB
@@ -234,7 +236,9 @@ driver. If you stay on Panfrost, lower **Draw Distance** (Near) and **Resolution
   - Both: Texture Size Small (New Vegas also short specular and light fades, grass fade 0).
   - Skyrim: its INI files are made on the first start from `Skyrim_default.ini` and the port's low preset (world at
     320x240).
-  A built-in low graphics preset fills in anything not set there.
+  A built-in low graphics preset fills in anything not set there. In New Vegas it also runs the NPC skeleton update
+  on the game's worker threads (`bTaskletActorSceneGraphUpdates=1`, off in the stock INI): +8.5% on an R36S clone on
+  the Strip.
 - Settings and the port's options are saved in the game folder's `docs/My Games/<game>/` (`fnv/docs/My
   Games/FalloutNV/`, `fo3/docs/My Games/Fallout3/`, `skyrim/docs/My Games/Skyrim/`): the game's INI files and
   `port.ini`. Saves are in `Saves/` there. Updating the port keeps them (see step 3).
@@ -330,9 +334,16 @@ the Fallout 3 folder). What differs from New Vegas:
 - **Result:** `output/Fallout 3.sh` and `output/fo3/` (about 9 GB). Settings and saves are in
   `fo3/docs/My Games/Fallout3/`.
 - **Build:** -O2 with profile-guided optimisation (`profiles/fo3.proftext`). The texture pack is about 2.7 GB.
+  `Fallout - Meshes.bsa` is replaced by a copy with its static meshes simplified (about 60% of the triangles; the
+  build makes it from your archive with meshoptimizer in ~15 s): +3 to +5% on an R36S clone, where Fallout 3 is
+  GPU-bound; at 640x480 only small silhouette and shading differences show. `FNV_NO_DECIMATE=1 ./build.sh` keeps the
+  original archive.
+- **Water:** Settings > Display > Water (table above), Simple by default. With Full, the reflection pass is now
+  skipped on frames where no water pixel was drawn (the game itself only checks whether water is in view, so water
+  hidden behind terrain still cost the whole pass).
 - **Status:** newer and less tested than New Vegas. Tested: the main menu, a new game through the vault, Megaton
   and VATS on the RG35XX Pro, and outdoor saves with all DLC on an R36S clone. Fallout 3 runs a little slower than New Vegas
-  on the same device: its cost is pixel work on the GPU (water, among other things), so a lower Resolution helps most.
+  on the same device: its cost is pixel work on the GPU, so a lower Resolution helps most.
 
 ## Skyrim
 
@@ -394,6 +405,12 @@ Skyrim folder). What differs from New Vegas:
   install it into your own Skyrim's `Data` folder, the build copies it and enables it last (tested: a new game reaches
   its starting cell). The intro skip is made to work with it (its "vanilla start" option should skip the cart ride
   too); that combination is not tested in the game yet.
+- **Simplified meshes:** `Skyrim - Meshes.bsa` is replaced by a copy with its static meshes simplified (about half
+  the triangles; made from your archive in under a minute): RG35XX Pro +7% in Helgen Keep, and 25 MB less memory.
+  `FNV_NO_DECIMATE=1 ./build.sh` keeps the original.
+- **Distant NPCs:** NPCs more than 1000 units away that are off screen, or beyond half their fade distance, update
+  their animation pose at most 10 times a second instead of every frame: +5.7% on an R36S clone in town (their motion
+  is choppier up close to that distance). `FNV_POSE_THROTTLE=0` before starting turns it off.
 - **Renderer:** Vulkan on the R36S, GLES on the RG35XX Pro (Vulkan is GPU-bound there: ~19 vs ~24 fps in Riverwood).
 - **Status:** a newer, experimental port, playable with the lowest settings: about 17-30 fps on the RG35XX Pro
   (Mali blob) and 18-21 fps on an R36S clone (dArkOS, Vulkan), 640x480 interface with the world at 320x240. The first

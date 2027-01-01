@@ -20,6 +20,14 @@ with rumble. No video playback (Bink is skipped).
   default; an explicit `FNV_GFX_API=gles|vulkan` overrides both. Vulkan skips depth/stencil loads and stores a pass
   does not need (`VK_KHR_load_store_op_none`; `FNV_VK_DEPTH_NONE=0` off). ETC2 texture pack with **texture streaming by default**: mip chains up to 1024 px loaded into a
   fixed pool (Settings > Texture Size; Small = 32 MB is the recommended default on 1 GB devices).
+- Vulkan buffer pool (gfx_vk.cpp, 2027-01-01, all games): a freed range is merged only with neighbouring holes that are
+  still young, so a long-free hole keeps its age instead of being re-stamped young by a small free next to it; free
+  space now matures and is reused instead of new 4 MB blocks being opened
+  (the H700 grew to 51 blocks, 204 MB of driver memory, for 35 MB live). H700 New Vegas: 216-236 -> 80 MB committed,
+  swap 152-179 -> 0 MB; Fallout 3 102 -> 66 MB; fps unchanged. `FNV_VK_ATTR=1` logs block opens.
+- New Vegas's preset (host_linux_gfx.cpp kLowPreset) sets `bTaskletActorSceneGraphUpdates=1` (stock 0): the ~15%
+  actor skeleton update moves onto the tasklet threads; R36S clone Strip save 17.07 / 17.12 -> 18.51 / 18.55 fps
+  (+8.5%). The Havok island filter (`FNV_HAVOK_STRIP`, default on) covers the cell-change race it once exposed.
 - **Parallel scene culling on by default** (`FNV_PCULL=3`): the game thread plus two workers split the main culling
   pass, including interior portal rooms and NPC heads.
 - Native-resolution interface (640x480) with a lower world resolution (menu Resolution, 480x360 default), FXAA,
@@ -87,8 +95,36 @@ binary `fo3_a64gfx`, launchers `scripts/device/fo3/`, starting settings `setup/t
 Fallout 3 builds at -O2 with PGO from `profiles/fo3.proftext` (2026-12-30: H700 GLES + clone Vulkan teleport sessions, base game + DLC; A/B on a CPU-bound save at 320x240, ABBA x2: H700 37.02 -> 39.41 fps +6.5%, clone 26.27 -> 29.38 +11.8%). Plugins: Fallout3 + the five DLC in the official
 order. Fallout 3 notes: the exe is SSE2 (New Vegas is x87), ~13,400 lock-prefixed instructions, no decompilation
 (functions come from relocations and calls).
+Profile refreshed 2027-01-01 after the water work (the old one no longer matched 45 runtime functions, among them the
+hottest, though an A/B of the two showed no fps difference: H700 43.48 vs 43.43, clone 36.54 vs 36.52); same sessions,
+with Simple water + SSR and the simplified meshes. An IR profile's mismatches show as `function control flow change
+detected (hash mismatch)` (-Wbackend-plugin), which the build's `-w` hides: compile without `-w` to count them.
+- **Water** (Settings > Display > Water, port.ini `water=full|simple|fastest`, default simple; fo3_hooks.cpp
+  `wateropt`): Simple answers `bUseWaterShader=0` (no reflection pass) and rewrites the water pixel shader
+  (gfx_d3dbc.cpp `d3dbc_water_look`: flat colour from the sky constant, depth map read as a constant, alpha 0.8, the
+  wave normals kept; `FNV_WATER_*` overrides for experiments). On Vulkan Simple also draws a quarter-resolution
+  screen-space planar reflection (gfx_vk.cpp `ssr2_*`: at the first water draw the pass breaks, a compute scatter
+  mirrors half-res scene points about the water height, a resolve fills 2-cell holes and fades the last 2.5% of the
+  border; bound as the reflection map). Fastest = Simple without it. Full keeps the game's water, with its reflection
+  pass skipped when the previous frames' occlusion queries around the water draws counted fewer than
+  `FNV_WATER_QUERY` (64) pixels (needs precise queries). R36S clone, a river save: Full 17.3, Simple 27.2-28.3,
+  Fastest 28.4-29.0. `TESWaterSystem::IsWaterNodeVisible` 0x007bd590 also tests the water against the occlusion map.
+- **Simplified meshes**: build.sh makes `Fallout - Meshes.bsa` (and Skyrim's) again through `recomp/tools/nifdec`
+  (meshoptimizer, dl/meshoptimizer 67a14bf4, built as work/meshopt/libmeshopt.so): unskinned NiTriShape/NiTriStrips
+  data simplified to 1/4 within 1% of the mesh size, open edges locked, vertex cache + fetch order; strips become
+  lists (BS 34). 749 -> 635 MB, triangles 10.1 M -> 5.9 M, ~15 s. Clone +3.3..4.7% (GPU-bound). `FNV_NO_DECIMATE=1`
+  keeps the original. Skyrim (`FNV_NIFDEC_KEEP_STRIPS=1`: its few BS 34 strip files stay as they are): 1521 ->
+  1268 MB; H700 GLES Save 47 19.2 -> 20.5 fps (+6.9%), RSS -25 MB.
 
 ## Skyrim
+
+- 2027-01-01: the pose throttle (tes5_hooks.cpp `posethr`, hook 0x00bb1b70, job 23's per-graph pose generate) is on by
+  default: a graph more than `FNV_POSE_NEAR` (1000) from the player whose root was off screen, or is past
+  `FNV_POSE_FADE` (0.5) x the actor fade distance (the engine's test 0x00c6b680), gets the full generate at most
+  `FNV_POSE_THROTTLE` (10) times a second; a cut frame swaps the gate's pose buffers back and returns (the cheap path
+  wrote T-poses). R36S clone 13.08 / 13.05 -> 13.78 / 13.82 fps (+5.7%); H700 Helgen Keep (GPU-bound) neutral.
+  `FNV_POSE_THROTTLE=0` off, `FNV_POSE_LOG=0/1/2`. New Vegas has the same idea as an opt-in prototype
+  (fnv_hooks.cpp `posethr`, `FNV_POSE_THROTTLE=<Hz>`: no gain on the clone's Strip, off by default).
 
 Skyrim 2011 (`TESV.exe` 1.9.32.0.8, Steam; SE/AE are a different game) builds with `FNV_GAME=tes5`: hooks
 `recomp/port/recomp/tes5_hooks.cpp` + `tes5_hooks.txt`, `-DFNV_GAME_TES5`, outputs `recomp/out/recomp_tes5/`,
