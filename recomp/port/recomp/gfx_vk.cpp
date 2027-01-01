@@ -715,6 +715,7 @@ struct Vk
     double sh_ms = 0;
 
     std::map<std::string, int> warned;
+    uint64_t renames_nocopy = 0, nocopy_bytes = 0, copy_bytes = 0;   // renames: DISCARD ones without the old-contents copy; bytes
     uint64_t draws = 0, clears = 0, clears_partial = 0, uploads = 0, upload_bytes = 0, renames = 0, pack_hits = 0,
              pack_misses = 0, inline_uploads = 0;
     double encode_ms = 0;
@@ -1977,7 +1978,12 @@ struct Vk
             {
                 Range old = b.r;
                 uint64_t old_used = b.used;
-                memcpy(ptr(nr), ptr(old), b.size);
+                // D3DLOCK_DISCARD: the old contents are undefined, so nothing is copied (as GLES orphans). The copy
+                // reads uncached (write-combined) memory: a 4 MB dynamic buffer Skyrim discards twice a frame while a
+                // dart trap's effect runs cost 37-48 ms a copy on the H700 (26 -> 10 fps). FNV_VK_DISCARD=0: copy anyway.
+                static const bool discard_skip = !getenv("FNV_VK_DISCARD") || atoi(getenv("FNV_VK_DISCARD"));
+                if (!(discard_skip && (w[0] & kUpDiscard))) { memcpy(ptr(nr), ptr(old), b.size); copy_bytes += b.size; }
+                else { ++renames_nocopy; nocopy_bytes += b.size; }
                 if (priv_on)
                 {
                     // the retired slot stays privately owned: never in the hole map, so nothing coalesces or steals
@@ -5281,12 +5287,12 @@ void Vk::present()
                  "skipped; %llu duplicates\n", (unsigned long long)warm_built, (unsigned long long)warm_total, warm_ms,
                  (unsigned long long)warm_hit, warm.size(), (unsigned long long)async_built, async_ms,
                  (unsigned long long)async_skips, (unsigned long long)pj_dups);
-        vlog("[vk] %zu textures in %.1f MB (%zu blocks, %.1f MB committed), %zu buffers in %.1f MB (%zu blocks, %.1f MB committed); uploads %llu (%.1f MB, %llu in-frame), buffer renames %llu; "
+        vlog("[vk] %zu textures in %.1f MB (%zu blocks, %.1f MB committed), %zu buffers in %.1f MB (%zu blocks, %.1f MB committed); uploads %llu (%.1f MB, %llu in-frame), buffer renames %llu (%llu DISCARD without a copy, %.1f MB not copied; %.1f MB copied); "
              "pack %llu hits, %llu encoded (%.0f ms), textures from mip chains %llu (%.1f MB); shaders %llu compiled (%.0f ms), %llu from cache, %llu failed; programs %llu, "
              "%llu unusable\n",
              live_tex, pools[0].live / 1048576.0, pools[0].blocks.size(), pools[0].committed / 1048576.0, bufs.size(), pools[1].live / 1048576.0,
              pools[1].blocks.size(), pools[1].committed / 1048576.0, (unsigned long long)uploads, upload_bytes / 1048576.0, (unsigned long long)inline_uploads,
-             (unsigned long long)renames, (unsigned long long)pack_hits, (unsigned long long)pack_misses, encode_ms,
+             (unsigned long long)renames, (unsigned long long)renames_nocopy, nocopy_bytes / 1048576.0, copy_bytes / 1048576.0, (unsigned long long)pack_hits, (unsigned long long)pack_misses, encode_ms,
              (unsigned long long)chain_textures, chain_bytes / 1048576.0, (unsigned long long)sh_compiled, sh_ms, (unsigned long long)sh_cached,
              (unsigned long long)sh_failed, (unsigned long long)prog_ok, (unsigned long long)prog_bad);
         if (bud.set.on && bud.next_uid > 1)
