@@ -25,6 +25,24 @@ with rumble. No video playback (Bink is skipped).
   space now matures and is reused instead of new 4 MB blocks being opened
   (the H700 grew to 51 blocks, 204 MB of driver memory, for 35 MB live). H700 New Vegas: 216-236 -> 80 MB committed,
   swap 152-179 -> 0 MB; Fallout 3 102 -> 66 MB; fps unchanged. `FNV_VK_ATTR=1` logs block opens.
+- Loading screens run uncapped (pal_d3d9.cpp, all games; `FNV_LOAD_CAP=1` keeps the cap): the cap is skipped while the
+  game's LoadingMenu is up (`fnv_loading_screen()` per game: NV 0x011da0c0, FO3 0x0123a938, Skyrim memgc's menu from the
+  constructor 0x0086f010 and accessor 0x0086f290) and the last frame drew < 100 draws. Clone, cap 20, start to world:
+  FO3 71 / 56 -> 41 / 41 s, NV 78 / 66 -> 62 / 63 s. `[fpscap]` log lines.
+- Texture streaming in both renderers: `FNV_TEX_PRIORITY=1` (asks served largest-on-screen first) and
+  `FNV_TEX_EVICT_ALL=1` (textures unused for `FNV_TEX_MIN_AGE` frames drop to their tails every frame); the FO3 and
+  Skyrim launchers set both (they did before the code was public: until 2027-01-02 public builds ignored them).
+  `[gfx] texture reloads` every 300 frames counts what drops cost.
+- On-screen keyboard (host_linux_gfx.cpp `kb_handle`, one panel renderer `pal_kb_render` for both backends): a typed key
+  is held ~60 ms and released by a later pad poll (it used to sleep the poll). PAL low heap (pal_kernel.cpp): size
+  classes with eight steps per power of two, per-thread caches up to 2 KB, chunks returned when empty.
+- Skyrim mesh region (tes5_hooks.cpp `meshcold`, `FNV_MESH_COLD`, default 2; 1 = MADV_COLD, 0 = off): after
+  NiTriShapeData::LoadBinary 0x00ac3290 the five arrays move into one 256 MB region (fnv_host_low_map, own size-class
+  allocator) and the engine copies are freed; DoHeapFree 0x00a487b0 routes region blocks back, and the MemoryManager size
+  query 0x00a48640 answers for them (Reallocate 0x00a48f60 asks it; never hit in a 20-minute teleport route, 20k meshes,
+  90k frees). Every `FNV_MESH_COLD_SECS` (20) the used part gets MADV_PAGEOUT. Region use levels off (~90 MB for 20-65 MB
+  live). H700 GLES Save 47: RSS 638 -> 589 MB, fps 20.38 vs 20.46; clone: RSS 752 -> 641-670 MB, fps unchanged.
+  Kernels without MADV_PAGEOUT (< 5.4) refuse it harmlessly (the log line says "madvise failed").
 - New Vegas's preset (host_linux_gfx.cpp kLowPreset) sets `bTaskletActorSceneGraphUpdates=1` (stock 0): the ~15%
   actor skeleton update moves onto the tasklet threads; R36S clone Strip save 17.07 / 17.12 -> 18.51 / 18.55 fps
   (+8.5%). The Havok island filter (`FNV_HAVOK_STRIP`, default on) covers the cell-change race it once exposed.

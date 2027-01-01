@@ -108,6 +108,7 @@ struct Request
     uint32_t top;           // chain index of the new top level
     uint64_t bytes;         // its GPU bytes (levels top..end)
     bool first = false;     // the texture's first levels (its tail): read before anything else, not held by the cap
+    uint8_t kind = 0;       // stats: 0 growth, 1 drop (eviction or shrink, back to smaller levels), 2 regrowth of a dropped texture
 };
 struct Done
 {
@@ -134,6 +135,8 @@ public:
         while (!done_.empty()) { out.push_back(std::move(done_.front())); done_.pop_front(); }
     }
     double read_ms() const { return read_us_.load(std::memory_order_relaxed) / 1000.0; }
+    double kind_ms(int k) const { return kind_us_[k].load(std::memory_order_relaxed) / 1000.0; }
+    double kind_mb(int k) const { return kind_bytes_[k].load(std::memory_order_relaxed) / 1048576.0; }
     uint64_t read_bytes() const { return read_bytes_.load(std::memory_order_relaxed); }
 
 private:
@@ -165,8 +168,11 @@ private:
             d.r = r;
             auto t0 = std::chrono::steady_clock::now();
             d.ok = read_levels(*r.pk, *r.c, r.top, d.data);
-            read_us_ += (uint64_t)std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count();
+            const uint64_t us = (uint64_t)std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count();
+            read_us_ += us;
             read_bytes_ += d.data.size();
+            kind_us_[r.kind < 3 ? r.kind : 0] += us;
+            kind_bytes_[r.kind < 3 ? r.kind : 0] += d.data.size();
             std::lock_guard<std::mutex> lk(mx_);
             done_.push_back(std::move(d));
         }
@@ -178,6 +184,7 @@ private:
     std::deque<Done> done_;
     bool quit_ = false;
     std::atomic<uint64_t> read_us_{0}, read_bytes_{0};   // stats
+    std::atomic<uint64_t> kind_us_[3] = {}, kind_bytes_[3] = {};   // per Request::kind
 };
 
 // A new streamed texture's stand-in until its first levels arrive from the loader: one texel, the average colour of
@@ -215,6 +222,8 @@ struct State
     bool in_flight = false;     // a read (growth or shrink) is on its way
     // step 3: how large it shows (OP_TEX_NEED, pixels; ~0u = unknown / full), the largest of the last min_age frames
     uint32_t hold = 0, hold_until = 0;
+    // stats: the top it had before its last drop (~0u: not dropped, or grown back to that size) and when
+    uint32_t dropped_from = ~0u, dropped_at = 0;
 
     uint32_t side(uint32_t i) const
     {
@@ -242,6 +251,29 @@ struct Budget
     Settings set;
     uint64_t resident = 0, pending = 0;
     uint64_t requests = 0, swaps = 0, evictions = 0, dropped = 0, swap_bytes = 0, partial = 0, shrinks = 0, firsts = 0;
+    // reload stats (what drops cost): drop reads, regrowth reads of dropped textures (and those within kFast frames of
+    // the drop), upload time on the renderer thread per Request::kind
+    static constexpr uint32_t kFast = 100;
+    uint64_t drop_reads = 0, regrows = 0, regrow_fast = 0;
+    double up_ms[3] = {0, 0, 0};
+    // a drop read of s (eviction or shrink) is being sent
+    uint8_t note_drop(State& s, uint32_t frame)
+    {
+        if (s.dropped_from == ~0u || s.res < s.dropped_from) s.dropped_from = s.res;
+        s.dropped_at = frame;
+        ++drop_reads;
+        return 1;
+    }
+    // a growth read of s is being sent: a regrowth when s was dropped and has not got back to that size
+    uint8_t grow_kind(const State& s, uint32_t frame)
+    {
+        if (s.dropped_from == ~0u) return 0;
+        ++regrows;
+        if (frame - s.dropped_at <= kFast) ++regrow_fast;
+        return 2;
+    }
+    // a read landed (s.res updated)
+    static void landed(State& s) { if (s.dropped_from != ~0u && s.res <= s.dropped_from) s.dropped_from = ~0u; }
     uint64_t next_uid = 1;
 
     // the largest top (chain index, >= want, < res, at most `step` levels above res) whose bytes fit in `room`, or res
@@ -259,7 +291,7 @@ struct Budget
     bool follow_option(uint32_t pool)
     {
         if (set.budget_env) return false;
-        static const uint64_t mb[3] = {96, 64, 32};
+        static const uint64_t mb[3] = {96, 32, 16};   // Large / Medium / Small (2026-12-26: Medium and Small halved)
         uint64_t b = mb[pool > 2 ? 2 : pool] << 20;
         if (b == set.budget) return false;
         set.budget = b;

@@ -4078,6 +4078,7 @@ void renderer_callback(FnvCpu& s)   // cdecl(option); value 0 = OpenGL ES, 1 = V
 }
 }  // namespace fpsopt
 
+bool fnv_loading_screen() { return M32(0x011da0c0u) != 0; }   // LoadingMenu singleton (pal_d3d9.cpp: cap sleep skip)
 int fnv_fps_cap()
 {
     static const int env = getenv("FNV_FPS_CAP") ? atoi(getenv("FNV_FPS_CAP")) : getenv("FNV_BENCH") ? 0 : -1;

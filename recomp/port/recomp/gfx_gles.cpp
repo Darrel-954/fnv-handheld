@@ -992,9 +992,12 @@ struct Gles
         // the Texture Size option (Settings) sets the budget; over it (a smaller choice): trim, unused textures first,
         // then oversized ones, frame after frame until it fits
         bud.follow_option(g_pal_tex_pool.load(std::memory_order_relaxed));
-        if (bud.resident > bud.set.budget && frames >= evict_idle_until)
+        // FNV_TEX_EVICT_ALL: drop textures unused for min_age frames back to their tails every frame, not only
+        // under budget pressure, so the resident set stays tight (re-reads are cheap: tails go first in the queue).
+        static const bool evict_all = getenv("FNV_TEX_EVICT_ALL") && atoi(getenv("FNV_TEX_EVICT_ALL")) != 0;
+        if (frames >= evict_idle_until && (evict_all || bud.resident > bud.set.budget))
         {
-            stream_evict(bud.resident - bud.set.budget);
+            stream_evict(evict_all ? bud.resident : bud.resident - bud.set.budget);
             if (bud.resident > bud.set.budget) stream_shrink(bud.resident - bud.set.budget);
         }
         loader.take(stream_done);
@@ -1014,10 +1017,13 @@ struct Gles
             t->st.in_flight = false;
             if (!d.ok || d.r.top == t->st.res || d.r.top > t->st.tail) { ++bud.dropped; continue; }
             const bool shrink = d.r.top > t->st.res;
+            const auto t_fill = std::chrono::steady_clock::now();
             uint64_t bytes = fill_chain(t, *t->st.pk, *t->st.c, d.r.top, d.data.data());
+            bud.up_ms[d.r.kind < 3 ? d.r.kind : 0] += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_fill).count();
             bud.resident = bud.resident - t->st.bytes + bytes;
             t->st.bytes = bytes;
             t->st.res = d.r.top;
+            texstream::Budget::landed(t->st);
             if (t->st.res < t->st.tail) stream_grown.insert(t->id); else stream_grown.erase(t->id);
             ++bud.swaps; bud.swap_bytes += bytes; up += bytes;
             bud.shrinks += shrink;
@@ -1034,7 +1040,20 @@ struct Gles
         }
         if (need > bud.room() && frames >= evict_idle_until) stream_evict(need - bud.room());
         if (need > bud.room()) stream_shrink(need - bud.room());
-        for (uint32_t id : stream_asks)
+        // FNV_TEX_PRIORITY=1: serve the asks largest-on-screen first (st.hold, ~0u = unknown/full sorts first) so a
+        // short budget spends its bytes where they are visible instead of in draw order; default keeps draw order.
+        static const bool priority = getenv("FNV_TEX_PRIORITY") && atoi(getenv("FNV_TEX_PRIORITY")) != 0;
+        std::vector<uint32_t> order = stream_asks;
+        if (priority)
+        {
+            std::stable_sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) {
+                auto ia = tex.find(a), ib = tex.find(b);
+                uint32_t ha = ia != tex.end() && ia->second->st.pk ? ia->second->st.hold : 0;
+                uint32_t hb = ib != tex.end() && ib->second->st.pk ? ib->second->st.hold : 0;
+                return ha > hb;
+            });
+        }
+        for (uint32_t id : order)
         {
             auto it = tex.find(id);
             if (it == tex.end() || !it->second->st.pk) continue;
@@ -1047,7 +1066,9 @@ struct Gles
             st.pending = total - st.bytes;
             bud.pending += st.pending;
             st.in_flight = true;
-            loader.push({id, st.uid, st.pk, st.c, top, total});
+            texstream::Request rq{id, st.uid, st.pk, st.c, top, total};
+            rq.kind = bud.grow_kind(st, (uint32_t)frames);
+            loader.push(rq);
             ++bud.requests;
             bud.partial += top > st.target();
         }
@@ -1078,9 +1099,22 @@ struct Gles
             texstream::State& st = o.second->st;
             uint32_t to = st.target();
             st.in_flight = true;
-            loader.push({o.second->id, st.uid, st.pk, st.c, to, texstream::chain_bytes(*st.pk, *st.c, to)});
+            texstream::Request rq{o.second->id, st.uid, st.pk, st.c, to, texstream::chain_bytes(*st.pk, *st.c, to)};
+            rq.kind = bud.note_drop(st, (uint32_t)frames);
+            loader.push(rq);
             freed += o.first; ++n;
         }
+    }
+
+    // what drops cost: drop reads (evictions/shrinks back to smaller levels) and the regrowth reads of dropped textures,
+    // loader (SD card) and upload (this thread) time, cumulative
+    void log_churn()
+    {
+        glog("[gfx] texture reloads: %llu drop reads (loader %.0f ms, %.1f MB; upload %.0f ms); %llu regrowth reads, %llu within %u frames "
+             "of the drop (loader %.0f ms, %.1f MB; upload %.0f ms); other reads: loader %.0f ms, %.1f MB; upload %.0f ms\n",
+             (unsigned long long)bud.drop_reads, loader.kind_ms(1), loader.kind_mb(1), bud.up_ms[1], (unsigned long long)bud.regrows,
+             (unsigned long long)bud.regrow_fast, texstream::Budget::kFast, loader.kind_ms(2), loader.kind_mb(2), bud.up_ms[2],
+             loader.kind_ms(0), loader.kind_mb(0), bud.up_ms[0]);
     }
 
     void stream_evict(uint64_t need)
@@ -1103,7 +1137,9 @@ struct Gles
             texstream::State& st = o.second->st;
             uint64_t tb = texstream::chain_bytes(*st.pk, *st.c, st.tail);
             st.in_flight = true;
-            loader.push({o.second->id, st.uid, st.pk, st.c, st.tail, tb});
+            texstream::Request rq{o.second->id, st.uid, st.pk, st.c, st.tail, tb};
+            rq.kind = bud.note_drop(st, (uint32_t)frames);
+            loader.push(rq);
             freed += st.bytes - tb;
             ++bud.evictions; ++n;
         }
@@ -2388,8 +2424,27 @@ struct Gles
                 fsrc.insert(u, "uniform mediump vec4 u_dbg_tint;\n");
             }
         }
+        {   // FNV_DBG_RED=<ps sha prefix>[,...] (debugging): those pixel shaders output opaque red
+            static const char* dr = getenv("FNV_DBG_RED");
+            if (dr && *dr)
+                for (const char* q = dr; *q;)
+                {
+                    const char* e = strchr(q, ',');
+                    size_t n = e ? (size_t)(e - q) : strlen(q);
+                    if (n && ps_->sha.compare(0, n, q, n) == 0)
+                    {
+                        size_t a = fsrc.find("    shader_main();\n");   // (before the alpha test)
+                        static const char* ex = getenv("FNV_DBG_EXPR");   // FNV_DBG_EXPR=<GLSL vec4>: that instead of red
+                        if (a != std::string::npos) fsrc.insert(a + 19, std::string("    oC0 = ") + (ex && *ex ? ex : "vec4(1.0, 0.0, 0.0, 1.0)") + ";\n");
+                        break;
+                    }
+                    q += n + (e ? 1 : 0);
+                }
+        }
         if (debug_mode & 128)                            // FNV_GFX_DEBUG 128: trivial pixel shader, all else kept
             fsrc = "#version 300 es\nprecision mediump float;\nlayout(location = 0) out vec4 frag_0;\nvoid main() { frag_0 = vec4(0.5); }\n";
+        if (debug_mode & 16384)                          // 16384: overdraw count: every colour-writing draw adds 1/64 (blend forced
+            fsrc = "#version 300 es\nprecision mediump float;\nlayout(location = 0) out vec4 frag_0;\nvoid main() { frag_0 = vec4(1.0 / 64.0); }\n";   // ONE, ONE below; depth as the game sets it)
         if (debug_mode & 4096)                           // 4096: a pixel shader that only reads the same varyings
         {
             std::string ins, sum = "vec4(0.0)";
@@ -2780,7 +2835,15 @@ struct Gles
         uint32_t cm = rs[RS_COLORWRITEENABLE] & 15;
         if (gs.cmask != cm) { glColorMask(cm & 1, (cm >> 1) & 1, (cm >> 2) & 1, (cm >> 3) & 1); gs.cmask = cm; }
         int blend = rs[RS_ALPHABLENDENABLE] ? 1 : 0;
-        set_enable(GL_BLEND, blend, gs.blend);
+        if (debug_mode & 16384)                          // overdraw count: additive whatever the game asked
+        {
+            set_enable(GL_BLEND, 1, gs.blend);
+            if (gs.bsrc != GL_ONE || gs.bdst != GL_ONE || gs.bsrca != GL_ONE || gs.bdsta != GL_ONE)
+            { glBlendFuncSeparate(GL_ONE, GL_ONE, GL_ONE, GL_ONE); gs.bsrc = gs.bdst = gs.bsrca = gs.bdsta = GL_ONE; }
+            if (gs.bop != GL_FUNC_ADD || gs.bopa != GL_FUNC_ADD) { glBlendEquationSeparate(GL_FUNC_ADD, GL_FUNC_ADD); gs.bop = gs.bopa = GL_FUNC_ADD; }
+            blend = 0;
+        }
+        else set_enable(GL_BLEND, blend, gs.blend);
         if (blend)
         {
             GLenum s = blend_factor(rs[RS_SRCBLEND]), d = blend_factor(rs[RS_DESTBLEND]);
@@ -2971,8 +3034,16 @@ struct Gles
     }
     bool lum_off_frame() const { return lum_every > 1 && frames % lum_every != 0; }
 
+    std::map<uint32_t, uint32_t> od_draws;           // FNV_GFX_DEBUG 16384: draws per target this frame
+    uint32_t od_frame = ~0u;
     void draw(uint32_t op, const uint32_t* w, uint32_t bytes)
     {
+        if ((debug_mode & 16384) && map_id(rt[0].id) == kWorldBB && od_frame != frames && od_draws.size() > 1)
+        {   // the first draw into the back buffer's stand-in (the tone-map pass): the HDR world target is complete now
+            od_frame = frames;
+            od_report();
+        }
+        if (debug_mode & 16384) { ++od_draws[rt[0].id]; if (!(rs[RS_COLORWRITEENABLE] & 15)) ++od_draws[0x80000000u | rt[0].id]; if (rt[1].id) ++od_draws[0x40000000u | rt[0].id]; }
         mattr::Scope mattr_scope(mattr::DRAW);
         if (occ_log && occ_try_logged < 40 && open_queries() > 0)
         {
@@ -3332,6 +3403,7 @@ struct Gles
         if (flags & 1)
         {
             mask |= GL_COLOR_BUFFER_BIT;
+            if (debug_mode & 16384) color = 0;            // overdraw count: counts start from 0
             glClearColor(((color >> 16) & 255) / 255.f, ((color >> 8) & 255) / 255.f, (color & 255) / 255.f, (color >> 24) / 255.f);
             if (gs.cmask != 15) { glColorMask(1, 1, 1, 1); gs.cmask = 15; }
         }
@@ -3662,6 +3734,65 @@ struct Gles
         }
     }
 
+    // FNV_GFX_DEBUG 16384 report: every FNV_GFX_SNAP frames, the target with the most draws (the world view) read back
+    // as floats: fragments per pixel = value * 64; a histogram to the log and a false-colour map <snap dir>/fnv_od_<frame>.ppm
+    void od_report()
+    {
+        static const int every = getenv("FNV_GFX_SNAP") ? atoi(getenv("FNV_GFX_SNAP")) : 600;
+        uint32_t best = 0, n = 0;
+        for (auto& [id, c] : od_draws) if (c > n && id != 1 && id < 0x40000000u) { n = c; best = id; }
+        if (best && frames % 600 == 0) glog("[overdraw] target %u: %u draws, %u with colour writes off, %u with a second target\n", best, n, od_draws[0x80000000u | best], od_draws[0x40000000u | best]);
+        od_draws.clear();
+        if (!best) return;
+        auto it = tex.find(best);
+        if (it == tex.end() || !it->second->gl) return;
+        Tex* t = it->second.get();
+        auto reset = [&] {   // counts start from 0 for the next frame: clear the target's colour after the read
+            glBindFramebuffer(GL_DRAW_FRAMEBUFFER, draw_fbo);
+            attach(GL_DRAW_FRAMEBUFFER, t, 0, 0);
+            set_enable(GL_SCISSOR_TEST, 0, gs.scissor);
+            if (gs.cmask != 15) { glColorMask(1, 1, 1, 1); gs.cmask = 15; }
+            glClearColor(0, 0, 0, 0); glClear(GL_COLOR_BUFFER_BIT);
+            glBindFramebuffer(GL_FRAMEBUFFER, 0); cur_fbo = ~0u; };
+        if (every <= 0 || frames % every) { reset(); return; }
+        const uint32_t W = t->gw > 1 ? t->gw : t->w, H = t->gh > 1 ? t->gh : t->h;   // the GL size (scaled world)
+        std::vector<float> px((size_t)W * H * 4);
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, read_fbo);
+        glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, t->gl, 0);
+        while (glGetError()) {}
+        GLint rf = 0, rt_ = 0;
+        glGetIntegerv(GL_IMPLEMENTATION_COLOR_READ_FORMAT, &rf); glGetIntegerv(GL_IMPLEMENTATION_COLOR_READ_TYPE, &rt_);
+        if (rt_ == GL_HALF_FLOAT)
+        {
+            std::vector<uint16_t> hp((size_t)W * H * 4);
+            glReadPixels(0, 0, W, H, GL_RGBA, GL_HALF_FLOAT, hp.data());
+            for (size_t i = 0; i < hp.size(); ++i)
+            {
+                const uint16_t h = hp[i]; const uint32_t e = (h >> 10) & 31, m = h & 1023;
+                px[i] = e == 0 ? std::ldexp((float)m, -24) : e == 31 ? 1e9f : std::ldexp((float)(m | 1024), (int)e - 25);
+            }
+        }
+        else glReadPixels(0, 0, W, H, GL_RGBA, GL_FLOAT, px.data());
+        if (const GLenum err = glGetError()) glog("[overdraw] read-back: GL error %x (read format %x type %x)\n", err, rf, rt_);
+        uint64_t hist[17] = {}, sum = 0;
+        const size_t np = (size_t)W * H;
+        std::vector<uint8_t> img(np * 3);
+        static const uint8_t lut[9][3] = {{0,0,0},{0,0,160},{0,140,255},{0,200,0},{200,200,0},{255,140,0},{255,0,0},{255,0,255},{255,255,255}};
+        for (size_t i = 0; i < np; ++i)
+        {
+            int k = (int)lrintf(px[i * 4] * 64.f); if (k < 0) k = 0;
+            sum += k; ++hist[k > 16 ? 16 : k];
+            const size_t row = H - 1 - i / W, o = (row * W + i % W) * 3;   // top row first
+            memcpy(&img[o], lut[k > 8 ? 8 : k], 3);
+        }
+        char b[400]; int o = snprintf(b, sizeof b, "[overdraw] frame %u target %u %ux%u (%u draws): %.2f shaded fragments per pixel;", frames, best, W, H, n, (double)sum / np);
+        for (int k = 0; k <= 16 && o < 380; ++k) o += snprintf(b + o, sizeof b - o, " %d%s:%.1f%%", k, k == 16 ? "+" : "", 100.0 * hist[k] / np);
+        snprintf(b + o, sizeof b - o, "\n"); glog("%s", b);
+        static const char* dir = getenv("FNV_GFX_SNAP_DIR") ? getenv("FNV_GFX_SNAP_DIR") : "/tmp";
+        char name[300]; snprintf(name, sizeof name, "%s/fnv_od_%05u.ppm", dir, frames);
+        if (FILE* f = fopen(name, "wb")) { fprintf(f, "P6\n%u %u\n255\n", W, H); fwrite(img.data(), 1, img.size(), f); fclose(f); }
+        reset();
+    }
     void present()
     {
         static const int is_dump = getenv("FNV_IS_DUMP") ? atoi(getenv("FNV_IS_DUMP")) : -1;
@@ -3710,6 +3841,8 @@ struct Gles
                                               kv.second.second % 10000, tex.count(kv.first) ? tex[kv.first]->fmt : 0, kv.second.first),
                 glog("[gfx]   ... %llu vertices/indices\n", (unsigned long long)dbg_prims[kv.first]);
         frame_fence();
+        extern volatile uint32_t g_frame_draws;           // pal_d3d9.cpp: last frame's submitted draws (load detection)
+        g_frame_draws = draws;
         ++frames;
         clear_report();                                  // FNV_CLEAR_LOG
         if (lum_every > 1 && frames % 1800 == 0)
@@ -3731,10 +3864,24 @@ struct Gles
         {
             size_t sh_glsl = 0;
             for (auto& kv : by_sha) sh_glsl += kv.second->info.glsl.size();
-            glog("[gfx] frame %u: %u draws, skipped %u fixed-function, %u no program, %u other; %zu textures, %zu programs; "
+            // unchained textures (not in a pack): outside the streaming budget, never evicted. GPU bytes by level.
+            uint64_t unchained_bytes = 0; size_t unchained_n = 0;
+            for (auto& kv : tex)
+            {
+                Tex* t = kv.second.get();
+                if (t->chained || !t->gl) continue;
+                ++unchained_n;
+                for (uint32_t l = 0; l < t->glevels; ++l)
+                {
+                    uint32_t w = t->gw >> l ? t->gw >> l : 1, h = t->gh >> l ? t->gh >> l : 1;
+                    if (t->cfmt) unchained_bytes += ((w + 3) / 4) * ((h + 3) / 4) * (t->cfmt == GL_COMPRESSED_RGB8_ETC2 || t->cfmt == GL_COMPRESSED_SRGB8_ETC2 ? 8 : 16);
+                    else unchained_bytes += (uint64_t)w * h * t->f.bpp;
+                }
+            }
+            glog("[gfx] frame %u: %u draws, skipped %u fixed-function, %u no program, %u other; %zu textures (%zu unchained %.1f MB), %zu programs; "
                  "texture levels from packs %u, encoded here %u (%.0f ms), textures from mip chains %u (%.1f MB), tiny levels left out %u; programs from "
                  "cache %u, compiled %u (%.0f ms); shader cache %zu entries (%.2f MB GLSL)\n",
-                 frames, draws, skipped_ff, skipped_prog, skipped_other, tex.size(), programs.size(), pack_hits, pack_misses, encode_ms,
+                 frames, draws, skipped_ff, skipped_prog, skipped_other, tex.size(), unchained_n, unchained_bytes / 1e6, programs.size(), pack_hits, pack_misses, encode_ms,
                  chain_textures, chain_bytes / 1e6, st_mips_dropped,
                  cache_hits, cache_misses, compile_ms, by_sha.size(), sh_glsl / 1048576.0);
         }
@@ -3750,6 +3897,7 @@ struct Gles
                  bud.resident / 1048576.0, bud.set.budget / 1048576.0, bud.pending / 1048576.0, (unsigned long long)bud.requests,
                  (unsigned long long)bud.partial, (unsigned long long)bud.swaps, bud.swap_bytes / 1048576.0,
                  (unsigned long long)bud.evictions, (unsigned long long)bud.shrinks, (unsigned long long)bud.dropped, (unsigned long long)bud.firsts, loader.read_ms(), loader.read_bytes() / 1048576.0);
+        if (frames % 300 == 1 && bud.set.on && bud.next_uid > 1) log_churn();
         if (frames % 300 == 1 && frames > 1)
         {
             glog("[gfx] per frame: attributes set %.0f, reused %.0f; constant registers sent %.0f (%.0f full uploads)\n",
@@ -3926,49 +4074,9 @@ struct Gles
     void draw_keyboard()
     {
         if (!g_kb_active) return;
-        struct KbDrawKey { const char* label; int w; };
-        static const KbDrawKey row0[] = {
-            {"Q",2},{"W",2},{"E",2},{"R",2},{"T",2},{"Y",2},{"U",2},{"I",2},{"O",2},{"P",2},{"DEL",4}};
-        static const KbDrawKey row1[] = {
-            {"CAPS",3},{"A",2},{"S",2},{"D",2},{"F",2},{"G",2},{"H",2},{"J",2},{"K",2},{"L",2},{"ENT",4}};
-        static const KbDrawKey row2[] = {
-            {"SHF",3},{"Z",2},{"X",2},{"C",2},{"V",2},{"B",2},{"N",2},{"M",2},{",",2},{".",2},{"?",2}};
-        static const KbDrawKey row3[] = {{"",10},{"KB",3}};   // spacebar + close
-        static const KbDrawKey* const rows[4] = {row0, row1, row2, row3};
-        static const int rowlen[4] = {11, 11, 11, 2};
         int ph = win_h * 3 / 10, pw = win_w;
-        std::vector<uint32_t> px((size_t)pw * ph, 0xcc1a1a1au);   // translucent dark panel
-        int rh = ph / 4;
-        for (int r = 0; r < 4; ++r)
-        {
-            int tot = 0; for (int c = 0; c < rowlen[r]; ++c) tot += rows[r][c].w;
-            int x = 2;
-            for (int c = 0; c < rowlen[r]; ++c)
-            {
-                int kw = pw * rows[r][c].w / tot - 3;
-                bool sel = (r == g_kb_row && c == g_kb_col);
-                bool shf = !strcmp(rows[r][c].label, "SHF") && g_kb_shift ||
-                           !strcmp(rows[r][c].label, "CAPS") && g_kb_caps;
-                uint32_t bg = (sel || shf) ? 0xffffffffu : 0xff555555u;
-                uint32_t ink = (sel || shf) ? 0xff000000u : 0xffffffffu;
-                for (int y = r * rh + 2; y < (r + 1) * rh - 2; ++y)
-                    for (int xx = x; xx < x + kw; ++xx) px[(size_t)y * pw + xx] = bg;
-                const char* lab = rows[r][c].label;
-                int scale = std::max(1, (rh - 6) / 8);
-                int tw = (int)strlen(lab) * 6 * scale - scale, th = 7 * scale;
-                int gx = x + (kw - tw) / 2, gy = r * rh + (rh - th) / 2;
-                for (size_t i = 0; i < strlen(lab); ++i)
-                {
-                    const uint8_t* g = glyph(lab[i]);
-                    for (int yy = 0; yy < 7; ++yy)
-                        for (int xx = 0; xx < 5; ++xx) if (g[yy] >> (4 - xx) & 1)
-                            for (int sy = 0; sy < scale; ++sy)
-                                for (int sx = 0; sx < scale; ++sx)
-                                    px[(size_t)(gy + yy * scale + sy) * pw + gx + i * 6 * scale + xx * scale + sx] = ink;
-                }
-                x += kw + 3;
-            }
-        }
+        std::vector<uint32_t> px((size_t)pw * ph);
+        pal_kb_render(px.data(), pw, ph, glyph);
         if (!ov_tex) glGenTextures(1, &ov_tex);
         active_unit(0);
         glBindTexture(GL_TEXTURE_2D, ov_tex);

@@ -16,6 +16,7 @@
 00b1f790   # geometry list -> accumulator: skipped inside the shadow function (shadows off)
 00ac42f0   # NiBound::LoadBinary: diagnostics (FNV_BOUND_LOG)
 0086f010   # LoadingMenu constructor: remembers the menu (no memory reclaim while it is open)
+0086f290   # LoadingMenu accessor (factory path): remembers the menu too
 0086f0a0   # LoadingMenu destructor: forgets it
 00846f50   # Console constructor: remembers the console menu (tests: typed teleports, tele_tick)
 006f3ea0   # AI job phase start (sets the phase, wakes the AI linear task threads): timing (FNV_JOB_LOG)
@@ -51,4 +52,7 @@
 00e06af0   # spline DecodeSplineFrames: forwarder only (lifted; a native version faulted on the H700)
 00d0db50   # Havok frame time setup (delta, complex): physics covers the whole frame below 20 fps (FNV_HAVOK_STEPS)
 00581690   # cart tether creation (cart, horse): no animation throttling while a cart is loaded; telemetry (FNV_CART_LOG)
-00bb1b70   # pose generate per animation graph (job 23): FNV_POSE_THROTTLE=<Hz> prototype (off by default)
+00bb1b70   # pose generate per animation graph (job 23): FNV_POSE_THROTTLE=<Hz> (default 10)
+00ac3290   # NiTriShapeData::LoadBinary: the loaded arrays move into one region paged out to zram (FNV_MESH_COLD, default 2)
+00a487b0   # DoHeapFree: region blocks go back to the region
+00a48640   # MemoryManager size query: region blocks answer with their own size (Reallocate)

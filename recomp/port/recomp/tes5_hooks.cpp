@@ -23,6 +23,7 @@
 #include <chrono>
 #include <unistd.h>
 #include <sys/uio.h>
+#include <sys/mman.h>
 #include <time.h>
 
 // ---- port settings (My Games/Skyrim/port.ini: key=value lines, as Fallout 3's / New Vegas's port.ini) ---------------
@@ -416,28 +417,27 @@ void frame()   // once a frame, game thread (drawdist::begin)
 namespace fadefix {
 // fLODFadeOutMultObjects' live value: descriptor slot 0x123e520, copied by f_00434880 into five settings-struct
 // slots (memory-diffed 2026-12-27: mult 1 vs 5 changes exactly these). BSFadeNode reads one of the struct copies.
-float g_user = -1.f;   // the user's value, refreshed by the f_00434880 hook
-inline void store(float v)
-{
-    uint32_t u; memcpy(&u, &v, 4);
-    M32(0x123e520u) = u;
-    for (uint32_t a : {0x12cf4b8u, 0x12cf4bcu, 0x12cf4c8u, 0x12cf4ccu, 0x12cf4d8u}) M32(a) = u;
-}
+// Only the struct copies are forced: the descriptor keeps the user's value, so a settings recompute indoors and the
+// SkyrimPrefs.ini save both see the user's choice, not the forced 5.
+const uint32_t kStruct[] = { 0x12cf4b8u, 0x12cf4bcu, 0x12cf4c8u, 0x12cf4ccu, 0x12cf4d8u };
 void apply(bool interior)
 {
-    if (g_user < 0.f) g_user = LF32(0x123e520u);
-    float want = interior ? fmaxf(g_user, 5.f) : g_user;
+    const float user = LF32(0x123e520u);
+    const float want = interior ? fmaxf(user, 5.f) : user;
     static bool last_in = false, first = true;
     static const bool log = getenv("FNV_FADEFIX_LOG") != nullptr;
     if (log && (first || interior != last_in))
     {
         char b[160];
-        snprintf(b, sizeof b, "[fadefix] interior %d user %.1f -> %.1f (desc %.1f struct %.1f)\n", (int)interior, g_user, want,
-                 LF32(0x123e520u), LF32(0x12cf4b8u));
+        snprintf(b, sizeof b, "[fadefix] interior %d user %.1f -> %.1f (struct %.1f)\n", (int)interior, user, want, LF32(kStruct[0]));
         fnv_host_log(b);
     }
     first = false; last_in = interior;
-    if (LF32(0x123e520u) != want || LF32(0x12cf4b8u) != want) store(want);
+    if (LF32(kStruct[0]) != want)
+    {
+        uint32_t u; memcpy(&u, &want, 4);
+        for (uint32_t a : kStruct) M32(a) = u;
+    }
 }
 bool player_interior()
 {
@@ -449,33 +449,63 @@ bool player_interior()
 void f_00434880_orig(FnvCpu& s);
 void f_00434880(FnvCpu& s)
 {
-    f_00434880_orig(s);
-    fadefix::g_user = LF32(0x123e520u);   // a settings (re)compute: the descriptor slot holds the user's fresh value
+    f_00434880_orig(s);   // settings (re)compute: descriptor -> struct copies; fadefix::apply re-forces them next frame
 }
 // Localized-string file loader (0x468660): loads Strings/<stem>_<lang>.STRINGS for a plugin stem ("Skyrim.esm" ->
 // skyrim_english.strings, id 0x10797). After the first load, patch the character-creation prompt in place: the loaded
 // table packs entries back-to-back as a 16-byte header (length incl. NUL at -4) + text, so a replacement must fit the
 // original 30 bytes. FNV_KB_HINT=0 disables.
 namespace kbhint {
+// Resident pages only (mincore: no fault-in of the untouched arena), memmem per resident run (any alignment). Retried
+// on the next few string-file loads when the prompt's table is not loaded yet. English text only: other languages log
+// "not found" and keep the stock prompt.
+static int tries = 0;
 static bool done = false;
+bool scan(uint32_t lo, uint32_t hi)
+{
+    static const char orig[] = "Finish and name your character?";
+    static const char repl[] = "Finish & name? SEL+RStick=KB";
+    static_assert(sizeof repl <= sizeof orig, "replacement must fit");
+    const uint32_t pg = (uint32_t)sysconf(_SC_PAGESIZE);
+    const uint32_t chunk = 64u << 20;
+    std::vector<unsigned char> vec(chunk / pg);
+    for (uint32_t c = lo; c < hi; c += chunk)
+    {
+        const uint32_t len = std::min(chunk, hi - c);
+        if (mincore((void*)(uintptr_t)c, len, vec.data()) != 0) continue;
+        for (uint32_t i = 0, n = len / pg; i < n;)
+        {
+            if (!(vec[i] & 1)) { ++i; continue; }
+            uint32_t j = i;
+            while (j < n && (vec[j] & 1)) ++j;
+            const char* run = (const char*)(uintptr_t)(c + i * pg);
+            size_t left = (size_t)(j - i) * pg;
+            while (const char* hit = (const char*)memmem(run, left, orig, sizeof orig - 1))
+            {
+                const uint32_t a = (uint32_t)(uintptr_t)hit;
+                // the loaded table's entry: 16-byte header, char count at -4; skips raw file-buffer copies
+                if (a - 4 >= lo && M32(a - 4) == sizeof orig - 1)
+                {
+                    memcpy((void*)(uintptr_t)a, repl, sizeof repl);   // includes the NUL
+                    M32(a - 4) = (uint32_t)sizeof repl - 1;
+                    char b[128];
+                    snprintf(b, sizeof b, "[kbhint] patched character-creation prompt at %08x\n", a);
+                    fnv_host_log(b);
+                    return true;
+                }
+                left -= (size_t)(hit + 1 - run);
+                run = hit + 1;
+            }
+            i = j;
+        }
+    }
+    return false;
+}
 void patch()
 {
     if (done) return;
-    done = true;
-    static const char orig[] = "Finish and name your character?";
-    static const char repl[] = "Finish & name? SEL+RStick=KB";
-    for (uint32_t a = 0x40000000u; a + sizeof orig - 1 <= 0xa7000000u; a += 4)
-        if (!memcmp((const void*)(uintptr_t)a, orig, sizeof orig - 1))
-        {
-            if (M32(a - 4) != sizeof orig - 1) continue;   // header holds the char count: raw file-buffer copy
-            memcpy((void*)(uintptr_t)a, repl, sizeof repl);   // includes the NUL
-            M32(a - 4) = (uint32_t)sizeof repl - 1;           // new char count
-            char b[128];
-            snprintf(b, sizeof b, "[kbhint] patched character-creation prompt at %08x\n", a);
-            fnv_host_log(b);
-            return;
-        }
-    fnv_host_log("[kbhint] target string not found in loaded table\n");
+    if (scan(0x40000000u, 0xa7000000u)) { done = true; return; }
+    if (++tries >= 8) { done = true; fnv_host_log("[kbhint] target string not found in loaded tables\n"); }
 }
 }  // namespace kbhint
 void f_00468660_orig(FnvCpu& s);
@@ -1118,8 +1148,11 @@ uint32_t menu = 0;   // the LoadingMenu: made once and kept (its flags +0x10 hav
 // open: menu flag 0x40 (what the menu manager's open test 0x00a5ce90 reads; seen set exactly while a load runs)
 bool loading() { return menu && (M32(menu + 0x10) & 0x40u); }
 }
+bool fnv_loading_screen() { return memgc::loading(); }   // pal_d3d9.cpp: no FPS cap on loading screens (pal_kernel.cpp: FNV_LOAD_UNCAP)
 void f_0086f010_orig(FnvCpu& s);
 void f_0086f010(FnvCpu& s) { const uint32_t self = s.ecx; f_0086f010_orig(s); memgc::menu = self; }   // LoadingMenu::LoadingMenu
+void f_0086f290_orig(FnvCpu& s);
+void f_0086f290(FnvCpu& s) { f_0086f290_orig(s); if (s.eax >= 0x10000u) memgc::menu = s.eax; }   // LoadingMenu accessor: the factory path
 void f_0086f0a0_orig(FnvCpu& s);
 void f_0086f0a0(FnvCpu& s) { if (s.ecx == memgc::menu) memgc::menu = 0; f_0086f0a0_orig(s); }        // LoadingMenu::~LoadingMenu
 // ---- teleport (tests): FNV_INPUT_FIFO lines "coc <cell>" (or "con <any command>") are typed into the console by the main-thread tick below,
@@ -1352,6 +1385,167 @@ void tes5_mem_tick(FnvCpu& s)
                  (fnv_host_elapsed() - now) * 1000.0, rss0 >> 10, rss1 >> 10, swap0 >> 10, swap1 >> 10);
         fnv_host_log(b);
     }
+}
+
+// ---- cold mesh arrays (FNV_MESH_COLD=2 by default since 2027-01-01; 1 = MADV_COLD, 0 = off) ---------------------------
+// Skyrim keeps every loaded NiTriShapeData's arrays (positions, normals + tangents + bitangents, colours, UVs,
+// indices: ~54 MB on PC Save 32) next to the GPU buffers made from them, and re-reads them only now and then (mesh
+// particle emitters, decal picks, re-instancing from the model cache: FNV_MESH_TRACE). Scattered through the engine
+// heaps they share pages with hot data, so the kernel never swaps them. NiTriShapeData::LoadBinary (0x00ac3290, vtable
+// slot 20) is hooked: once it has read a mesh, its arrays are copied into one region of their own (a guest-addressable
+// block from the port's low arena, own allocator) and the engine copies freed (DoHeapFree 0x00a487b0 on the
+// MemoryManager 0x01b418b0). Nothing else holds the pointers yet, so there is no race. DoHeapFree of a region block
+// goes to the region's allocator. Every FNV_MESH_COLD_SECS (20) the region gets MADV_COLD (FNV_MESH_COLD=2:
+// MADV_PAGEOUT), so idle pages go to zram first; a read pages them back in. "[meshcold]" lines: live MB, blocks, frees.
+#ifndef MADV_COLD
+#define MADV_COLD 20
+#endif
+#ifndef MADV_PAGEOUT
+#define MADV_PAGEOUT 21
+#endif
+namespace meshcold
+{
+const int mode = [] { const char* e = getenv("FNV_MESH_COLD"); return e ? atoi(e) : 2; }();
+constexpr uint32_t kSize = 256u << 20;
+uint32_t base = 0, bump = 0;
+std::mutex mx;
+std::map<uint32_t, std::vector<uint32_t>> freel;   // block size -> offsets
+std::unordered_map<uint32_t, uint32_t> live;       // offset -> block size
+uint64_t live_bytes = 0, n_alloc = 0, n_free = 0, n_full = 0, n_meshes = 0, moved_bytes = 0;
+inline bool owns(uint32_t a) { return base && a >= base && a < base + kSize; }
+uint32_t size_of(uint32_t a)   // a live block's size (rounded), 0 if a is not one
+{
+    std::lock_guard<std::mutex> lk(mx);
+    auto it = live.find(a - base);
+    return it == live.end() ? 0 : it->second;
+}
+uint32_t round_size(uint32_t n) { return n <= 4096 ? (n + 63) & ~63u : (n + 4095) & ~4095u; }
+uint32_t alloc(uint32_t n)
+{
+    const uint32_t sz = round_size(n);
+    std::lock_guard<std::mutex> lk(mx);
+    uint32_t off;
+    auto it = freel.find(sz);
+    if (it != freel.end() && !it->second.empty()) { off = it->second.back(); it->second.pop_back(); }
+    else
+    {
+        if (bump + sz > kSize) { ++n_full; return 0; }
+        off = bump; bump += sz;
+    }
+    live[off] = sz; live_bytes += sz; ++n_alloc;
+    return base + off;
+}
+bool free_(uint32_t a)
+{
+    std::lock_guard<std::mutex> lk(mx);
+    auto it = live.find(a - base);
+    if (it == live.end()) return false;
+    const uint32_t off = it->first, sz = it->second;
+    live.erase(it); live_bytes -= sz; ++n_free;
+    if (sz >= 4096) madvise((void*)(uintptr_t)(base + off), sz, MADV_DONTNEED);   // its pages go back now
+    freel[sz].push_back(off);
+    return true;
+}
+void engine_free(FnvCpu& s, uint32_t p)
+{
+    const uint32_t ecx = s.ecx;
+    s.ecx = 0x01b418b0u;
+    const uint32_t a[2] = {p, 0};
+    fnv_guest_call(s, 0x00a487b0u, a, 2);
+    s.ecx = ecx;
+}
+void move(FnvCpu& s, uint32_t field, uint32_t bytes)
+{
+    const uint32_t p = M32(field);
+    if (p < 0x10000u || owns(p) || !bytes) return;
+    const uint32_t d = alloc(bytes);
+    if (!d) return;
+    memcpy((void*)(uintptr_t)d, (const void*)(uintptr_t)p, bytes);
+    M32(field) = d;
+    engine_free(s, p);
+    std::lock_guard<std::mutex> lk(mx); moved_bytes += bytes;
+}
+void reporter()
+{
+    const char* e = getenv("FNV_MESH_COLD_SECS");
+    const int secs = e ? std::max(1, atoi(e)) : 20;
+    for (;;)
+    {
+        std::this_thread::sleep_for(std::chrono::seconds(secs));
+        uint32_t used; uint64_t lb, na, nf, nfull, nm, mb;
+        { std::lock_guard<std::mutex> lk(mx); used = bump; lb = live_bytes; na = n_alloc; nf = n_free; nfull = n_full; nm = n_meshes; mb = moved_bytes; }
+        int r = used ? madvise((void*)(uintptr_t)base, (used + 4095) & ~4095u, mode == 2 ? MADV_PAGEOUT : MADV_COLD) : 0;
+        // resident share of the used part
+        size_t res = 0;
+        if (used)
+        {
+            std::vector<unsigned char> v((used + 4095) / 4096);
+            if (mincore((void*)(uintptr_t)base, (used + 4095) & ~4095u, v.data()) == 0) for (unsigned char c : v) res += c & 1;
+        }
+        char b[256];
+        snprintf(b, sizeof b, "[meshcold] %llu meshes moved (%.1f MB), live %.1f MB in %llu blocks (%llu freed), region %.1f MB used, %.1f MB resident%s%s\n",
+                 (unsigned long long)nm, mb / 1048576.0, lb / 1048576.0, (unsigned long long)(na - nf), (unsigned long long)nf, used / 1048576.0,
+                 res * 4096 / 1048576.0, r ? ", madvise failed" : "", nfull ? ", REGION FULL" : "");
+        fnv_host_log(b);
+    }
+}
+bool init()
+{
+    if (!mode) return false;
+    base = fnv_host_low_map(kSize);
+    if (base) std::thread(reporter).detach();
+    char b[96]; snprintf(b, sizeof b, "[meshcold] region %08x (%u MB), mode %d\n", base, kSize >> 20, mode); fnv_host_log(b);
+    return base != 0;
+}
+}  // namespace meshcold
+
+void f_00ac3290_orig(FnvCpu& s);
+void f_00ac3290(FnvCpu& s)   // NiTriShapeData::LoadBinary (thiscall(this, stream))
+{
+    const uint32_t obj = s.ecx;
+    f_00ac3290_orig(s);
+    static const bool ready = meshcold::init();
+    if (!ready) return;
+    const uint32_t nv = M16(obj + 8), flags = M16(obj + 0xe);
+    if (!nv) return;
+    const uint32_t nuv = flags & 0x3f ? flags & 0x3f : 1, nb = (flags & 0x1000) ? 36 : 12;
+    meshcold::move(s, obj + 0x20, nv * 12);
+    meshcold::move(s, obj + 0x24, nv * nb);
+    meshcold::move(s, obj + 0x28, nv * 16);
+    meshcold::move(s, obj + 0x2c, nv * 8 * nuv);
+    for (uint32_t k = 0x44; k <= 0x54; k += 4)   // u16 triangle count, then 3 x it, then the index pointer
+    {
+        const uint32_t cnt = M32(obj + k);
+        if (cnt && cnt == 3 * (M32(obj + k - 4) & 0xffff)) { meshcold::move(s, obj + k + 4, cnt * 2); break; }
+    }
+    std::lock_guard<std::mutex> lk(meshcold::mx); ++meshcold::n_meshes;
+}
+
+
+// The engine frees mesh arrays through DoHeapFree (0x00a487b0, thiscall on the MemoryManager: ptr, flag; ret 8): a
+// region block goes back to the region. MemoryManager::Reallocate (0x00a48f60) asks the block's size first
+// (0x00a48640, thiscall: ptr; ret 4), which for a pointer outside the game's heaps falls through to the C runtime's
+// _msize: a region block answers with its own size, so a reallocated mesh array would copy and free correctly (none was
+// seen; the hook is the safety net). Both are one range compare for every other pointer.
+void f_00a487b0_orig(FnvCpu& s);
+void f_00a487b0(FnvCpu& s)
+{
+    if (meshcold::owns(M32(s.esp + 4u))) { meshcold::free_(M32(s.esp + 4u)); s.esp += 12; return; }
+    f_00a487b0_orig(s);
+}
+void f_00a48640_orig(FnvCpu& s);
+void f_00a48640(FnvCpu& s)
+{
+    const uint32_t p = M32(s.esp + 4u);
+    if (meshcold::owns(p))
+    {
+        static std::atomic<int> said{0};
+        if (said.fetch_add(1) < 5) { char b[96]; snprintf(b, sizeof b, "[meshcold] size query for region block %08x\n", p); fnv_host_log(b); }
+        s.eax = meshcold::size_of(p);
+        s.esp += 8;   // ret 4
+        return;
+    }
+    f_00a48640_orig(s);
 }
 
 // ---- the AI job phases (FNV_JOB_LOG=1: timing) -------------------------------------------------------------------------

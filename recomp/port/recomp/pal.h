@@ -50,6 +50,7 @@ extern std::atomic<uint32_t> g_pad_script_left, g_pad_script_right;   // FNV_INP
 // on-screen keyboard (host_linux_gfx.cpp): Select + Right Stick Click toggles it; renderers draw the panel
 extern bool g_kb_active;
 extern int g_kb_row, g_kb_col, g_kb_shift, g_kb_caps;   // shift: one-shot (consumed by the next character); caps: sticky
+void pal_kb_render(uint32_t* px, int pw, int ph, const uint8_t* (*glyph)(char));   // the panel's pixels (one layout)
 // pal_start.cpp: FNV_START=quick begins a new game outside Doc Mitchell's house with the default character
 void pal_start_quick();
 void pal_start_house();
@@ -107,6 +108,7 @@ inline uint32_t low_u32(const void* p) { return (uint32_t)(uintptr_t)p; }
 #if UINTPTR_MAX > 0xffffffffu
 // host side of the 64-bit low heap: `size` bytes (a 64 KB multiple) below 4 GB, zero-filled; unmap gives them back
 uint32_t fnv_host_low_map(uint32_t size);
+uint32_t fnv_host_low_map_fresh(uint32_t size);
 void fnv_host_low_unmap(uint32_t addr, uint32_t size);
 #endif
 //   a handle the PAL did not create (native test host: made by a real DLL): wait on it / close it; -1 = unknown

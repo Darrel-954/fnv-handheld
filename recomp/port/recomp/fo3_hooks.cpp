@@ -2020,6 +2020,7 @@ void renderer_callback(FnvCpu& s)   // 0 = OpenGL ES, 1 = Vulkan (port.ini rende
     settings::choice<2>(s, pal_renderer_value(), [](int i) { if (i != pal_renderer_value()) pal_renderer_set(i); });
 }
 }  // namespace fpsopt
+bool fnv_loading_screen() { return M32(0x0123a938u) != 0; }   // LoadingMenu singleton (pal_d3d9.cpp: cap sleep skip)
 int fnv_fps_cap()
 {
     static const int env = getenv("FNV_FPS_CAP") ? atoi(getenv("FNV_FPS_CAP")) : (getenv("FNV_BENCH") || getenv("FNV_HEADLESS")) ? 0 : -1;

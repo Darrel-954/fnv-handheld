@@ -42,6 +42,7 @@ volatile uint64_t g_present_stats[3];
 volatile uint32_t g_present_count;
 uint64_t g_pal_vb_creates;           // CreateVertexBuffer calls (FNV_HOOK_STATS diagnosis)
 volatile uint32_t g_draw_stats[2];  // draw calls and primitives (DrawPrimitive/DrawIndexedPrimitive), for host logs  // every Present, renderer or not (host_linux.cpp's benchmark reads it)
+volatile uint32_t g_frame_draws = 0;   // submitted draws in the last finished frame (gfx backends): loading detection
 void waitstats_frame(uint64_t frames, uint64_t frame_us, uint64_t render_wait_us);   // pal_kernel.cpp
 // set by an engine hook around a pass whose draws should not reach the GPU (Skyrim: the shadow passes, tes5_hooks.cpp);
 // the draws return D3D_OK, clears and state changes still go through
@@ -75,6 +76,7 @@ static void ds_changed(uint32_t old_ds)
 }
 void fnv_host_dump_guest_stack(FnvCpu& s, int max);   // host_linux.cpp (FNV_RT_BT)
 int fnv_fps_cap();                          // fnv_hooks.cpp: Settings > Display > FPS Cap (0 = none)
+extern bool fnv_loading_screen() __attribute__((weak));   // per-game hooks: LoadingMenu singleton present
 extern "C" uint64_t* fnv_present_stats() { return (uint64_t*)g_present_stats; }
 
 extern volatile uint32_t g_draw_stats[2];
@@ -905,8 +907,24 @@ void dv_Present(FnvCpu& s)
         }
         // FPS cap (Settings > Display, fnv_fps_cap): sleep until this frame's slot; counted as waiting, so the overlay's
         // "CPU" figure still shows what the game thread alone would reach. A late frame restarts the schedule from now.
-        if (const int cap = fnv_fps_cap())
+        // Not while a loading screen is up: cell loads pace per frame, so the cap only stretches load times (measured
+        // 85 s capped vs 65 s uncapped on the clone). Both tests must agree: the game's LoadingMenu predicate
+        // (fnv_loading_screen, per game) and a low draw count (loading movie ~32-44 draws). The draw count alone also
+        // matched small interiors and menus (24-52 draws), which then ran uncapped. FNV_LOAD_CAP=1 keeps the cap.
+        static const bool load_cap = getenv("FNV_LOAD_CAP") && atoi(getenv("FNV_LOAD_CAP")) != 0;
+        const bool loading = !load_cap && g_frame_draws < 100 && fnv_loading_screen && fnv_loading_screen();
+        static bool was_loading = false;
+        static int n_logged = 0;
+        if (loading != was_loading && n_logged < 40)
         {
+            ++n_logged;
+            char b[80]; snprintf(b, sizeof b, "[fpscap] %s (frame draws %u)\n", loading ? "paused: loading screen" : "on", g_frame_draws);
+            fnv_host_log(b);
+        }
+        was_loading = loading;
+        if (const int cap0 = fnv_fps_cap(); cap0 && !loading)
+        {
+            const int cap = cap0;
             static std::chrono::steady_clock::time_point next;
             const auto period = std::chrono::microseconds(1000000 / cap);
             auto now = std::chrono::steady_clock::now();

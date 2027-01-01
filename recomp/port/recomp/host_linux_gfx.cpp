@@ -328,19 +328,29 @@ static const KbKey kKbRow2[] = {{"SHF",0,3},{"Z",0x2c,2},{"X",0x2d,2},{"C",0x2e,
 static const KbKey kKbRow3[] = {{"",0x39,10},{"KB",0,3}};   // spacebar + close
 static const KbKey* const kKbRows[4] = {kKbRow0, kKbRow1, kKbRow2, kKbRow3};
 static const int kKbRowLen[4] = {11, 11, 11, 2};
+// A typed key is held ~60 ms (the game polls DirectInput once a frame) and released by a later poll, so the pad
+// poll never sleeps; a new key releases a still-held one first.
+struct KbHeld { uint8_t dik = 0; bool shift = false; double until = 0; } g_kb_held;
+void kb_release_held()
+{
+    if (!g_kb_held.dik) return;
+    pal_input_key(g_kb_held.dik, false);
+    if (g_kb_held.shift) pal_input_key(0x2a, false);
+    g_kb_held.dik = 0;
+}
 void kb_type(uint8_t dik)
 {
+    kb_release_held();
     bool sh = g_kb_caps || g_kb_shift;
     bool wrap = dik >= 0x10 && dik <= 0x32 || dik == 0x35;   // letters and '?' (shifted slash)
     if (sh && wrap) pal_input_key(0x2a, true);
     pal_input_key(dik, true);
-    std::this_thread::sleep_for(std::chrono::milliseconds(60));
-    pal_input_key(dik, false);
-    if (sh && wrap) pal_input_key(0x2a, false);
+    g_kb_held = {dik, sh && wrap, now_s() + 0.06};
     if (dik >= 0x10 && dik <= 0x35) g_kb_shift = false;   // one-shot shift is consumed by the character just typed
 }
 void kb_handle(uint32_t buttons)
 {
+    if (g_kb_held.dik && now_s() >= g_kb_held.until) kb_release_held();
     uint32_t edge = buttons & ~g_kb_prev;
     static double sel_t = 0, rstick_t = 0;   // Select (0x0020) and Right Stick Click (0x0080) within 1 s, either order
     if (edge & 0x0020) sel_t = now_s();
@@ -370,6 +380,47 @@ void kb_handle(uint32_t buttons)
     if (edge & 0x4000) g_kb_shift = !g_kb_shift;   // X: shift toggle
     if (edge & 0x0010) kb_type(0x1c);   // Start: Enter
 }
+}  // namespace (the panel renderer is shared with the backends, pal.h)
+// The keyboard panel as pixels (pw x ph, 0xAARRGGBB; the colours are grey levels, so RGBA and BGRA uploads agree):
+// both renderers blit it over the bottom 30% of the screen. Blits do not blend, so the panel is opaque.
+void pal_kb_render(uint32_t* px, int pw, int ph, const uint8_t* (*glyph)(char))
+{
+    std::fill(px, px + (size_t)pw * ph, 0xff1a1a1au);
+    int rh = ph / 4;
+    for (int r = 0; r < 4; ++r)
+    {
+        int tot = 0; for (int c = 0; c < kKbRowLen[r]; ++c) tot += kKbRows[r][c].w;
+        int x = 2;
+        for (int c = 0; c < kKbRowLen[r]; ++c)
+        {
+            const KbKey& k = kKbRows[r][c];
+            int kw = pw * k.w / tot - 3;
+            bool sel = (r == g_kb_row && c == g_kb_col);
+            bool lit = sel || (!strcmp(k.label, "SHF") && g_kb_shift) || (!strcmp(k.label, "CAPS") && g_kb_caps);
+            uint32_t bg = lit ? 0xffffffffu : 0xff555555u, ink = lit ? 0xff000000u : 0xffffffffu;
+            for (int y = r * rh + 2; y < (r + 1) * rh - 2; ++y)
+                for (int xx = x; xx < x + kw && xx < pw; ++xx) px[(size_t)y * pw + xx] = bg;
+            int scale = std::max(1, (rh - 6) / 8);
+            int n = (int)strlen(k.label), tw = n * 6 * scale - scale, th = 7 * scale;
+            int gx = x + (kw - tw) / 2, gy = r * rh + (rh - th) / 2;
+            for (int i = 0; i < n; ++i)
+            {
+                const uint8_t* g = glyph(k.label[i]);
+                for (int yy = 0; yy < 7; ++yy)
+                    for (int xx = 0; xx < 5; ++xx)
+                        if (g[yy] >> (4 - xx) & 1)
+                            for (int sy = 0; sy < scale; ++sy)
+                                for (int sx = 0; sx < scale; ++sx)
+                                {
+                                    int py = gy + yy * scale + sy, pxx = gx + i * 6 * scale + xx * scale + sx;
+                                    if (py >= 0 && py < ph && pxx >= 0 && pxx < pw) px[(size_t)py * pw + pxx] = ink;
+                                }
+            }
+            x += kw + 3;
+        }
+    }
+}
+namespace {
 void poll_pad()
 {
     if (!g_pad) { fnv_gamepad(0, 0, 0, 0); return; }

@@ -425,6 +425,10 @@ struct Vk
     VkPhysicalDeviceMemoryProperties memprops{};
     VkPhysicalDeviceProperties props{};
     VkSwapchainKHR swapchain = VK_NULL_HANDLE;
+    // headless (SDL offscreen) on a device that cannot present to VK_EXT_headless_surface (NVIDIA): frames go to own
+    // B8G8R8A8 images (the handhelds' swapchain format, so pipeline records match) and are never shown
+    bool nopresent = false;
+    uint32_t np_next = 0;
     VkFormat swap_fmt = VK_FORMAT_UNDEFINED;
     VkExtent2D swap_ext{};
     std::vector<VkImage> swap_images;
@@ -1630,9 +1634,12 @@ struct Vk
         // the Texture Size option (Settings) sets the budget; over it (a smaller choice): trim, unused textures first,
         // then oversized ones, frame after frame until it fits
         bud.follow_option(g_pal_tex_pool.load(std::memory_order_relaxed));
-        if (bud.resident > bud.set.budget && serial >= evict_idle_until)
+        // FNV_TEX_EVICT_ALL: drop textures unused for min_age frames back to their tails every frame, not only under budget
+        // pressure (as gfx_gles.cpp)
+        static const bool evict_all = getenv("FNV_TEX_EVICT_ALL") && atoi(getenv("FNV_TEX_EVICT_ALL")) != 0;
+        if (serial >= evict_idle_until && (evict_all || bud.resident > bud.set.budget))
         {
-            stream_evict(bud.resident - bud.set.budget);
+            stream_evict(evict_all ? bud.resident : bud.resident - bud.set.budget);
             if (bud.resident > bud.set.budget) stream_shrink(bud.resident - bud.set.budget);
         }
         loader.take(stream_done);
@@ -1652,11 +1659,14 @@ struct Vk
             t->st.in_flight = false;
             if (!d.ok || d.r.top == t->st.res || d.r.top > t->st.tail) { ++bud.dropped; continue; }
             const bool shrink = d.r.top > t->st.res;
+            const auto t_fill = std::chrono::steady_clock::now();
             uint64_t bytes = fill_chain(t, *t->st.pk, *t->st.c, d.r.top, d.data.data());
+            bud.up_ms[d.r.kind < 3 ? d.r.kind : 0] += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_fill).count();
             if (!bytes) { ++bud.dropped; continue; }
             bud.resident = bud.resident - t->st.bytes + bytes;
             t->st.bytes = bytes;
             t->st.res = d.r.top;
+            texstream::Budget::landed(t->st);
             if (t->st.res < t->st.tail) stream_grown.insert(t->id); else stream_grown.erase(t->id);
             ++bud.swaps; bud.swap_bytes += bytes; up += bytes;
             bud.shrinks += shrink;
@@ -1672,7 +1682,19 @@ struct Vk
         }
         if (need > bud.room() && serial >= evict_idle_until) stream_evict(need - bud.room());
         if (need > bud.room()) stream_shrink(need - bud.room());
-        for (uint32_t id : stream_asks)
+        // FNV_TEX_PRIORITY=1: the asks largest-on-screen first (as gfx_gles.cpp)
+        static const bool priority = getenv("FNV_TEX_PRIORITY") && atoi(getenv("FNV_TEX_PRIORITY")) != 0;
+        std::vector<uint32_t> order = stream_asks;
+        if (priority)
+        {
+            std::stable_sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) {
+                auto ia = tex.find(a), ib = tex.find(b);
+                uint32_t ha = ia != tex.end() && ia->second->st.pk ? ia->second->st.hold : 0;
+                uint32_t hb = ib != tex.end() && ib->second->st.pk ? ib->second->st.hold : 0;
+                return ha > hb;
+            });
+        }
+        for (uint32_t id : order)
         {
             auto it = tex.find(id);
             if (it == tex.end() || !it->second->st.pk) continue;
@@ -1685,7 +1707,9 @@ struct Vk
             st.pending = total - st.bytes;
             bud.pending += st.pending;
             st.in_flight = true;
-            loader.push({id, st.uid, st.pk, st.c, top, total});
+            texstream::Request rq{id, st.uid, st.pk, st.c, top, total};
+            rq.kind = bud.grow_kind(st, (uint32_t)serial);
+            loader.push(rq);
             ++bud.requests;
             bud.partial += top > st.target();
         }
@@ -1715,9 +1739,22 @@ struct Vk
             texstream::State& st = o.second->st;
             uint32_t to = st.target();
             st.in_flight = true;
-            loader.push({o.second->id, st.uid, st.pk, st.c, to, texstream::chain_bytes(*st.pk, *st.c, to)});
+            texstream::Request rq{o.second->id, st.uid, st.pk, st.c, to, texstream::chain_bytes(*st.pk, *st.c, to)};
+            rq.kind = bud.note_drop(st, (uint32_t)serial);
+            loader.push(rq);
             freed += o.first; ++n;
         }
+    }
+
+    // what drops cost: drop reads (evictions/shrinks back to smaller levels) and the regrowth reads of dropped textures,
+    // loader (SD card) and upload (this thread) time, cumulative
+    void log_churn()
+    {
+        vlog("[gfx] texture reloads: %llu drop reads (loader %.0f ms, %.1f MB; upload %.0f ms); %llu regrowth reads, %llu within %u frames "
+             "of the drop (loader %.0f ms, %.1f MB; upload %.0f ms); other reads: loader %.0f ms, %.1f MB; upload %.0f ms\n",
+             (unsigned long long)bud.drop_reads, loader.kind_ms(1), loader.kind_mb(1), bud.up_ms[1], (unsigned long long)bud.regrows,
+             (unsigned long long)bud.regrow_fast, texstream::Budget::kFast, loader.kind_ms(2), loader.kind_mb(2), bud.up_ms[2],
+             loader.kind_ms(0), loader.kind_mb(0), bud.up_ms[0]);
     }
 
     void stream_evict(uint64_t need)
@@ -1740,7 +1777,9 @@ struct Vk
             texstream::State& st = o.second->st;
             uint64_t tb = texstream::chain_bytes(*st.pk, *st.c, st.tail);
             st.in_flight = true;
-            loader.push({o.second->id, st.uid, st.pk, st.c, st.tail, tb});
+            texstream::Request rq{o.second->id, st.uid, st.pk, st.c, st.tail, tb};
+            rq.kind = bud.note_drop(st, (uint32_t)serial);
+            loader.push(rq);
             freed += st.bytes - tb;
             ++bud.evictions; ++n;
         }
@@ -4855,49 +4894,9 @@ struct Vk
     Tex* keyboard_image()
     {
         if (!g_kb_active) return nullptr;
-        struct KbDrawKey { const char* label; int w; };
-        static const KbDrawKey row0[] = {
-            {"Q",2},{"W",2},{"E",2},{"R",2},{"T",2},{"Y",2},{"U",2},{"I",2},{"O",2},{"P",2},{"DEL",4}};
-        static const KbDrawKey row1[] = {
-            {"CAPS",3},{"A",2},{"S",2},{"D",2},{"F",2},{"G",2},{"H",2},{"J",2},{"K",2},{"L",2},{"ENT",4}};
-        static const KbDrawKey row2[] = {
-            {"SHF",3},{"Z",2},{"X",2},{"C",2},{"V",2},{"B",2},{"N",2},{"M",2},{",",2},{".",2},{"?",2}};
-        static const KbDrawKey row3[] = {{"",10},{"KB",3}};   // spacebar + close
-        static const KbDrawKey* const rows[4] = {row0, row1, row2, row3};
-        static const int rowlen[4] = {11, 11, 11, 2};
         int ph = (int)swap_ext.height * 3 / 10, pw = (int)swap_ext.width;
-        std::vector<uint32_t> px((size_t)pw * ph, 0xaa1a1a1au);   // BGRA bytes
-        int rh = ph / 4;
-        for (int r = 0; r < 4; ++r)
-        {
-            int tot = 0; for (int c = 0; c < rowlen[r]; ++c) tot += rows[r][c].w;
-            int x = 2;
-            for (int c = 0; c < rowlen[r]; ++c)
-            {
-                int kw = pw * rows[r][c].w / tot - 3;
-                bool sel = (r == g_kb_row && c == g_kb_col);
-                bool shf = !strcmp(rows[r][c].label, "SHF") && g_kb_shift ||
-                           !strcmp(rows[r][c].label, "CAPS") && g_kb_caps;
-                uint32_t bg = (sel || shf) ? 0xffffffffu : 0xff555555u;
-                uint32_t ink = (sel || shf) ? 0xff000000u : 0xffffffffu;
-                for (int y = r * rh + 2; y < (r + 1) * rh - 2; ++y)
-                    for (int xx = x; xx < x + kw; ++xx) px[(size_t)y * pw + xx] = bg;
-                const char* lab = rows[r][c].label;
-                int scale = std::max(1, (rh - 6) / 8);
-                int tw = (int)strlen(lab) * 6 * scale - scale, th = 7 * scale;
-                int gx = x + (kw - tw) / 2, gy = r * rh + (rh - th) / 2;
-                for (size_t i = 0; i < strlen(lab); ++i)
-                {
-                    const uint8_t* g = glyph(lab[i]);
-                    for (int yy = 0; yy < 7; ++yy)
-                        for (int xx = 0; xx < 5; ++xx) if (g[yy] >> (4 - xx) & 1)
-                            for (int sy = 0; sy < scale; ++sy)
-                                for (int sx = 0; sx < scale; ++sx)
-                                    px[(size_t)(gy + yy * scale + sy) * pw + gx + i * 6 * scale + xx * scale + sx] = ink;
-                }
-                x += kw + 3;
-            }
-        }
+        std::vector<uint32_t> px((size_t)pw * ph);
+        pal_kb_render(px.data(), pw, ph, glyph);
         if (!ov || ov->gw != pw || ov->gh != ph)
         {
             if (ov) retire(ov.get());
@@ -5007,6 +5006,41 @@ bool Vk::make_swapchain()
 #else
 bool Vk::make_swapchain()
 {
+    if (nopresent)
+    {
+        if (!swap_images.empty()) return true;
+        int w = 0, h = 0;
+        drawable_size(win, &w, &h);
+        swap_fmt = VK_FORMAT_B8G8R8A8_UNORM;
+        swap_ext = {(uint32_t)w, (uint32_t)h};
+        for (int i = 0; i < 2; ++i)
+        {
+            VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+            ci.imageType = VK_IMAGE_TYPE_2D;
+            ci.format = swap_fmt;
+            ci.extent = {(uint32_t)w, (uint32_t)h, 1};
+            ci.mipLevels = ci.arrayLayers = 1;
+            ci.samples = VK_SAMPLE_COUNT_1_BIT;
+            ci.tiling = VK_IMAGE_TILING_OPTIMAL;
+            ci.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+            ci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+            VkImage img;
+            if (!ok(vkCreateImage(dev, &ci, nullptr, &img), "vkCreateImage (offscreen frame)")) return false;
+            VkMemoryRequirements mr;
+            vkGetImageMemoryRequirements(dev, img, &mr);
+            uint32_t type = 0;
+            while (type < memprops.memoryTypeCount && !((mr.memoryTypeBits >> type) & 1
+                   && (memprops.memoryTypes[type].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))) ++type;
+            if (type == memprops.memoryTypeCount) { type = 0; while (!((mr.memoryTypeBits >> type) & 1)) ++type; }
+            VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, mr.size, type};
+            VkDeviceMemory mem;
+            if (!ok(vkAllocateMemory(dev, &ai, nullptr, &mem), "vkAllocateMemory (offscreen frame)")) return false;
+            if (!ok(vkBindImageMemory(dev, img, mem, 0), "vkBindImageMemory (offscreen frame)")) return false;
+            swap_images.push_back(img);
+        }
+        vlog("[vk] no present: frames to 2 offscreen %dx%d images, format %d\n", w, h, (int)swap_fmt);
+        return true;
+    }
     VkSurfaceCapabilitiesKHR caps;
     vkGetPhysicalDeviceSurfaceCapabilitiesKHR(pd, surface, &caps);
     uint32_t n = 0;
@@ -5084,7 +5118,9 @@ void Vk::present()
     VkResult r = VK_SUCCESS;
     bool have_image = true;
 #else
-    VkResult r = vkAcquireNextImageKHR(dev, swapchain, UINT64_MAX, f.acquired, VK_NULL_HANDLE, &idx);
+    VkResult r = VK_SUCCESS;
+    if (nopresent) { idx = np_next; np_next = (np_next + 1) % (uint32_t)swap_images.size(); }
+    else r = vkAcquireNextImageKHR(dev, swapchain, UINT64_MAX, f.acquired, VK_NULL_HANDLE, &idx);
     bool have_image = r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR;
 #endif
     Tex* back = find_tex(1);
@@ -5150,7 +5186,7 @@ void Vk::present()
             }
         }
         b.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-        b.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+        b.newLayout = nopresent ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL : VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
         b.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
         b.dstAccessMask = 0;
 #ifdef FNV_ANDROID
@@ -5189,12 +5225,13 @@ void Vk::present()
     }
     (void)r;
 #else
-    VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, have_image ? 1u : 0u, &f.acquired, &wait, ncb, cbs,
-                    have_image ? 1u : 0u, &f.rendered};
+    const bool sems = have_image && !nopresent;
+    VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, sems ? 1u : 0u, &f.acquired, &wait, ncb, cbs,
+                    sems ? 1u : 0u, &f.rendered};
     ok(vkQueueSubmit(queue, 1, &si, f.fence), "vkQueueSubmit");
     query_poll();
     f.submitted = true;
-    if (have_image)
+    if (sems)
     {
         VkPresentInfoKHR pi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, nullptr, 1, &f.rendered, 1, &swapchain, &idx};
         r = vkQueuePresentKHR(queue, &pi);
@@ -5202,12 +5239,32 @@ void Vk::present()
     if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR) make_swapchain();
 #endif
     ++serial;
+    extern volatile uint32_t g_frame_draws;               // pal_d3d9.cpp: last frame's submitted draws (load detection)
+    static uint64_t prev_draws = 0;
+    g_frame_draws = (uint32_t)(draws - prev_draws); prev_draws = draws;
     static const int stat_every = g_vk_attr ? 60 : 300;
     if (serial % stat_every == 0)
     {
         if (blend_drop) vlog("[vk] blend drop: %llu draws with a drop rule\n", (unsigned long long)drop_draws);
         size_t live_tex = 0;
         for (auto& kv : tex) live_tex += kv.second->img != VK_NULL_HANDLE;
+        // unchained textures (not in a pack): outside the streaming budget, never evicted. GPU bytes by level.
+        uint64_t unchained_bytes = 0; size_t unchained_n = 0;
+        for (auto& kv : tex)
+        {
+            Tex* t = kv.second.get();
+            if (t->chained || !t->img) continue;
+            ++unchained_n;
+            bool comp = t->format >= VK_FORMAT_BC1_RGB_UNORM_BLOCK && t->format <= VK_FORMAT_ASTC_12x12_SFLOAT_BLOCK;
+            uint32_t blk = (t->format == VK_FORMAT_BC1_RGB_UNORM_BLOCK || t->format == VK_FORMAT_BC1_RGB_SRGB_BLOCK
+                            || t->format == VK_FORMAT_ETC2_R8G8B8_UNORM_BLOCK || t->format == VK_FORMAT_ETC2_R8G8B8_SRGB_BLOCK) ? 8 : 16;
+            for (uint32_t l = 0; l < t->glevels; ++l)
+            {
+                uint32_t w = t->gw >> l ? t->gw >> l : 1, h = t->gh >> l ? t->gh >> l : 1;
+                unchained_bytes += comp ? (uint64_t)((w + 3) / 4) * ((h + 3) / 4) * blk : (uint64_t)w * h * t->f.bpp;
+            }
+        }
+        vlog("[vk] unchained textures: %zu, %.1f MB GPU\n", unchained_n, unchained_bytes / 1e6);
         vlog("[vk] frame %llu: draws %llu, drawn %llu (skipped: %llu fixed-function, %llu no program, %llu other); passes %llu "
              "(%llu broken for texture layouts); pipelines %zu (%.0f ms); %llu clears (%llu not load-op)\n",
              (unsigned long long)serial, (unsigned long long)draws, (unsigned long long)drawn, (unsigned long long)skip_ff,
@@ -5238,6 +5295,7 @@ void Vk::present()
                  bud.resident / 1048576.0, bud.set.budget / 1048576.0, bud.pending / 1048576.0, (unsigned long long)bud.requests,
                  (unsigned long long)bud.partial, (unsigned long long)bud.swaps, bud.swap_bytes / 1048576.0,
                  (unsigned long long)bud.evictions, (unsigned long long)bud.shrinks, (unsigned long long)bud.dropped, (unsigned long long)bud.firsts, loader.read_ms(), loader.read_bytes() / 1048576.0);
+        if (bud.set.on && bud.next_uid > 1) log_churn();
         if (rt_linear) vlog("[vk] colour render targets: %u linear, %u optimal (format without linear support)\n", rt_linear_n, rt_optimal_n);
         {
             size_t sh_glsl = 0;
@@ -5394,7 +5452,32 @@ Vk* vk_create(SDL_Window* win, int window_w, int window_h)
             vlog("[vk] device %u: %s, %s, headless present %s\n", i, pp.deviceName, disc ? "discrete" : "other", can ? "yes" : "no");
             if (can && (!pick || (disc && !pick_discrete))) { pick = all[i]; pick_discrete = disc; }
         }
-        if (!pick) { vlog("[vk] no device presents to the headless surface\n"); return nullptr; }
+        // FNV_VK_DEVICE=<name part> (PC tours): that device, without present if it cannot present here (NVIDIA: its
+        // driver has no headless surface; Mesa's ICD must be loaded too for the instance extension)
+        if (const char* want = getenv("FNV_VK_DEVICE"))
+            for (uint32_t i = 0; i < na; ++i)
+            {
+                VkPhysicalDeviceProperties pp; vkGetPhysicalDeviceProperties(all[i], &pp);
+                if (!strstr(pp.deviceName, want)) continue;
+                uint32_t nqf = 0; vkGetPhysicalDeviceQueueFamilyProperties(all[i], &nqf, nullptr);
+                VkBool32 any = VK_FALSE;
+                for (uint32_t f = 0; f < nqf && !any; ++f) vkGetPhysicalDeviceSurfaceSupportKHR(all[i], f, v->surface, &any);
+                pick = all[i];
+                if (!any) { v->nopresent = true; vlog("[vk] FNV_VK_DEVICE: %s, rendering without present\n", pp.deviceName); }
+                else vlog("[vk] FNV_VK_DEVICE: %s\n", pp.deviceName);
+                break;
+            }
+        if (!pick)
+        {   // nothing presents there (NVIDIA): the first discrete GPU (else the first), frames to offscreen images
+            for (uint32_t i = 0; i < na && !pick; ++i)
+            {
+                VkPhysicalDeviceProperties pp; vkGetPhysicalDeviceProperties(all[i], &pp);
+                if (pp.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) pick = all[i];
+            }
+            if (!pick) pick = all[0];
+            v->nopresent = true;
+            vlog("[vk] no device presents to the headless surface: rendering without present\n");
+        }
         v->pd = pick;
     }
     vkGetPhysicalDeviceProperties(v->pd, &v->props);
@@ -5416,7 +5499,8 @@ Vk* vk_create(SDL_Window* win, int window_w, int window_h)
 #ifdef FNV_ANDROID
         present = VK_TRUE;                 // the app presents
 #else
-        vkGetPhysicalDeviceSurfaceSupportKHR(v->pd, v->family, v->surface, &present);
+        if (v->nopresent) present = VK_TRUE;
+        else vkGetPhysicalDeviceSurfaceSupportKHR(v->pd, v->family, v->surface, &present);
 #endif
         if ((qf[v->family].queueFlags & VK_QUEUE_GRAPHICS_BIT) && present) break;
     }

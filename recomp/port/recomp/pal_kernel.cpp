@@ -13,6 +13,7 @@ const char* (*g_pal_ini_port_hook)(const char* app, const char* key) = nullptr; 
 #include "pal_d3d9.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <condition_variable>
 #include <shared_mutex>
@@ -29,6 +30,9 @@ const char* (*g_pal_ini_port_hook)(const char* app, const char* key) = nullptr; 
 
 int64_t g_pal_mem[PAL_MEM_COUNT];
 
+#ifdef FNV_GAME_TES5
+extern bool fnv_loading_screen();   // tes5_hooks.cpp (LoadingMenu open?)
+#endif
 void fnv_host_note_tid(uint32_t tid) __attribute__((weak));   // host_linux.cpp (the stack sampler's lock owner)
 namespace {
 int strcasecmp_portable(const char* a, const char* b);
@@ -491,56 +495,181 @@ bool ini_lookup(const char* file, const char* app, const char* key, std::vector<
 }  // namespace (the low heap is public, pal.h)
 
 #if UINTPTR_MAX > 0xffffffffu
-// Size classes (16-byte steps to 256, then four per power of two) up to 256 KB, carved from 1 MB arena chunks and
-// recycled through per-class free lists; bigger blocks are mapped and unmapped whole. A 16-byte header in front of
-// each block: class (or kLowBigClass), magic, mapped size.
+// Size classes (16-byte steps to 256, then eight per power of two, so internal waste stays under 12.5%) up to
+// 256 KB, carved from 1 MB arena chunks and recycled through per-class free lists; bigger blocks are mapped and
+// unmapped whole. Chunks track their live-block count: a chunk whose blocks all come back is returned to the
+// arena (pages dropped, address reusable by VirtualAlloc) instead of pinning its pages for the process lifetime.
+// Classes up to 2 KB also get per-thread caches (batch 8): their alloc/free fast path takes no lock. A block held
+// in a thread cache still counts as live; a thread's cache goes back to the global lists when the thread exits.
+// A 16-byte header in front of each block: class (or kLowBigClass), magic, size (class size incl. header, or
+// mapped size for big blocks), chunk base (small blocks only). User pointers stay 16-byte aligned.
+// Free lists are host-side (a released chunk's pages read as zero, so links inside blocks would be lost) and hold
+// (block, chunk base, chunk generation): releasing a chunk only bumps its generation; stale entries are dropped
+// when popped, or by one compaction once they outnumber the valid ones -- no scan of every list per release.
 namespace {
 const uint32_t kLowHdr = 16, kLowMagic = 0x4c564e46u /* "FNVL" */, kLowBigClass = 0xffffu, kLowChunk = 1u << 20;
 const uint32_t kLowMaxSmall = 256u << 10;
-std::mutex g_low_mx;
-std::vector<uint32_t> g_low_sizes;          // class -> block size (header included)
-std::vector<uint32_t> g_low_free;           // class -> first free block (the next one is stored in the block)
-uint32_t g_low_cur, g_low_end;              // the chunk being carved
-void low_init()
+const uint32_t kLowTlsMax = 2048, kLowTlsBatch = 8;
+struct LowFree { uint32_t addr, base, gen; };
+struct LowChunk { uint32_t cur, end, live, gen; };
+struct LowState
 {
-    for (uint32_t n = 32; n <= 256; n += 16) g_low_sizes.push_back(n);
-    for (uint32_t p = 256; p < kLowMaxSmall; p *= 2)
-        for (uint32_t k = 1; k <= 4; ++k) g_low_sizes.push_back(p + k * (p / 4));
-    g_low_free.assign(g_low_sizes.size(), 0);
+    std::mutex mx;
+    std::vector<uint32_t> sizes;                     // class -> block size (header included)
+    uint32_t tls_classes = 0;                        // number of leading classes with thread-local caches
+    std::vector<std::vector<LowFree>> free;          // class -> free blocks
+    std::unordered_map<uint32_t, LowChunk> chunks;   // chunk base -> state (live chunks only)
+    uint32_t open = 0;                               // chunk most recently mapped (carving continues there)
+    uint32_t gen = 0;                                // generation counter for new chunks
+    size_t entries = 0, stale = 0;                   // free-list entries in total / of released chunks
+    LowState()
+    {
+        for (uint32_t n = 32; n <= 256; n += 16) sizes.push_back(n);
+        for (uint32_t p = 256; p < kLowMaxSmall; p *= 2)
+            for (uint32_t k = 1; k <= 8; ++k) sizes.push_back(p + k * (p / 8));
+        free.assign(sizes.size(), {});
+        while (tls_classes < sizes.size() && sizes[tls_classes] <= kLowTlsMax) ++tls_classes;
+    }
+};
+// Never destroyed (thread-exit flushes may run after static destructors); a function-local static, so the first
+// use from any thread initialises it and later calls cost one acquire load.
+LowState& low_state() { static LowState* st = new LowState; return *st; }
+uint32_t low_class(const LowState& st, uint32_t need)
+{
+    if (need <= 256) return need <= 32 ? 0 : (need - 17) / 16;   // 32,48,..,256 -> 0..14
+    return (uint32_t)(std::lower_bound(st.sizes.begin(), st.sizes.end(), need) - st.sizes.begin());
 }
+void low_stamp(uint32_t a, uint32_t c, uint32_t size, uint32_t base)
+{
+    M32(a) = c; M32(a + 4) = kLowMagic; M32(a + 8) = size; M32(a + 12) = base;
+}
+// Carve one block of class `c` from the open chunk, else a fresh chunk (an old chunk's uncarved tail is given up:
+// at most one class size per chunk). Lock held.
+uint32_t low_carve(LowState& st, uint32_t c)
+{
+    const uint32_t size = st.sizes[c];
+    if (st.open)
+    {
+        auto it = st.chunks.find(st.open);
+        if (it != st.chunks.end() && it->second.end - it->second.cur >= size)
+        {
+            const uint32_t a = it->second.cur;
+            it->second.cur += size; ++it->second.live;
+            low_stamp(a, c, size, st.open);
+            return a;
+        }
+    }
+    const uint32_t base = fnv_host_low_map(kLowChunk);
+    if (!base) return 0;
+    st.chunks[base] = { base + size, base + kLowChunk, 1, ++st.gen };
+    st.open = base;
+    low_stamp(base, c, size, base);
+    return base;
+}
+// Drop every stale entry (all lists): amortised, runs only when stale entries outnumber the valid ones. Lock held.
+void low_compact(LowState& st)
+{
+    for (auto& v : st.free)
+        v.erase(std::remove_if(v.begin(), v.end(), [&](const LowFree& f) {
+                    auto it = st.chunks.find(f.base);
+                    return it == st.chunks.end() || it->second.gen != f.gen; }), v.end());
+    st.entries -= st.stale;
+    st.stale = 0;
+}
+// Pop a block of class `c` from the global list, skipping stale entries; it counts as live again. Lock held.
+uint32_t low_pop(LowState& st, uint32_t c)
+{
+    auto& v = st.free[c];
+    while (!v.empty())
+    {
+        const LowFree f = v.back();
+        v.pop_back();
+        --st.entries;
+        auto it = st.chunks.find(f.base);
+        if (it == st.chunks.end() || it->second.gen != f.gen) { --st.stale; continue; }
+        ++it->second.live;
+        return f.addr;
+    }
+    return 0;
+}
+// A freed block back to its class list; the chunk is released when its last live block returns. Lock held, magic
+// already cleared.
+void low_push(LowState& st, uint32_t a)
+{
+    const uint32_t c = M32(a), base = M32(a + 12);
+    auto it = st.chunks.find(base);
+    if (it == st.chunks.end()) return;   // cannot happen (header intact, chunk live while a block is out)
+    st.free[c].push_back({ a, base, it->second.gen });
+    ++st.entries;
+    if (--it->second.live) return;
+    // every block of the chunk is in a free list now: those entries go stale with the generation
+    uint32_t n = 0;
+    for (uint32_t p = base; p < it->second.cur; p += M32(p + 8)) ++n;   // carved blocks (headers stay intact)
+    st.stale += n;
+    if (st.open == base) st.open = 0;
+    st.chunks.erase(it);
+    fnv_host_low_unmap(base, kLowChunk);
+    if (st.stale > 4096 && st.stale * 2 > st.entries) low_compact(st);
+}
+thread_local bool t_low_dead = false;   // this thread's cache was destroyed (thread exit): global lists only
+struct LowTls
+{
+    std::vector<std::array<uint32_t, kLowTlsBatch>> stack;
+    std::vector<uint32_t> count;
+    bool init = false;
+    ~LowTls()   // thread exit: hand the cached blocks back (else their chunks could never be released)
+    {
+        if (!init) return;
+        LowState& st = low_state();
+        std::lock_guard<std::mutex> lk(st.mx);
+        for (uint32_t c = 0; c < count.size(); ++c)
+            for (uint32_t i = 0; i < count[c]; ++i) low_push(st, stack[c][i]);
+        init = false;
+        t_low_dead = true;
+    }
+};
+thread_local LowTls g_low_tls;
 }  // namespace
 
 void* low_alloc(size_t n)
 {
     if (n > 0xf0000000u) return nullptr;
-    uint32_t need = (uint32_t)n + kLowHdr;
+    const uint32_t need = (uint32_t)n + kLowHdr;
     uint32_t a;
     if (need > kLowMaxSmall)
     {
-        uint32_t mapped = (need + 0xffffu) & ~0xffffu;
+        const uint32_t mapped = (need + 0xffffu) & ~0xffffu;
         a = fnv_host_low_map(mapped);
         if (!a) return nullptr;
-        M32(a) = kLowBigClass; M32(a + 4) = kLowMagic; M32(a + 8) = mapped;
+        low_stamp(a, kLowBigClass, mapped, 0);
         return (void*)(uintptr_t)(a + kLowHdr);
     }
-    std::lock_guard<std::mutex> lk(g_low_mx);
-    if (g_low_sizes.empty()) low_init();
-    uint32_t c = (uint32_t)(std::lower_bound(g_low_sizes.begin(), g_low_sizes.end(), need) - g_low_sizes.begin());
-    uint32_t size = g_low_sizes[c];
-    if ((a = g_low_free[c]))
-        g_low_free[c] = M32(a + kLowHdr);
-    else
+    LowState& st = low_state();
+    const uint32_t c = low_class(st, need);
+    if (c < st.tls_classes && !t_low_dead)
     {
-        if (g_low_end - g_low_cur < size)
+        LowTls& t = g_low_tls;
+        if (!t.init) { t.stack.assign(st.tls_classes, {}); t.count.assign(st.tls_classes, 0); t.init = true; }
+        if (t.count[c])
         {
-            uint32_t chunk = fnv_host_low_map(kLowChunk);
-            if (!chunk) return nullptr;
-            g_low_cur = chunk; g_low_end = chunk + kLowChunk;
+            a = t.stack[c][--t.count[c]];
+            M32(a + 4) = kLowMagic;   // class/size/chunk survive in the header
+            return (void*)(uintptr_t)(a + kLowHdr);
         }
-        a = g_low_cur;
-        g_low_cur += size;
+        // refill a batch: the global list first, then carving
+        std::lock_guard<std::mutex> lk(st.mx);
+        uint32_t got = 0;
+        while (got < kLowTlsBatch && (a = low_pop(st, c))) t.stack[c][got++] = a;
+        while (got < kLowTlsBatch && (a = low_carve(st, c))) t.stack[c][got++] = a;
+        if (!got) return nullptr;
+        t.count[c] = got - 1;
+        a = t.stack[c][got - 1];
+        M32(a + 4) = kLowMagic;
+        return (void*)(uintptr_t)(a + kLowHdr);
     }
-    M32(a) = c; M32(a + 4) = kLowMagic; M32(a + 8) = size;
+    std::lock_guard<std::mutex> lk(st.mx);
+    if ((a = low_pop(st, c))) M32(a + 4) = kLowMagic;
+    else if (!(a = low_carve(st, c))) return nullptr;
     return (void*)(uintptr_t)(a + kLowHdr);
 }
 void* low_calloc(size_t n, size_t size)
@@ -553,7 +682,7 @@ void* low_calloc(size_t n, size_t size)
 void low_free(void* p)
 {
     if (!p) return;
-    uint32_t a = (uint32_t)(uintptr_t)p - kLowHdr;
+    const uint32_t a = (uint32_t)(uintptr_t)p - kLowHdr;
     if ((uintptr_t)p >> 32 || M32(a + 4) != kLowMagic)
     {
         static std::atomic<int> logged;
@@ -566,15 +695,22 @@ void low_free(void* p)
         return;
     }
     M32(a + 4) = 0;
-    uint32_t c = M32(a);
-    if (c == kLowBigClass)
+    const uint32_t c = M32(a);
+    if (c == kLowBigClass) { fnv_host_low_unmap(a, M32(a + 8)); return; }
+    LowState& st = low_state();
+    if (c < st.tls_classes && !t_low_dead && g_low_tls.init)
     {
-        fnv_host_low_unmap(a, M32(a + 8));
+        LowTls& t = g_low_tls;
+        if (t.count[c] < kLowTlsBatch) { t.stack[c][t.count[c]++] = a; return; }
+        // full: the whole batch and this block go back together (one lock per kLowTlsBatch frees)
+        std::lock_guard<std::mutex> lk(st.mx);
+        for (uint32_t i = 0; i < t.count[c]; ++i) low_push(st, t.stack[c][i]);
+        t.count[c] = 0;
+        low_push(st, a);
         return;
     }
-    std::lock_guard<std::mutex> lk(g_low_mx);
-    M32(a + kLowHdr) = g_low_free[c];
-    g_low_free[c] = a;
+    std::lock_guard<std::mutex> lk(st.mx);
+    low_push(st, a);
 }
 #else
 void* low_alloc(size_t n) { return malloc(n); }
@@ -1110,6 +1246,17 @@ static void sleep0()
 }
 void k_Sleep(FnvCpu& s)
 {
+#ifdef FNV_GAME_TES5
+    // Load screens run at ~30 fps because the game's main loop sleeps what is left of ~33 ms each frame; skipping
+    // those sleeps while the LoadingMenu is open lets cell loads proceed at full speed (the PC mods' approach).
+    // Opt-in: FNV_LOAD_UNCAP=1 (default off keeps the stock sleep). Small sleeps (polling) are untouched.
+    static const bool load_uncap = [] { const char* e = getenv("FNV_LOAD_UNCAP"); return e && atoi(e) != 0; }();
+    if (load_uncap && A(0) >= 25 && fnv_host_is_main_thread())
+    {
+        static uint32_t skips = 0;
+        if (fnv_loading_screen()) { if (++skips % 60 == 1) { char b[80]; snprintf(b, sizeof b, "[loaduncap] skipping main-thread Sleep(%u) at %08x\n", A(0), M32(s.esp)); fnv_host_log(b); } RET(0, 1); }
+    }
+#endif
     if (thread_log) sleep_site(M32(s.esp), A(0));
 #ifdef FNV_GAME_TES5
     if (M32(s.esp) == 0x00a5b02fu && A(0) == 1 && tasklet_sleep != 1)
