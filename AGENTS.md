@@ -33,6 +33,20 @@ with rumble. No video playback (Bink is skipped).
   `FNV_TEX_EVICT_ALL=1` (textures unused for `FNV_TEX_MIN_AGE` frames drop to their tails every frame); the FO3 and
   Skyrim launchers set both (they did before the code was public: until 2027-01-02 public builds ignored them).
   `[gfx] texture reloads` every 300 frames counts what drops cost.
+  Skyrim sends OP_WORLD (pal_d3d9.h 44) from tes5_hooks.cpp drawdist::begin when the world is drawn; with it seen, the
+  renderers skip that eviction on a frame after one without the world, so the pause menu / journal no longer drop every
+  world texture (which then all streamed back in). NV/FO3 do not send it (unchanged).
+- Vulkan (gfx_vk.cpp upload_buffer): a buffer renamed for a D3DLOCK_DISCARD write no longer copies its old contents
+  (undefined in D3D; GLES orphans), `FNV_VK_DISCARD=0` restores. The copy read uncached memory: Skyrim's 4 MB dynamic
+  buffer, discarded twice a frame during a dart trap's effect, cost ~40 ms a copy on the H700. H700, all three games,
+  same binary on/off x2: neutral (NV Strip 15.2, firetest 28.0, FO3 Megaton 21.3, Skyrim Helgen 20.5); Skyrim trap
+  lowest 10-12 -> 19 fps; 10-minute soaks clean. The `[vk]` stats line counts renames without a copy.
+- Skyrim book text (recomp/tools/mobile_archives.py `kept()`, Skyrim only): the Book menu sizes the page render target
+  the text is drawn into from the game-side page texture, and streamed textures keep their <= 64 px archive copy on the
+  game side, so every book's text was a 64x64 smudge. Book/note diffuse textures (`\clutter\books\`, DLC folders too)
+  are now kept whole in the streamed archives (Skyrim - Textures_s.bsa 62 -> 69 MB); page targets 512x512. build.sh
+  remakes an existing work/tes5/mobile_s once (marker `.books`).
+- Input scripts: `ms:p<hex>/<hold ms>` holds pad buttons for that long (default 300 ms; a 300 ms A grabs Skyrim items).
 - On-screen keyboard (host_linux_gfx.cpp `kb_handle`, one panel renderer `pal_kb_render` for both backends): a typed key
   is held ~60 ms and released by a later pad poll (it used to sleep the poll). PAL low heap (pal_kernel.cpp): size
   classes with eight steps per power of two, per-thread caches up to 2 KB, chunks returned when empty.

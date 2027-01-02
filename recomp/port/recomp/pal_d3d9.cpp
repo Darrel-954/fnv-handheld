@@ -2966,6 +2966,12 @@ void pal_d3d9_ui_begin()
 // a setting that changes which shaders are drawn (Skyrim's Interior Lighting / Specular): the renderer compiles what the
 // new settings need at its next Present, under the "Compiling shaders" screen
 void pal_d3d9_shader_settings() { emit(OP_SHADER_SETTINGS, {}); }
+void pal_d3d9_world()
+{
+#ifndef __EMSCRIPTEN__
+    emit(OP_WORLD, {});
+#endif
+}
 void pal_d3d9_occ_mark()
 {
 #ifndef __EMSCRIPTEN__   // the browser renderer has no occlusion map

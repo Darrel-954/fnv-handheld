@@ -487,6 +487,10 @@ struct Vk
     std::deque<texstream::Done> stream_done;
     std::unordered_set<uint32_t> stream_grown;
     uint64_t evict_idle_until = 0;
+    // OP_WORLD (Skyrim): the world drawn this frame / the last one; once seen, FNV_TEX_EVICT_ALL's unused-texture
+    // eviction waits for a frame after a world frame (a menu hiding the world dropped every world texture, which all
+    // streamed back in after the pause menu)
+    bool world_seen = false, world_now = false, world_prev = true;
     // FNV_VK_RT_LINEAR=1: 2D colour render targets (one level) with linear tiling where the format allows drawing,
     // sampling and copies that way. On the H700 (no AFBC hardware, blob patched to never use it) optimal-tiled RGBA8
     // sampled 2.2x slower than GLES and linear 1.7x (vkbench): the sampled world targets, reflections, image space.
@@ -1638,9 +1642,10 @@ struct Vk
         // FNV_TEX_EVICT_ALL: drop textures unused for min_age frames back to their tails every frame, not only under budget
         // pressure (as gfx_gles.cpp)
         static const bool evict_all = getenv("FNV_TEX_EVICT_ALL") && atoi(getenv("FNV_TEX_EVICT_ALL")) != 0;
-        if (serial >= evict_idle_until && (evict_all || bud.resident > bud.set.budget))
+        const bool idle_evict = evict_all && (!world_seen || world_prev);
+        if (serial >= evict_idle_until && (idle_evict || bud.resident > bud.set.budget))
         {
-            stream_evict(evict_all ? bud.resident : bud.resident - bud.set.budget);
+            stream_evict(idle_evict ? bud.resident : bud.resident - bud.set.budget);
             if (bud.resident > bud.set.budget) stream_shrink(bud.resident - bud.set.budget);
         }
         loader.take(stream_done);
@@ -5245,6 +5250,7 @@ void Vk::present()
     if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR) make_swapchain();
 #endif
     ++serial;
+    world_prev = world_now; world_now = false;
     extern volatile uint32_t g_frame_draws;               // pal_d3d9.cpp: last frame's submitted draws (load detection)
     static uint64_t prev_draws = 0;
     g_frame_draws = (uint32_t)(draws - prev_draws); prev_draws = draws;
@@ -5886,6 +5892,7 @@ void vk_packet(Vk* v, uint32_t op, const uint32_t* w, uint32_t bytes)
     case OP_DEPTH_COPY: v->depth_copy(w); break;
     case OP_RESIZE: if (w[0] && w[1]) v->resize(w[0], w[1], bytes >= 16 ? w[2] : 0, bytes >= 16 ? w[3] : 0); break;
     case OP_TEX_NEED: v->tex_need = w[0]; break;
+    case OP_WORLD: v->world_seen = v->world_now = true; break;
     case OP_UI_BEGIN: v->ui_begin(); break;
     case OP_DRAW: case OP_DRAW_INDEXED: case OP_DRAW_UP: case OP_DRAW_INDEXED_UP: v->draw(op, w, bytes); break;
     default: break;

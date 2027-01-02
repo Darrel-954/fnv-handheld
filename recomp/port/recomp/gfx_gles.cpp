@@ -305,6 +305,7 @@ struct Gles
     std::deque<texstream::Done> stream_done;    // reads waiting for the per-frame upload cap
     std::unordered_set<uint32_t> stream_grown;  // streamed textures above their tail (eviction candidates)
     uint32_t evict_idle_until = 0;              // no eviction scans before this frame (nothing was old enough)
+    bool world_seen = false, world_now = false, world_prev = true;   // OP_WORLD (as gfx_vk.cpp)
     double encode_ms = 0;
     int max_units = 16;
 
@@ -995,9 +996,10 @@ struct Gles
         // FNV_TEX_EVICT_ALL: drop textures unused for min_age frames back to their tails every frame, not only
         // under budget pressure, so the resident set stays tight (re-reads are cheap: tails go first in the queue).
         static const bool evict_all = getenv("FNV_TEX_EVICT_ALL") && atoi(getenv("FNV_TEX_EVICT_ALL")) != 0;
-        if (frames >= evict_idle_until && (evict_all || bud.resident > bud.set.budget))
+        const bool idle_evict = evict_all && (!world_seen || world_prev);   // not after a frame without the world (menus)
+        if (frames >= evict_idle_until && (idle_evict || bud.resident > bud.set.budget))
         {
-            stream_evict(evict_all ? bud.resident : bud.resident - bud.set.budget);
+            stream_evict(idle_evict ? bud.resident : bud.resident - bud.set.budget);
             if (bud.resident > bud.set.budget) stream_shrink(bud.resident - bud.set.budget);
         }
         loader.take(stream_done);
@@ -3844,6 +3846,7 @@ struct Gles
         extern volatile uint32_t g_frame_draws;           // pal_d3d9.cpp: last frame's submitted draws (load detection)
         g_frame_draws = draws;
         ++frames;
+        world_prev = world_now; world_now = false;
         clear_report();                                  // FNV_CLEAR_LOG
         if (lum_every > 1 && frames % 1800 == 0)
         {
@@ -4501,6 +4504,7 @@ struct Gles
         case OP_QUERY_BEGIN: query_begin(w[0]); break;
         case OP_QUERY_END: query_end(w[0]); break;
         case OP_TEX_NEED: tex_need = w[0]; break;
+        case OP_WORLD: world_seen = world_now = true; break;
         case OP_DBG_TINT: dbg_tint = w[0]; break;
         case OP_PRESENT: case OP_TEX_STAGE_STATE: case OP_SET_TRANSFORM: case OP_SHADER_SETTINGS: break;
         default: warn("unknown packet " + std::to_string(op)); break;

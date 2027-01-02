@@ -59,6 +59,9 @@ enum D3dOp : uint32_t
                                 // (Skyrim's R32F depth pass replaced by a copy of the main depth, pal_d3d9.cpp)
     OP_SHADER_SETTINGS = 43,    // (no words) a shader-related setting changed: the host compiles what the new settings
                                 // draw after the next Present (the "Compiling shaders" screen), not passed to the renderer
+    OP_WORLD = 44,              // (no words) this frame draws the world (Skyrim: the main camera's first cull test); with
+                                // FNV_TEX_EVICT_ALL the renderers evict unused textures only after frames that drew it,
+                                // so a menu hiding the world (pause, journal) does not drop every world texture
 };
 // OP_UPLOAD_BUFFER id word: the buffer's D3D lock flags in the top bits (ids are a counter far below them)
 static const uint32_t kUpDiscard = 1u << 31, kUpNoOverwrite = 1u << 30, kUpIdMask = (1u << 30) - 1;
@@ -103,6 +106,7 @@ uint32_t pal_d3d_format_bytes(uint32_t fmt, uint32_t w, uint32_t h, uint32_t* ro
 
 // The game opened a shader package: note its water surface pixel shaders (OP_CREATE_SHADER flag 0x100).
 void pal_d3d9_shader_package(const char* path);
+void pal_d3d9_world();                // emits OP_WORLD (tes5_hooks.cpp drawdist::begin)
 void pal_d3d9_occ_mark();             // emits OP_OCC_MARK (fnv_hooks.cpp)
 void pal_d3d9_shader_settings();      // emits OP_SHADER_SETTINGS (tes5_hooks.cpp Display menu)
 void pal_d3d9_dbg_tint(uint32_t rgba);   // emits OP_DBG_TINT (fnv_hooks.cpp, FNV_PC_VIS)

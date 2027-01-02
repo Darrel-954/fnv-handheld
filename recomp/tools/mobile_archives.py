@@ -37,6 +37,14 @@ ARCHIVES = ['Fallout - Textures.bsa', 'Fallout - Textures2.bsa', 'Fallout - Soun
 LOW_CAP = 128                 # normal maps and distant terrain (default; --low-cap, else half of --cap)
 LOW_DIRS = (r'textures\landscape\lod',)
 KEEP_DIRS = ('textures\\interface', 'textures\\fonts', 'textures\\pipboy3000')   # menus, text, the Pip-Boy device (close up: kept sharp)
+
+
+def kept(path, books=False):
+    """never shrunk or streamed: KEEP_DIRS, and (Skyrim, books=True) the book/note diffuse textures (clutter\\books, DLC
+    folders too): the Book menu sizes the page render target the text is drawn into from the page texture, so a 64 px
+    streamed copy made every book's text a 64x64 smudge"""
+    return path.startswith(KEEP_DIRS) or (books and '\\clutter\\books\\' in path and not path.endswith('_n.dds'))
+
 F_COMPRESSED, F_EMBED_NAMES = 0x4, 0x100
 SIZE_TOGGLE = 0x40000000
 BLOCK = {b'DXT1': 8, b'DXT2': 16, b'DXT3': 16, b'DXT4': 16, b'DXT5': 16, b'ATI1': 8, b'BC4U': 8, b'ATI2': 16, b'BC5U': 16}
@@ -121,10 +129,10 @@ def shrink_wav(d: bytes) -> bytes:
 
 def convert(job):
     """one file's stored bytes -> new stored bytes (same compression and name prefix)"""
-    raw, compressed, prefix_len, path, (cap, low_cap), stream_cap = job
-    if stream_cap and path.endswith('.dds') and not path.startswith(KEEP_DIRS):
+    raw, compressed, prefix_len, path, (cap, low_cap, books), stream_cap = job
+    if stream_cap and path.endswith('.dds') and not kept(path, books):
         shrink = lambda d: shrink_dds(d, stream_cap)
-    elif path.endswith('.dds') and not path.startswith(KEEP_DIRS):
+    elif path.endswith('.dds') and not kept(path, books):
         if path.endswith('_n.dds') or path.startswith(LOW_DIRS):
             cap = min(cap, low_cap)
         shrink = lambda d: shrink_dds(d, cap)
@@ -207,7 +215,8 @@ def main():
         for line in open(a.stream_list, encoding='cp1252'):
             arch, _, path = line.rstrip('\n').partition('\t')
             streams.setdefault(arch.lower(), set()).add(path)
-    caps = (a.cap, a.low_cap or max(a.cap // 2, 1))
+    books = (Path(a.game) / 'Data' / 'Skyrim.esm').exists()   # Skyrim: book/note textures kept whole (kept())
+    caps = (a.cap, a.low_cap or max(a.cap // 2, 1), books)
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
     with ProcessPoolExecutor() as pool:

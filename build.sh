@@ -500,11 +500,13 @@ if [ -n "$G_SOUND" ] && [ ! -f "$W/mobile/$G_SOUND" ]; then
   venv/bin/python -B recomp/tools/mobile_archives.py --game "$GAME" --cap 256 --only "$G_SOUND" --out "$W/mobile.part"
   rm -rf "$W/mobile" && mv "$W/mobile.part" "$W/mobile"
 fi
-if [ ! -f "$W/mobile_s/${G_STREAMED##*,}" ]; then
+# Skyrim's made before 2027-01-02 streamed the book/note textures (every book's text a smudge): remade once (marker .books)
+if [ ! -f "$W/mobile_s/${G_STREAMED##*,}" ] || { [ "$GID" = tes5 ] && [ ! -f "$W/mobile_s/.books" ]; }; then
   step "streamed texture archives"
   venv/bin/python -B recomp/tools/mobile_archives.py --game "$GAME" --cap 256 \
     --only "$G_STREAMED" --stream-list "$W/stream-list.txt" --stream-cap 64 \
     --out "$W/mobile_s.part"
+  [ "$GID" = tes5 ] && : > "$W/mobile_s.part/.books"
   rm -rf "$W/mobile_s" && mv "$W/mobile_s.part" "$W/mobile_s"
 fi
 

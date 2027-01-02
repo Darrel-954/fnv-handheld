@@ -514,6 +514,7 @@ void f_00468660(FnvCpu& s)
     f_00468660_orig(s);
     if (getenv("FNV_KB_HINT") == nullptr || atoi(getenv("FNV_KB_HINT")) != 0) kbhint::patch();
 }
+void pal_d3d9_world();   // pal_d3d9.cpp
 namespace drawdist
 {
 const float small = getenv("FNV_SMALL_DIST") ? (float)atof(getenv("FNV_SMALL_DIST")) : 3500.f;
@@ -553,6 +554,7 @@ void begin(uint32_t camera)
 {
     if (last == g_present_count) return;
     last = g_present_count;
+    pal_d3d9_world();   // the world is drawn this frame (texture eviction pauses while a menu hides it)
     intlight::frame();
     far_cur = dist();
     active = small > 0.f || far_cur > 0.f;

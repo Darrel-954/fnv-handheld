@@ -149,10 +149,12 @@ void pal_input_script(const char* script)
             size_t colon = step.find(':');
             if (colon == std::string::npos) continue;
             std::this_thread::sleep_for(std::chrono::milliseconds(atoi(step.c_str())));
-            if (step[colon + 1] == 'p')                  // "ms:p<hex>": hold XInput buttons (pad 0) for 300 ms
-            {
-                g_pad_script_buttons = (uint32_t)strtoul(step.c_str() + colon + 2, nullptr, 16);
-                std::this_thread::sleep_for(std::chrono::milliseconds(300));
+            if (step[colon + 1] == 'p')                  // "ms:p<hex>[/<hold ms>]": hold XInput buttons (pad 0), 300 ms by default
+            {                                            // (Skyrim: a 300 ms A on an item grabs it; p1000/60 taps)
+                char* end = nullptr;
+                g_pad_script_buttons = (uint32_t)strtoul(step.c_str() + colon + 2, &end, 16);
+                int hold = end && *end == '/' ? atoi(end + 1) : 300;
+                std::this_thread::sleep_for(std::chrono::milliseconds(hold > 0 ? hold : 300));
                 g_pad_script_buttons = 0;
                 continue;
             }
